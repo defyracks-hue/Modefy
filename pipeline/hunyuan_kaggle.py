@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 KAGGLE = os.environ.get("KAGGLE_BIN") or str(ROOT / ".venv-kaggle" / "bin" / "kaggle")
 NOTEBOOK = ROOT / "vendor" / "hunyuan-kaggle" / "hunyuan3d_2_1_kaggle_dual_t4.ipynb"
+WEIGHTS_URL_FILE = Path(os.environ.get("HY3D_WEIGHTS_URL_FILE", "/etc/modefy/hy3d-weights.url"))
 POLL_SECONDS = max(5, int(os.environ.get("KAGGLE_POLL_SECONDS", "20")))
 TIMEOUT_SECONDS = max(300, int(os.environ.get("KAGGLE_TIMEOUT_SECONDS", "5400")))
 
@@ -77,6 +78,33 @@ def _wait_dataset(ref: str, log: list[str], emit, timeout: int = 600) -> None:
     raise KaggleError(f"Kaggle input dataset {ref} did not become ready")
 
 
+def _weights_url() -> str:
+    try:
+        return WEIGHTS_URL_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _write_kernel_notebook(destination: Path, base_url: str) -> None:
+    notebook = json.loads(NOTEBOOK.read_text())
+    if base_url:
+        notebook["cells"].insert(
+            3,
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": "weights-base-url",
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    f"WEIGHTS_BASE_URL = {json.dumps(base_url)}\n",
+                    "print(\"Weights server:\", \"configured\" if WEIGHTS_BASE_URL else \"not configured\")\n",
+                ],
+            },
+        )
+    destination.write_text(json.dumps(notebook, indent=1) + "\n")
+
+
 def _extract_glb(output_dir: Path, destination: Path, log: list[str]) -> Path:
     for archive in sorted(output_dir.rglob("*.zip")):
         target = output_dir / "extracted" / archive.stem
@@ -138,7 +166,14 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
         _wait_dataset(input_ref, log, emit)
         emit(38, "Kaggle: input dataset ready")
 
-        shutil.copy2(NOTEBOOK, kernel_dir / NOTEBOOK.name)
+        kernel_notebook = kernel_dir / NOTEBOOK.name
+        _write_kernel_notebook(kernel_notebook, _weights_url())
+        try:
+            notebook = json.loads(kernel_notebook.read_text())
+            notebook.get("metadata", {}).pop("kaggle", None)
+            kernel_notebook.write_text(json.dumps(notebook))
+        except Exception:
+            pass
         sources = [input_ref]
         if weights_ref:
             sources.append(weights_ref)
@@ -150,13 +185,15 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
                     "code_file": NOTEBOOK.name,
                     "language": "python",
                     "kernel_type": "notebook",
-                    "is_private": "true",
-                    "enable_gpu": "true",
-                    "enable_internet": "true",
+                    "is_private": True,
+                    "enable_gpu": True,
+                    "enable_tpu": False,
+                    "enable_internet": True,
                     "machine_shape": "NvidiaTeslaT4",
                     "dataset_sources": sources,
                     "competition_sources": [],
                     "kernel_sources": [],
+                    "model_sources": [],
                 }
             )
         )

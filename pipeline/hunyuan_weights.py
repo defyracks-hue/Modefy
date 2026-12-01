@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
+import subprocess
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -63,6 +65,11 @@ def fetch(root: Path) -> None:
             print("ready", flush=True)
     for repo_id in ("tencent/Hunyuan3D-2.1", "facebook/dinov2-giant"):
         shutil.rmtree(root / repo_id / ".cache", ignore_errors=True)
+    for path in root.rglob("*"):
+        if path.is_symlink() and path.is_file():
+            target = path.resolve()
+            path.unlink()
+            shutil.copy2(target, path)
     missing = [rel for rel in REQUIRED if not _have(root, rel)]
     if missing:
         raise SystemExit(f"incomplete: {missing}")
@@ -70,11 +77,36 @@ def fetch(root: Path) -> None:
     print(f"weights ready: {total / 2**30:.1f} GB in {root}", flush=True)
 
 
+def publish(root: Path, dataset_id: str) -> None:
+    metadata = {
+        "title": "Hunyuan3D 2.1 weights",
+        "id": dataset_id,
+        "licenses": [{"name": "other"}],
+        "description": "Cached Hunyuan3D 2.1 weights. See the Tencent Hunyuan 3D 2.1 Community License.",
+    }
+    (root / "dataset-metadata.json").write_text(json.dumps(metadata))
+    kaggle = os.environ.get("KAGGLE_BIN", str(Path(__file__).resolve().parent.parent / ".venv-kaggle" / "bin" / "kaggle"))
+    env = dict(os.environ)
+    env.setdefault("KAGGLE_CONFIG_DIR", "/var/lib/modefy/.kaggle")
+    status = subprocess.run([kaggle, "datasets", "status", dataset_id], env=env, text=True, capture_output=True)
+    exists = status.returncode == 0 and "ready" in (status.stdout + status.stderr).lower()
+    if exists:
+        cmd = [kaggle, "datasets", "version", "-p", str(root), "-m", "Refresh Hunyuan weights", "--dir-mode", "zip"]
+    else:
+        cmd = [kaggle, "datasets", "create", "-p", str(root), "--dir-mode", "zip"]
+    subprocess.run(cmd, env=env, check=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.environ.get("HUNYUAN_WEIGHTS_DIR", "/opt/modefy/weights-hunyuan"))
+    ap.add_argument("--publish", action="store_true")
+    ap.add_argument("--dataset-id", default=os.environ.get("KAGGLE_WEIGHTS_DATASET", "defyracks/hunyuan3d-2-1-weights"))
     args = ap.parse_args()
-    fetch(Path(args.dir))
+    root = Path(args.dir)
+    fetch(root)
+    if args.publish:
+        publish(root, args.dataset_id)
 
 
 if __name__ == "__main__":

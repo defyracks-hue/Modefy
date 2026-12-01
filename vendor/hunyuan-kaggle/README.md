@@ -49,6 +49,22 @@ Results go to `/kaggle/working/hy3d_out/<image name>/textured_mesh.glb` and get 
 For long batches, use **Save Version → Save & Run All (Commit)** so it keeps running after you close the tab.
 Without a weights dataset, the notebook still works; it downloads the weights each session (5 to 10 minutes more).
 
+## Self-hosted weight cache
+
+The Modefy host can keep the 17.8 GB cache once and serve it to Kaggle. On the host:
+
+- `modefy-hunyuan-cache.service` fills `/opt/modefy/weights-hunyuan` and is safe to rerun; existing files are skipped.
+- `modefy-weights.service` serves that directory on `127.0.0.1:8111` behind a token.
+- The public base URL is in `/etc/modefy/hy3d-weights.url` (mode 600). Tailscale Funnel routes `/hy3d-weights` to the local server.
+
+For a manually run Kaggle notebook, add a code cell before step 1 with the URL from that file:
+
+```python
+WEIGHTS_BASE_URL = "https://vps-thcu.taile9df55.ts.net:10000/hy3d-weights/<token>"
+```
+
+Modefy's `hunyuan_kaggle.py` injects this automatically. If the server manifest reports `ready: false`, the notebook falls back to Hugging Face instead of failing.
+
 ## Settings
 
 All in the settings cell:

@@ -279,7 +279,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=10`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=11`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -290,7 +290,7 @@ const server = Bun.serve({
         const cf = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
         const bfl = Boolean(process.env.BFL_API_KEY);
         const kaggle = Boolean(process.env.KAGGLE_API_TOKEN && process.env.KAGGLE_USERNAME);
-        const weightsDir = process.env.HUNYUAN_WEIGHTS_DIR || join(ROOT, "weights-hunyuan");
+        const weightsDir = process.env.HY3D_WEIGHTS_DIR || process.env.HUNYUAN_WEIGHTS_DIR || join(ROOT, "weights-hunyuan");
         const weightsLocal = [
           "tencent/Hunyuan3D-2.1/hunyuan3d-dit-v2-1/model.fp16.ckpt",
           "tencent/Hunyuan3D-2.1/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin",

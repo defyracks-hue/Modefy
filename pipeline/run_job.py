@@ -371,13 +371,16 @@ def flatten_base(mesh: trimesh.Trimesh, target_mm: float) -> trimesh.Trimesh:
     return mesh
 
 
-def _glb_root_transform(src: str, dst: str, scale: float, tx: float, ty: float, tz: float) -> None:
+def _glb_root_transform(src: str, dst: str, scale: float, tx: float, ty: float, tz: float, z_up: bool = False) -> None:
     from pygltflib import GLTF2, Node
 
     gltf = GLTF2().load(src)
     scene = gltf.scenes[gltf.scene or 0]
     roots = list(scene.nodes or [])
-    matrix = [scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, tx, ty, tz, 1]
+    if z_up:
+        matrix = [scale, 0, 0, 0, 0, 0, -scale, 0, 0, scale, 0, 0, tx, ty, tz, 1]
+    else:
+        matrix = [scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, tx, ty, tz, 1]
     index = len(gltf.nodes)
     gltf.nodes.append(Node(name="ModefyRoot", matrix=matrix, children=roots))
     scene.nodes = [index]
@@ -430,14 +433,20 @@ def process_hunyuan(
     files = {"model.stl": "model.stl", "model.obj": "model.obj"}
 
     scene_bounds = loaded.bounds if isinstance(loaded, trimesh.Scene) else loaded.bounds
-    height = float(scene_bounds[1][1] - scene_bounds[1][0])
-    if height <= 1e-9:
-        height = float(max(scene_bounds[1]))
-    scale = target_mm / height / 1000.0
-    cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
-    cz = float((scene_bounds[0][2] + scene_bounds[1][2]) / 2)
+    if height_axis == 2:
+        height = float(scene_bounds[1][2] - scene_bounds[0][2])
+        scale = target_mm / height / 1000.0
+        cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
+        cy = float((scene_bounds[0][1] + scene_bounds[1][1]) / 2)
+        tx, ty, tz = -cx * scale, -float(scene_bounds[0][2]) * scale, cy * scale
+    else:
+        height = float(scene_bounds[1][1] - scene_bounds[0][1])
+        scale = target_mm / height / 1000.0
+        cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
+        cz = float((scene_bounds[0][2] + scene_bounds[1][2]) / 2)
+        tx, ty, tz = -cx * scale, -float(scene_bounds[0][1]) * scale, -cz * scale
     try:
-        _glb_root_transform(glb_path, os.path.join(outdir, "model.glb"), scale, -cx * scale, -float(scene_bounds[0][1]) * scale, -cz * scale)
+        _glb_root_transform(glb_path, os.path.join(outdir, "model.glb"), scale, tx, ty, tz, height_axis == 2)
         files["model.glb"] = "model.glb"
     except Exception as exc:
         print(f"Textured GLB transform failed: {exc}", file=sys.stderr, flush=True)
@@ -520,7 +529,8 @@ def main() -> None:
             kaggle = hunyuan_generate(mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)))
         except Exception as exc:
             fail(f"Hunyuan3D via Kaggle failed: {exc}")
-        stats, files = process_hunyuan(kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started)
+        stats, model_files = process_hunyuan(kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started)
+        files.update(model_files)
         stats["kaggle"] = kaggle.get("url", "")
         print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": "Hunyuan3D 2.1"}), flush=True)
         emit(100, "Ready")
