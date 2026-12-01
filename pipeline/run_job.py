@@ -25,6 +25,32 @@ except Exception:
 
 WEIGHTS = os.path.join(ROOT, "weights")
 RESOLUTIONS = {"draft": 96, "balanced": 128, "fine": 160, "high": 256}
+PRINT_TARGET_FACES = 300000
+HUNYUAN_PRESETS = {
+    "draft": {"steps": 30, "octree_resolution": 256, "max_faces": 40000},
+    "balanced": {"steps": 40, "octree_resolution": 320, "max_faces": 100000},
+    "fine": {"steps": 50, "octree_resolution": 384, "max_faces": 150000},
+    "high": {"steps": 50, "octree_resolution": 384, "max_faces": 300000},
+}
+
+
+def hunyuan_detail_settings(opts: dict) -> dict:
+    quality = str(opts.get("quality", "balanced")).lower()
+    preset = HUNYUAN_PRESETS.get(quality, HUNYUAN_PRESETS["balanced"])
+    detail = min(2.0, max(0.2, float(opts.get("detail", 0.6) or 0.6)))
+    scale = 0.5 + detail * 0.5
+    max_faces = PRINT_TARGET_FACES if quality == "high" else int(
+        min(PRINT_TARGET_FACES, max(40000, preset["max_faces"] * scale))
+    )
+    return {
+        "steps": preset["steps"],
+        "guidance_scale": 5.0,
+        "octree_resolution": preset["octree_resolution"],
+        "num_chunks": 8000,
+        "max_faces": max_faces,
+        "texture_views": 6,
+        "texture_resolution": 512,
+    }
 
 
 def emit(pct: float, msg: str) -> None:
@@ -357,17 +383,78 @@ def clean_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     return mesh
 
 
-def flatten_base(mesh: trimesh.Trimesh, target_mm: float) -> trimesh.Trimesh:
+def flatten_base(mesh: trimesh.Trimesh, target_mm: float, base_cut_mm: float | None = None) -> trimesh.Trimesh:
     lo, hi = mesh.bounds
-    cut_z = float(lo[2]) + max(0.4, target_mm * 0.012)
+    cut_mm = max(0.4, float(base_cut_mm)) if base_cut_mm is not None else min(1.0, max(0.4, target_mm * 0.006))
+    cut_z = float(lo[2]) + cut_mm
     try:
         keep = trimesh.creation.box(extents=[hi[0] - lo[0] + 20, hi[1] - lo[1] + 20, hi[2] - lo[2] + 20])
         keep.apply_translation([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, cut_z + (hi[2] - lo[2] + 20) / 2])
         sliced = trimesh.boolean.intersection([mesh, keep], engine="manifold")
-        if sliced is not None and len(sliced.faces) > 100 and sliced.is_watertight:
+        if sliced is not None and len(sliced.faces) > 0 and sliced.is_watertight:
             return sliced
     except Exception as exc:
         print(f"Base cut skipped: {exc}", file=sys.stderr, flush=True)
+    return mesh
+
+
+def _filter_planes(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+    lo, hi = mesh.bounds
+    ext = hi - lo
+    keep = np.ones(len(mesh.faces), dtype=bool)
+    for label in set(labels.tolist()):
+        faces = labels == label
+        points = mesh.vertices[np.unique(mesh.faces[faces])]
+        size = points.max(axis=0) - points.min(axis=0)
+        if size[2] < 0.02 * ext[2] and size[0] > 0.5 * ext[0] and size[1] > 0.5 * ext[1]:
+            keep[faces] = False
+        elif size[1] < 0.02 * ext[1] and size[0] > 0.5 * ext[0] and size[2] > 0.5 * ext[2]:
+            keep[faces] = False
+    if keep.all():
+        return mesh
+    return mesh.submesh([np.where(keep)[0]], append=True)
+
+
+def _cap_faces(mesh: trimesh.Trimesh, target: int = PRINT_TARGET_FACES) -> trimesh.Trimesh:
+    if target <= 0 or len(mesh.faces) <= target:
+        return mesh
+    try:
+        import pymeshlab
+
+        ms = pymeshlab.MeshSet()
+        ms.add_mesh(pymeshlab.Mesh(vertex_matrix=mesh.vertices, face_matrix=mesh.faces))
+        ms.apply_filter(
+            "meshing_decimation_quadric_edge_collapse",
+            targetfacenum=int(target),
+            preserveboundary=True,
+            preservenormal=True,
+        )
+        out = ms.current_mesh()
+        simplified = trimesh.Trimesh(vertices=out.vertex_matrix(), faces=out.face_matrix(), process=True)
+        simplified = clean_mesh(simplified)
+        if len(simplified.faces) > 0 and simplified.is_watertight:
+            return simplified
+        print("Face cap produced a non-watertight mesh; keeping the repaired mesh.", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"Face cap skipped: {exc}", file=sys.stderr, flush=True)
+    return mesh
+
+
+def _repair_print_mesh(mesh: trimesh.Trimesh, target_mm: float, detail: float = 1.0) -> trimesh.Trimesh:
+    mesh = _filter_planes(mesh)
+    mesh = clean_mesh(mesh)
+    if mesh.is_watertight and mesh.is_winding_consistent:
+        return mesh
+    pitch = max(0.2, min(0.6, target_mm / 200.0 / max(0.5, float(detail))))
+    try:
+        voxels = mesh.voxelized(pitch=pitch).fill()
+        remeshed = voxels.marching_cubes
+        remeshed = trimesh.Trimesh(vertices=remeshed.vertices, faces=remeshed.faces, process=True)
+        if remeshed.is_watertight and len(remeshed.faces) > 100:
+            return clean_mesh(remeshed)
+    except Exception as exc:
+        print(f"Voxel print repair skipped: {exc}", file=sys.stderr, flush=True)
     return mesh
 
 
@@ -395,6 +482,8 @@ def process_hunyuan(
     emit,
     flux_note: str,
     started: float,
+    detail: float = 1.0,
+    base_cut_mm: float | None = None,
 ) -> tuple[dict, dict]:
     loaded = trimesh.load(glb_path, force="scene")
     if isinstance(loaded, trimesh.Trimesh):
@@ -405,6 +494,8 @@ def process_hunyuan(
             fail("Hunyuan produced an empty model")
         mesh = trimesh.util.concatenate(parts)
 
+    textured = _filter_planes(mesh.copy())
+    mesh = textured.copy()
     ext = mesh.extents
     height_axis = 1
     if ext[1] < 0.55 * max(ext[0], ext[2]):
@@ -420,36 +511,27 @@ def process_hunyuan(
     mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
 
     emit(88, "Preparing textured print model")
-    mesh_print = mesh.copy()
+    mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
     if base:
-        mesh_print = flatten_base(mesh_print, target_mm)
+        mesh_print = flatten_base(mesh_print, target_mm, base_cut_mm)
     if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
         mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
     b = mesh_print.bounds
     mesh_print.apply_translation([-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]])
+    mesh_print = _cap_faces(mesh_print)
 
     mesh_print.export(os.path.join(outdir, "model.stl"))
     mesh_print.export(os.path.join(outdir, "model.obj"))
     files = {"model.stl": "model.stl", "model.obj": "model.obj"}
 
-    scene_bounds = loaded.bounds if isinstance(loaded, trimesh.Scene) else loaded.bounds
-    if height_axis == 2:
-        height = float(scene_bounds[1][2] - scene_bounds[0][2])
-        scale = target_mm / height / 1000.0
-        cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
-        cy = float((scene_bounds[0][1] + scene_bounds[1][1]) / 2)
-        tx, ty, tz = -cx * scale, -float(scene_bounds[0][2]) * scale, cy * scale
-    else:
-        height = float(scene_bounds[1][1] - scene_bounds[0][1])
-        scale = target_mm / height / 1000.0
-        cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
-        cz = float((scene_bounds[0][2] + scene_bounds[1][2]) / 2)
-        tx, ty, tz = -cx * scale, -float(scene_bounds[0][1]) * scale, -cz * scale
     try:
-        _glb_root_transform(glb_path, os.path.join(outdir, "model.glb"), scale, tx, ty, tz, height_axis == 2)
+        textured.apply_scale(target_mm / float(textured.extents[1]) / 1000.0)
+        tb = textured.bounds
+        textured.apply_translation([-(tb[0][0] + tb[1][0]) / 2, -tb[0][1], -(tb[0][2] + tb[1][2]) / 2])
+        textured.export(os.path.join(outdir, "model.glb"))
         files["model.glb"] = "model.glb"
     except Exception as exc:
-        print(f"Textured GLB transform failed: {exc}", file=sys.stderr, flush=True)
+        print(f"Textured GLB export failed: {exc}", file=sys.stderr, flush=True)
         glb_mesh = mesh_print.copy()
         glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
         glb_mesh.apply_scale(0.001)
@@ -491,8 +573,11 @@ def main() -> None:
     target_mm = float(opts.get("heightMm", 100))
     rig_mode = str(opts.get("rig", "auto"))
     base = bool(opts.get("base", True))
+    detail = min(2.0, max(0.2, float(opts.get("detail", 0.6) or 0.6)))
+    base_cut_mm = opts.get("baseCutMm")
+    base_cut_mm = float(base_cut_mm) if base_cut_mm is not None else None
     engine = str(opts.get("engine") or "triposr").lower()
-    use_flux = bool(opts.get("useFlux")) or engine == "hunyuan"
+    use_flux = bool(opts.get("useFlux"))
     style_prompt = str(opts.get("stylePrompt") or "")[:800]
     views = {}
     flux_note = ""
@@ -526,10 +611,18 @@ def main() -> None:
         from hunyuan_kaggle import generate as hunyuan_generate
 
         try:
-            kaggle = hunyuan_generate(mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)))
+            kaggle = hunyuan_generate(
+                mesh_input,
+                args.dir,
+                emit,
+                job.get("id", os.path.basename(args.dir)),
+                settings=hunyuan_detail_settings(opts),
+            )
         except Exception as exc:
             fail(f"Hunyuan3D via Kaggle failed: {exc}")
-        stats, model_files = process_hunyuan(kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started)
+        stats, model_files = process_hunyuan(
+            kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started, detail, base_cut_mm
+        )
         files.update(model_files)
         stats["kaggle"] = kaggle.get("url", "")
         print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": "Hunyuan3D 2.1"}), flush=True)
@@ -580,10 +673,10 @@ def main() -> None:
     mb = mesh.bounds
     mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
 
-    mesh_print = mesh.copy()
+    mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
 
     if base:
-        mesh_print = flatten_base(mesh_print, target_mm)
+        mesh_print = flatten_base(mesh_print, target_mm, base_cut_mm)
 
     if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
         mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
@@ -621,9 +714,10 @@ def main() -> None:
                 print(f"Colour bake skipped: {exc}", file=sys.stderr, flush=True)
 
     emit(88, "Writing STL and OBJ")
-    mesh_print.export(os.path.join(args.dir, "model.stl"))
+    print_mesh = _cap_faces(mesh_print.copy())
+    print_mesh.export(os.path.join(args.dir, "model.stl"))
     files["model.stl"] = "model.stl"
-    mesh_print.export(os.path.join(args.dir, "model.obj"))
+    print_mesh.export(os.path.join(args.dir, "model.obj"))
     files["model.obj"] = "model.obj"
 
     emit(91, "Writing GLB")
@@ -646,16 +740,16 @@ def main() -> None:
             print(f"Rig export failed: {exc}", file=sys.stderr, flush=True)
             rig_label = "None"
 
-    ext = mesh_print.extents
+    ext = print_mesh.extents
     stats = {
         "widthMm": round(float(ext[0]), 1),
         "depthMm": round(float(ext[1]), 1),
         "heightMm": round(float(ext[2]), 1),
-        "triangles": int(len(mesh_print.faces)),
-        "vertices": int(len(mesh_print.vertices)),
-        "watertight": bool(mesh_print.is_watertight),
-        "windingConsistent": bool(mesh_print.is_winding_consistent),
-        "volumeCm3": round(abs(float(mesh_print.volume)) / 1000.0, 2),
+        "triangles": int(len(print_mesh.faces)),
+        "vertices": int(len(print_mesh.vertices)),
+        "watertight": bool(print_mesh.is_watertight),
+        "windingConsistent": bool(print_mesh.is_winding_consistent),
+        "volumeCm3": round(abs(float(print_mesh.volume)) / 1000.0, 2),
         "rig": rig_label,
         "flux": flux_note or "off",
         "resolution": resolution,

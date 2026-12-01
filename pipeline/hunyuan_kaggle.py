@@ -85,9 +85,10 @@ def _weights_url() -> str:
         return ""
 
 
-def _write_kernel_notebook(destination: Path, base_url: str) -> None:
+def _write_kernel_notebook(destination: Path, base_url: str, settings: dict | None = None) -> None:
     notebook = json.loads(NOTEBOOK.read_text())
-    if base_url:
+    settings = settings or {}
+    if base_url or settings:
         notebook["cells"].insert(
             3,
             {
@@ -97,7 +98,8 @@ def _write_kernel_notebook(destination: Path, base_url: str) -> None:
                 "metadata": {},
                 "outputs": [],
                 "source": [
-                    f"WEIGHTS_BASE_URL = {json.dumps(base_url)}\n",
+                    f"WEIGHTS_BASE_URL = {json.dumps(base_url or '')}\n",
+                    f"HUNYUAN_SETTINGS = {json.dumps(settings, sort_keys=True)}\n",
                     "print(\"Weights server:\", \"configured\" if WEIGHTS_BASE_URL else \"not configured\")\n",
                 ],
             },
@@ -126,14 +128,14 @@ def _extract_glb(output_dir: Path, destination: Path, log: list[str]) -> Path:
     return destination
 
 
-def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
+def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings: dict | None = None) -> dict:
     if not configured():
         raise KaggleError("Kaggle is not configured. Add KAGGLE_API_TOKEN and KAGGLE_USERNAME.")
     if not NOTEBOOK.exists():
         raise KaggleError("Vendored Hunyuan notebook is missing.")
 
     user = os.environ["KAGGLE_USERNAME"].strip()
-    slug_id = _slug(job_id)
+    slug_id = _slug(job_id)[-8:]
     input_slug = f"modefy-in-{slug_id}"
     kernel_slug = f"modefy-hunyuan-{slug_id}"
     input_ref = f"{user}/{input_slug}"
@@ -151,7 +153,7 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
     (input_dir / "dataset-metadata.json").write_text(
         json.dumps(
             {
-                "title": f"Modefy input {slug_id[-8:]}",
+                "title": f"Modefy input {slug_id}",
                 "id": input_ref,
                 "licenses": [{"name": "CC0-1.0"}],
             }
@@ -167,7 +169,7 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
         emit(38, "Kaggle: input dataset ready")
 
         kernel_notebook = kernel_dir / NOTEBOOK.name
-        _write_kernel_notebook(kernel_notebook, _weights_url())
+        _write_kernel_notebook(kernel_notebook, _weights_url(), settings)
         try:
             notebook = json.loads(kernel_notebook.read_text())
             notebook.get("metadata", {}).pop("kaggle", None)
@@ -181,7 +183,7 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str) -> dict:
             json.dumps(
                 {
                     "id": kernel_ref,
-                    "title": f"Modefy Hunyuan {slug_id[-8:]}",
+                    "title": f"Modefy Hunyuan {slug_id}",
                     "code_file": NOTEBOOK.name,
                     "language": "python",
                     "kernel_type": "notebook",

@@ -18,6 +18,7 @@ DINO = "facebook/dinov2-giant/model.safetensors"
 ESRGAN = "RealESRGAN_x4plus.pth"
 U2NET = "u2net/u2net.onnx"
 REQUIRED = (DIT, PAINT, DINO, ESRGAN, U2NET)
+EXPECTED = {DIT: 7366389768, PAINT: 3925293863, DINO: 4546005432, ESRGAN: 67040989, U2NET: 175997641}
 
 
 def _have(root: Path, rel: str) -> bool:
@@ -25,6 +26,8 @@ def _have(root: Path, rel: str) -> bool:
 
 
 def _hub(root: Path, repo_id: str, patterns: list[str]) -> None:
+    if not patterns:
+        return
     snapshot_download(
         repo_id=repo_id,
         allow_patterns=patterns,
@@ -70,9 +73,9 @@ def fetch(root: Path) -> None:
             target = path.resolve()
             path.unlink()
             shutil.copy2(target, path)
-    missing = [rel for rel in REQUIRED if not _have(root, rel)]
+    missing = [rel for rel in REQUIRED if not _have(root, rel) or (root / rel).stat().st_size != EXPECTED[rel]]
     if missing:
-        raise SystemExit(f"incomplete: {missing}")
+        raise SystemExit(f"incomplete or wrong size: {missing}")
     total = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
     print(f"weights ready: {total / 2**30:.1f} GB in {root}", flush=True)
 
