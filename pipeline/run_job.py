@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "pipeline", "shim"))
+sys.path.insert(0, os.path.join(ROOT, "TripoSR"))
+
+import numpy as np
+import trimesh
+from PIL import Image
+
+try:
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except Exception:
+    pass
+
+WEIGHTS = os.path.join(ROOT, "weights")
+RESOLUTIONS = {"draft": 96, "balanced": 128, "fine": 160, "high": 256}
+
+
+def emit(pct: float, msg: str) -> None:
+    print(f"@@PROGRESS {int(pct)} {msg}", flush=True)
+
+
+def fail(msg: str) -> None:
+    print(f"@@ERROR {msg}", flush=True)
+    print(msg, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def _segment_distance(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ab = b - a
+    denom = float(np.dot(ab, ab))
+    if denom < 1e-12:
+        return np.linalg.norm(points - a, axis=1)
+    t = np.clip(((points - a) @ ab) / denom, 0.0, 1.0)
+    closest = a + t[:, None] * ab
+    return np.linalg.norm(points - closest, axis=1)
+
+
+def _bone_layout(vertices: np.ndarray) -> list[dict]:
+    lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+    extent = hi - lo
+    h = float(extent[1]) or 1.0
+    w = float(extent[0]) or 1.0
+    d = float(extent[2]) or 1.0
+    x = 0.0
+    y0 = 0.0
+
+    def p(xf, yf, zf=0.0):
+        return np.array([x + xf * w, y0 + yf * h, zf * d], dtype=np.float64)
+
+    bones = [
+        dict(name="root", parent=None, head=p(0, 0.0), tail=p(0, 0.52)),
+        dict(name="hips", parent="root", head=p(0, 0.52), tail=p(0, 0.62)),
+        dict(name="spine", parent="hips", head=p(0, 0.62), tail=p(0, 0.74)),
+        dict(name="chest", parent="spine", head=p(0, 0.74), tail=p(0, 0.84)),
+        dict(name="neck", parent="chest", head=p(0, 0.84), tail=p(0, 0.9)),
+        dict(name="head", parent="neck", head=p(0, 0.9), tail=p(0, 1.0)),
+    ]
+    for side, sign in (("L", 1), ("R", -1)):
+        bones += [
+            dict(name=f"shoulder_{side}", parent="chest", head=p(sign * 0.02, 0.84), tail=p(sign * 0.14, 0.84)),
+            dict(name=f"upper_arm_{side}", parent=f"shoulder_{side}", head=p(sign * 0.14, 0.84), tail=p(sign * 0.24, 0.68)),
+            dict(name=f"forearm_{side}", parent=f"upper_arm_{side}", head=p(sign * 0.24, 0.68), tail=p(sign * 0.32, 0.54)),
+            dict(name=f"hand_{side}", parent=f"forearm_{side}", head=p(sign * 0.32, 0.54), tail=p(sign * 0.35, 0.48)),
+            dict(name=f"upper_leg_{side}", parent="hips", head=p(sign * 0.06, 0.52), tail=p(sign * 0.07, 0.28)),
+            dict(name=f"lower_leg_{side}", parent=f"upper_leg_{side}", head=p(sign * 0.07, 0.28), tail=p(sign * 0.07, 0.05)),
+            dict(name=f"foot_{side}", parent=f"lower_leg_{side}", head=p(sign * 0.07, 0.05), tail=p(sign * 0.07, 0.01, 0.09)),
+        ]
+    return bones
+
+
+def _is_humanoid(vertices: np.ndarray) -> bool:
+    extent = vertices.max(axis=0) - vertices.min(axis=0)
+    h = float(extent[1]) or 1.0
+    w = float(extent[0]) or 1.0
+    d = float(extent[2]) or 1.0
+    return h > 1.05 * max(w, d) and 0.12 < w / h < 0.8 and d / h < 0.52
+
+
+def _skin_weights(vertices: np.ndarray, bones: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    count = len(bones)
+    dist = np.empty((len(vertices), count), dtype=np.float64)
+    for i, b in enumerate(bones):
+        dist[:, i] = _segment_distance(vertices, b["head"], b["tail"])
+    weights = 1.0 / np.power(dist + 1e-4, 4.0)
+    keep = min(4, count)
+    top = np.argpartition(weights, -keep, axis=1)[:, -keep:]
+    mask = np.zeros_like(weights)
+    np.put_along_axis(mask, top, 1.0, axis=1)
+    weights *= mask
+    weights /= weights.sum(axis=1, keepdims=True)
+    joints = np.zeros((len(vertices), 4), dtype=np.uint8)
+    vals = np.zeros((len(vertices), 4), dtype=np.float32)
+    order = np.argsort(weights, axis=1)[:, -keep:][:, ::-1]
+    for k in range(keep):
+        joints[:, k] = order[:, k]
+        vals[:, k] = np.take_along_axis(weights, order[:, k : k + 1], axis=1)[:, 0]
+    s = vals.sum(axis=1, keepdims=True)
+    vals /= np.where(s == 0, 1, s)
+    return joints, vals
+
+
+def _pad4(data: bytes) -> bytes:
+    return data + b"\x00" * ((4 - len(data) % 4) % 4)
+
+
+def export_rigged_glb(mesh: trimesh.Trimesh, path: str, mode: str) -> str:
+    from pygltflib import (
+        Accessor,
+        Asset,
+        Buffer,
+        BufferView,
+        GLTF2,
+        Mesh,
+        Node,
+        Primitive,
+        Scene,
+        Skin,
+        Attributes,
+        Material,
+        PbrMetallicRoughness,
+    )
+
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.uint32)
+    normals = np.asarray(mesh.vertex_normals, dtype=np.float32)
+
+    if mode == "auto" and not _is_humanoid(vertices):
+        mode = "prop"
+
+    if mode == "prop":
+        lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+        bones = [dict(name="root", parent=None, head=np.array([0, lo[1], 0]), tail=np.array([0, hi[1], 0]))]
+    else:
+        bones = _bone_layout(vertices)
+
+    joints, weights = _skin_weights(vertices, bones)
+
+    blob = bytearray()
+    views = []
+    accessors = []
+
+    def add_accessor(arr: np.ndarray, comp_type: int, type_str: str, target, minmax: bool = False) -> int:
+        nonlocal blob
+        raw = _pad4(np.ascontiguousarray(arr).tobytes())
+        offset = len(blob)
+        blob += raw
+        views.append(BufferView(buffer=0, byteOffset=offset, byteLength=len(raw), target=target))
+        kwargs = {}
+        if minmax:
+            kwargs["min"] = arr.min(axis=0).tolist()
+            kwargs["max"] = arr.max(axis=0).tolist()
+        accessors.append(
+            Accessor(
+                bufferView=len(views) - 1,
+                componentType=comp_type,
+                count=int(arr.shape[0]),
+                type=type_str,
+                **kwargs,
+            )
+        )
+        return len(accessors) - 1
+
+    pos_acc = add_accessor(vertices, 5126, "VEC3", 34962, True)
+    norm_acc = add_accessor(normals, 5126, "VEC3", 34962)
+    idx_acc = add_accessor(faces.reshape(-1, 1), 5125, "SCALAR", 34963)
+    joint_acc = add_accessor(joints.astype(np.uint8), 5121, "VEC4", 34962)
+    weight_acc = add_accessor(weights.astype(np.float32), 5126, "VEC4", 34962)
+
+    colors = None
+    try:
+        if mesh.visual.kind == "vertex":
+            c = np.asarray(mesh.visual.vertex_colors, dtype=np.float64)[:, :3] / 255.0
+            if len(c) == len(vertices):
+                colors = np.asarray(c, dtype=np.float32)
+    except Exception:
+        colors = None
+    color_acc = add_accessor(colors, 5126, "VEC3", 34962) if colors is not None else None
+
+    ibm = np.zeros((len(bones), 16), dtype=np.float32)
+    for i, b in enumerate(bones):
+        m = np.eye(4, dtype=np.float32)
+        m[:3, 3] = -np.asarray(b["head"], dtype=np.float32)
+        ibm[i] = m.T.reshape(16)
+    ibm_acc = add_accessor(ibm, 5126, "MAT4", None)
+
+    nodes: list[Node] = []
+    name_to_idx: dict[str, int] = {}
+    for b in bones:
+        name_to_idx[b["name"]] = len(nodes)
+        parent = b["parent"]
+        local = b["head"] - (bones[name_to_idx[parent]]["head"] if parent else np.zeros(3))
+        nodes.append(Node(name=b["name"], translation=[float(v) for v in local], children=[]))
+    for b in bones:
+        if b["parent"]:
+            parent_idx = name_to_idx[b["parent"]]
+            nodes[parent_idx].children.append(name_to_idx[b["name"]])
+
+    armature_idx = len(nodes)
+    nodes.append(Node(name="Armature", children=[name_to_idx["root"]]))
+    mesh_idx = len(nodes)
+    nodes.append(Node(name="ModefyMesh", mesh=0, skin=0))
+
+    attrs = {
+        "POSITION": pos_acc,
+        "NORMAL": norm_acc,
+        "JOINTS_0": joint_acc,
+        "WEIGHTS_0": weight_acc,
+    }
+    if color_acc is not None:
+        attrs["COLOR_0"] = color_acc
+
+    gltf = GLTF2(
+        asset=Asset(version="2.0", generator="Modefy"),
+        scene=0,
+        scenes=[Scene(nodes=[armature_idx, mesh_idx])],
+        nodes=nodes,
+        meshes=[Mesh(name="ModefyMesh", primitives=[Primitive(attributes=Attributes(**attrs), indices=idx_acc, material=0)])],
+        skins=[Skin(joints=[name_to_idx[b["name"]] for b in bones], skeleton=name_to_idx["root"], inverseBindMatrices=ibm_acc)],
+        accessors=accessors,
+        bufferViews=views,
+        buffers=[Buffer(byteLength=len(blob))],
+        materials=[
+            Material(
+                name="Clay",
+                pbrMetallicRoughness=PbrMetallicRoughness(
+                    baseColorFactor=[1, 1, 1, 1] if colors is not None else [0.82, 0.84, 0.86, 1],
+                    metallicFactor=0.0,
+                    roughnessFactor=0.72,
+                ),
+            )
+        ],
+    )
+    gltf.set_binary_blob(bytes(blob))
+    gltf.save_binary(path)
+    return "Humanoid 20-bone" if mode != "prop" else "Single bone"
+
+
+def export_static_glb(mesh: trimesh.Trimesh, path: str) -> None:
+    from pygltflib import (
+        Accessor,
+        Asset,
+        Attributes,
+        Buffer,
+        BufferView,
+        GLTF2,
+        Material,
+        Mesh,
+        Node,
+        PbrMetallicRoughness,
+        Primitive,
+        Scene,
+    )
+
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    normals = np.asarray(mesh.vertex_normals, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.uint32)
+    blob = bytearray()
+    views = []
+    accessors = []
+
+    def add(arr: np.ndarray, comp: int, kind: str, target, minmax: bool = False) -> int:
+        nonlocal blob
+        raw = _pad4(np.ascontiguousarray(arr).tobytes())
+        offset = len(blob)
+        blob += raw
+        views.append(BufferView(buffer=0, byteOffset=offset, byteLength=len(raw), target=target))
+        extra = {}
+        if minmax:
+            extra = {"min": arr.min(axis=0).tolist(), "max": arr.max(axis=0).tolist()}
+        accessors.append(Accessor(bufferView=len(views) - 1, componentType=comp, count=int(arr.shape[0]), type=kind, **extra))
+        return len(accessors) - 1
+
+    pos = add(vertices, 5126, "VEC3", 34962, True)
+    nor = add(normals, 5126, "VEC3", 34962)
+    idx = add(faces.reshape(-1, 1), 5125, "SCALAR", 34963)
+    attrs = {"POSITION": pos, "NORMAL": nor}
+    colors = None
+    try:
+        if mesh.visual.kind == "vertex":
+            c = np.asarray(mesh.visual.vertex_colors, dtype=np.float64)[:, :3] / 255.0
+            if len(c) == len(vertices):
+                colors = np.asarray(c, dtype=np.float32)
+    except Exception:
+        colors = None
+    if colors is not None:
+        attrs["COLOR_0"] = add(colors, 5126, "VEC3", 34962)
+
+    gltf = GLTF2(
+        asset=Asset(version="2.0", generator="Modefy"),
+        scene=0,
+        scenes=[Scene(nodes=[0])],
+        nodes=[Node(name="ModefyMesh", mesh=0)],
+        meshes=[Mesh(name="ModefyMesh", primitives=[Primitive(attributes=Attributes(**attrs), indices=idx, material=0)])],
+        accessors=accessors,
+        bufferViews=views,
+        buffers=[Buffer(byteLength=len(blob))],
+        materials=[
+            Material(
+                name="Clay",
+                pbrMetallicRoughness=PbrMetallicRoughness(
+                    baseColorFactor=[1, 1, 1, 1] if colors is not None else [0.82, 0.84, 0.86, 1], metallicFactor=0.0, roughnessFactor=0.72
+                ),
+            )
+        ],
+    )
+    gltf.set_binary_blob(bytes(blob))
+    gltf.save_binary(path)
+
+
+def bake_front_colors(mesh: trimesh.Trimesh, front_path: str) -> None:
+    image = Image.open(front_path).convert("RGB")
+    pixels = np.asarray(image)
+    if pixels.size == 0:
+        return
+    corners = np.concatenate([pixels[:8, :8].reshape(-1, 3), pixels[:8, -8:].reshape(-1, 3)])
+    background = np.median(corners, axis=0)
+    mask = np.linalg.norm(pixels.astype(np.int16) - background, axis=2) > 18
+    rows = np.where(mask.any(axis=1))[0]
+    cols = np.where(mask.any(axis=0))[0]
+    if not len(rows) or not len(cols):
+        return
+    lo, hi = mesh.bounds
+    span_x = max(1e-9, float(hi[0] - lo[0]))
+    span_z = max(1e-9, float(hi[2] - lo[2]))
+    u = np.clip((mesh.vertices[:, 0] - lo[0]) / span_x, 0.0, 1.0)
+    v = np.clip((hi[2] - mesh.vertices[:, 2]) / span_z, 0.0, 1.0)
+    px = np.clip(cols.min() + u * (cols.max() - cols.min()), 0, pixels.shape[1] - 1).astype(np.int32)
+    py = np.clip(rows.min() + v * (rows.max() - rows.min()), 0, pixels.shape[0] - 1).astype(np.int32)
+    colors = pixels[py, px]
+    alpha = np.full((len(colors), 1), 255, dtype=np.uint8)
+    mesh.visual.vertex_colors = np.hstack([colors, alpha])
+
+
+def clean_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    mesh = mesh.copy()
+    mesh.merge_vertices()
+    mesh.update_faces(mesh.nondegenerate_faces())
+    mesh.update_faces(mesh.unique_faces())
+    mesh.remove_unreferenced_vertices()
+    mesh.fix_normals()
+    try:
+        trimesh.repair.fill_holes(mesh)
+    except Exception:
+        pass
+    return mesh
+
+
+def flatten_base(mesh: trimesh.Trimesh, target_mm: float) -> trimesh.Trimesh:
+    lo, hi = mesh.bounds
+    cut_z = float(lo[2]) + max(0.4, target_mm * 0.012)
+    try:
+        keep = trimesh.creation.box(extents=[hi[0] - lo[0] + 20, hi[1] - lo[1] + 20, hi[2] - lo[2] + 20])
+        keep.apply_translation([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, cut_z + (hi[2] - lo[2] + 20) / 2])
+        sliced = trimesh.boolean.intersection([mesh, keep], engine="manifold")
+        if sliced is not None and len(sliced.faces) > 100 and sliced.is_watertight:
+            return sliced
+    except Exception as exc:
+        print(f"Base cut skipped: {exc}", file=sys.stderr, flush=True)
+    return mesh
+
+
+def _glb_root_transform(src: str, dst: str, scale: float, tx: float, ty: float, tz: float) -> None:
+    from pygltflib import GLTF2, Node
+
+    gltf = GLTF2().load(src)
+    scene = gltf.scenes[gltf.scene or 0]
+    roots = list(scene.nodes or [])
+    matrix = [scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, tx, ty, tz, 1]
+    index = len(gltf.nodes)
+    gltf.nodes.append(Node(name="ModefyRoot", matrix=matrix, children=roots))
+    scene.nodes = [index]
+    gltf.save_binary(dst)
+
+
+def process_hunyuan(
+    glb_path: str,
+    outdir: str,
+    target_mm: float,
+    base: bool,
+    emit,
+    flux_note: str,
+    started: float,
+) -> tuple[dict, dict]:
+    loaded = trimesh.load(glb_path, force="scene")
+    if isinstance(loaded, trimesh.Trimesh):
+        mesh = loaded.copy()
+    else:
+        parts = [g for g in loaded.geometry.values() if len(g.faces)]
+        if not parts:
+            fail("Hunyuan produced an empty model")
+        mesh = trimesh.util.concatenate(parts)
+
+    ext = mesh.extents
+    height_axis = 1
+    if ext[1] < 0.55 * max(ext[0], ext[2]):
+        height_axis = 2
+    if height_axis == 1:
+        mesh.apply_transform(np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+
+    mesh = clean_mesh(mesh)
+    if float(mesh.extents[2]) <= 1e-9:
+        fail("Hunyuan produced an empty model")
+    mesh.apply_scale(target_mm / float(mesh.extents[2]))
+    mb = mesh.bounds
+    mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
+
+    emit(88, "Preparing textured print model")
+    mesh_print = mesh.copy()
+    if base:
+        mesh_print = flatten_base(mesh_print, target_mm)
+    if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
+        mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
+    b = mesh_print.bounds
+    mesh_print.apply_translation([-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]])
+
+    mesh_print.export(os.path.join(outdir, "model.stl"))
+    mesh_print.export(os.path.join(outdir, "model.obj"))
+    files = {"model.stl": "model.stl", "model.obj": "model.obj"}
+
+    scene_bounds = loaded.bounds if isinstance(loaded, trimesh.Scene) else loaded.bounds
+    height = float(scene_bounds[1][1] - scene_bounds[1][0])
+    if height <= 1e-9:
+        height = float(max(scene_bounds[1]))
+    scale = target_mm / height / 1000.0
+    cx = float((scene_bounds[0][0] + scene_bounds[1][0]) / 2)
+    cz = float((scene_bounds[0][2] + scene_bounds[1][2]) / 2)
+    try:
+        _glb_root_transform(glb_path, os.path.join(outdir, "model.glb"), scale, -cx * scale, -float(scene_bounds[0][1]) * scale, -cz * scale)
+        files["model.glb"] = "model.glb"
+    except Exception as exc:
+        print(f"Textured GLB transform failed: {exc}", file=sys.stderr, flush=True)
+        glb_mesh = mesh_print.copy()
+        glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+        glb_mesh.apply_scale(0.001)
+        gb = glb_mesh.bounds
+        glb_mesh.apply_translation([-(gb[0][0] + gb[1][0]) / 2, -gb[0][1], -(gb[0][2] + gb[1][2]) / 2])
+        export_static_glb(glb_mesh, os.path.join(outdir, "model.glb"))
+        files["model.glb"] = "model.glb"
+
+    ext = mesh_print.extents
+    stats = {
+        "widthMm": round(float(ext[0]), 1),
+        "depthMm": round(float(ext[1]), 1),
+        "heightMm": round(float(ext[2]), 1),
+        "triangles": int(len(mesh_print.faces)),
+        "vertices": int(len(mesh_print.vertices)),
+        "watertight": bool(mesh_print.is_watertight),
+        "windingConsistent": bool(mesh_print.is_winding_consistent),
+        "volumeCm3": round(abs(float(mesh_print.volume)) / 1000.0, 2),
+        "rig": "None (textured Hunyuan)",
+        "flux": flux_note or "off",
+        "resolution": "Kaggle T4",
+        "seconds": round(time.time() - started, 1),
+    }
+    return stats, files
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--image", required=True)
+    args = ap.parse_args()
+
+    started = time.time()
+    job_file = os.path.join(args.dir, "job.json")
+    with open(job_file) as f:
+        job = json.load(f)
+    opts = job.get("options", {})
+    resolution = RESOLUTIONS.get(str(opts.get("quality", "balanced")), 128)
+    target_mm = float(opts.get("heightMm", 100))
+    rig_mode = str(opts.get("rig", "auto"))
+    base = bool(opts.get("base", True))
+    engine = str(opts.get("engine") or "triposr").lower()
+    use_flux = bool(opts.get("useFlux")) or engine == "hunyuan"
+    style_prompt = str(opts.get("stylePrompt") or "")[:800]
+    views = {}
+    flux_note = ""
+    files = {}
+
+    emit(3, "Preparing image")
+    image = Image.open(args.image).convert("RGB")
+    max_side = 1400
+    if max(image.size) > max_side:
+        image.thumbnail((max_side, max_side), Image.LANCZOS)
+    prepared = os.path.join(args.dir, "source.png")
+    image.save(prepared)
+    mesh_input = prepared
+
+    if use_flux:
+        emit(8, "Generating front, side and back views")
+        try:
+            from flux_views import generate_views
+
+            views, provider = generate_views(prepared, args.dir, style_prompt, emit)
+            mesh_input = views["front"]
+            for name in ("front", "left", "right", "back"):
+                files[f"view-{name}.png"] = f"view-{name}.png"
+            flux_note = f"4 FLUX views ({provider})"
+        except Exception as exc:
+            flux_note = f"FLUX unavailable: {exc}"
+            print(flux_note, file=sys.stderr, flush=True)
+
+    if engine == "hunyuan":
+        emit(30, "Submitting to Kaggle GPU")
+        from hunyuan_kaggle import generate as hunyuan_generate
+
+        try:
+            kaggle = hunyuan_generate(mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)))
+        except Exception as exc:
+            fail(f"Hunyuan3D via Kaggle failed: {exc}")
+        stats, files = process_hunyuan(kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started)
+        stats["kaggle"] = kaggle.get("url", "")
+        print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": "Hunyuan3D 2.1"}), flush=True)
+        emit(100, "Ready")
+        return
+
+    emit(14 if not views else 22, "Removing background")
+    image = Image.open(mesh_input).convert("RGB")
+    if max(image.size) > max_side:
+        image.thumbnail((max_side, max_side), Image.LANCZOS)
+    import rembg
+    from tsr.utils import remove_background, resize_foreground
+
+    session = rembg.new_session("u2netp")
+    cut = remove_background(image, session)
+    cut = resize_foreground(cut, 0.85)
+    arr = np.array(cut).astype(np.float32) / 255.0
+    arr = arr[:, :, :3] * arr[:, :, 3:4] + (1 - arr[:, :, 3:4]) * 0.5
+    input_img = Image.fromarray((arr * 255.0).astype(np.uint8))
+
+    emit(14, "Loading TripoSR model")
+    import torch
+    from tsr.system import TSR
+
+    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+    model = TSR.from_pretrained(WEIGHTS, config_name="config.yaml", weight_name="model.ckpt")
+    model.renderer.set_chunk_size(4096 if resolution >= 224 else 16384 if resolution <= 128 else 8192)
+    model.to("cpu")
+    model.eval()
+
+    emit(24, "Reconstructing 3D shape")
+    with torch.inference_mode():
+        scene_codes = model([input_img], device="cpu")
+
+    emit(56, f"Extracting mesh ({resolution}³)")
+    with torch.inference_mode():
+        meshes = model.extract_mesh(scene_codes, True, resolution=resolution)
+    mesh = meshes[0]
+    emit(78, "Repairing mesh")
+    mesh = clean_mesh(mesh)
+
+    emit(82, "Preparing print geometry")
+    raw_extent = mesh.extents
+    if raw_extent[2] <= 1e-9:
+        fail("Generated mesh is empty")
+    scale_mm = target_mm / float(raw_extent[2])
+    mesh.apply_scale(scale_mm)
+    mb = mesh.bounds
+    mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
+
+    mesh_print = mesh.copy()
+
+    if base:
+        mesh_print = flatten_base(mesh_print, target_mm)
+
+    if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
+        mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
+    b = mesh_print.bounds
+    mesh_print.apply_translation([-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]])
+
+    if views:
+        try:
+            from visual_hull import constrain
+
+            mesh_print, hull_info = constrain(
+                mesh_print, views["front"], views["left"], views["back"], views.get("right"), resolution=96
+            )
+            if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
+                mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
+            hb = mesh_print.bounds
+            mesh_print.apply_translation([-(hb[0][0] + hb[1][0]) / 2, -(hb[0][1] + hb[1][1]) / 2, -hb[0][2]])
+            flux_note = f"4 FLUX views; hull {hull_info}"
+        except Exception as exc:
+            flux_note = f"3 FLUX views; hull skipped: {exc}"
+            print(flux_note, file=sys.stderr, flush=True)
+
+    if resolution >= 224:
+        try:
+            trimesh.smoothing.filter_humphrey(mesh_print, alpha=0.1, beta=0.35, iterations=6)
+            hb2 = mesh_print.bounds
+            mesh_print.apply_translation([0, 0, -hb2[0][2]])
+        except Exception as exc:
+            print(f"High-mode smoothing skipped: {exc}", file=sys.stderr, flush=True)
+        if views:
+            try:
+                bake_front_colors(mesh_print, views["front"])
+                flux_note += "; colour bake"
+            except Exception as exc:
+                print(f"Colour bake skipped: {exc}", file=sys.stderr, flush=True)
+
+    emit(88, "Writing STL and OBJ")
+    mesh_print.export(os.path.join(args.dir, "model.stl"))
+    files["model.stl"] = "model.stl"
+    mesh_print.export(os.path.join(args.dir, "model.obj"))
+    files["model.obj"] = "model.obj"
+
+    emit(91, "Writing GLB")
+    glb_mesh = mesh_print.copy()
+    glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+    glb_mesh.apply_scale(0.001)
+    gb = glb_mesh.bounds
+    glb_mesh.apply_translation([-(gb[0][0] + gb[1][0]) / 2, -gb[0][1], -(gb[0][2] + gb[1][2]) / 2])
+    export_static_glb(glb_mesh, os.path.join(args.dir, "model.glb"))
+    files["model.glb"] = "model.glb"
+
+    rig_label = "None"
+    if rig_mode != "none":
+        emit(95, "Building armature and skin")
+        try:
+            rig_label = export_rigged_glb(glb_mesh, os.path.join(args.dir, "model-rigged.glb"), rig_mode)
+            if os.path.exists(os.path.join(args.dir, "model-rigged.glb")):
+                files["model-rigged.glb"] = "model-rigged.glb"
+        except Exception as exc:
+            print(f"Rig export failed: {exc}", file=sys.stderr, flush=True)
+            rig_label = "None"
+
+    ext = mesh_print.extents
+    stats = {
+        "widthMm": round(float(ext[0]), 1),
+        "depthMm": round(float(ext[1]), 1),
+        "heightMm": round(float(ext[2]), 1),
+        "triangles": int(len(mesh_print.faces)),
+        "vertices": int(len(mesh_print.vertices)),
+        "watertight": bool(mesh_print.is_watertight),
+        "windingConsistent": bool(mesh_print.is_winding_consistent),
+        "volumeCm3": round(abs(float(mesh_print.volume)) / 1000.0, 2),
+        "rig": rig_label,
+        "flux": flux_note or "off",
+        "resolution": resolution,
+        "seconds": round(time.time() - started, 1),
+    }
+    result = {"stats": stats, "files": files, "engine": "TripoSR"}
+    print("@@RESULT " + json.dumps(result), flush=True)
+    emit(100, "Ready")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc()
+        fail(f"{type(exc).__name__}: {exc}")

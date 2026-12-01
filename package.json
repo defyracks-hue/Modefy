@@ -1,0 +1,19 @@
+{
+  "name": "modefy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run server.ts",
+    "build": "bun build public/app.js --outdir public/dist --minify --target browser",
+    "start": "bun run server.ts"
+  },
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/three": "^0.170.0",
+    "gltf-validator": "^2.0.0-dev.3.10"
+  }
+}

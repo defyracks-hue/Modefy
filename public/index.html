@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Modefy — Image to 3D print studio</title>
+  <meta name="description" content="Turn a photo into a print-ready 3D model, rig it, and export to Blender." />
+  <script>
+    (() => {
+      const report = (payload) => fetch('./api/client-error', { method: 'POST', body: JSON.stringify(payload) }).catch(() => {});
+      addEventListener('error', (event) => report({ type: 'error', message: event.message, source: `${event.filename}:${event.lineno}`, ua: navigator.userAgent }));
+      addEventListener('unhandledrejection', (event) => report({ type: 'rejection', message: String(event.reason), ua: navigator.userAgent }));
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%237cf7a6' d='m12 2 9 5v10l-9 5-9-5V7z'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <noscript><div style="padding:16px;background:#ffb4b4;color:#250000;font:14px system-ui">JavaScript is disabled. Modefy needs JavaScript to upload, generate and download models.</div></noscript>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="./">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none"><path d="M16 3.5 27 9.75v12.5L16 28.5 5 22.25V9.75L16 3.5Z" stroke="currentColor" stroke-width="1.8"/><path d="M5.4 9.9 16 15.9l10.6-6M16 16v12" stroke="currentColor" stroke-width="1.8"/></svg>
+        </span>
+        <span class="brand-text">Modefy<small>image → 3D print studio</small></span>
+      </a>
+      <div class="topbar-right">
+        <span class="pill" id="engine-pill"><i></i> TripoSR · local</span>
+        <span class="pill subtle" id="js-status">JS loading</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="panel">
+        <section class="section">
+          <div class="section-head"><h2>Source image</h2><span class="hint">PNG · JPG · WebP · HEIC</span></div>
+          <div class="drop" id="drop" role="button" tabindex="0" aria-label="Choose an image">
+            <input id="file" type="file" accept="image/*,.heic,.heif" class="visually-hidden" />
+            <img id="preview" alt="" hidden />
+            <div class="drop-empty" id="drop-empty">
+              <span class="drop-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <strong>Drop an image here</strong>
+              <span>or click to browse</span>
+            </div>
+            <button type="button" class="replace" id="replace" hidden>Change image</button>
+          </div>
+          <p class="tip" id="file-note" hidden></p>
+          <p class="tip">A clean, well-lit photo with one subject and a plain background gives the best geometry.</p>
+        </section>
+
+        <section class="section">
+          <div class="section-head"><h2>Style direction</h2><span class="hint" id="flux-status">FLUX: checking…</span></div>
+          <textarea id="style-prompt" maxlength="800" rows="3" placeholder="Describe the final mesh — e.g. smooth matte vinyl figurine, simplified clothing, slightly oversized head, neutral pose, clean surfaces"></textarea>
+          <label class="check">
+            <input type="checkbox" id="use-flux" disabled />
+            <span><strong>Three-view FLUX pass</strong><small>Generate front, side and back views before reconstruction.</small></span>
+          </label>
+        </section>
+
+        <section class="section">
+          <div class="section-head"><h2>Print settings</h2></div>
+          <div class="field">
+            <label for="engine">3D engine</label>
+            <select id="engine">
+              <option value="triposr" selected>TripoSR · local CPU</option>
+              <option value="hunyuan" disabled>Hunyuan3D 2.1 · Kaggle GPU</option>
+            </select>
+            <p class="tip" id="engine-note">Local CPU reconstruction, about 3 minutes.</p>
+          </div>
+          <div class="field">
+            <div class="field-row"><label for="height">Target height</label><output id="height-out">100 mm</output></div>
+            <input id="height" type="range" min="30" max="250" step="5" value="100" />
+          </div>
+          <div class="field">
+            <div class="field-row"><label for="detail">Surface detail</label><output id="detail-out">Balanced</output></div>
+            <input id="detail" type="range" min="0" max="3" step="1" value="1" />
+            <div class="scale-labels"><span>Draft</span><span>Balanced</span><span>Fine</span><span>High</span></div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="rig">Rig</label>
+              <select id="rig">
+                <option value="auto" selected>Auto by shape</option>
+                <option value="prop">Single bone</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="base">Base</label>
+              <select id="base">
+                <option value="on" selected>Flat bottom</option>
+                <option value="off">Keep as-is</option>
+              </select>
+            </div>
+          </div>
+          <p class="tip" id="estimate">Estimate: about 3 min on this CPU. Exports are watertight, millimetre-scaled and sit flat on the bed.</p>
+        </section>
+
+        <button class="primary" id="generate" disabled>
+          <span>Generate 3D model</span>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m7 4 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+
+        <section class="job-card" id="job-card" hidden>
+          <div class="job-head">
+            <span id="job-stage">Queued</span>
+            <span id="job-pct">0%</span>
+          </div>
+          <div class="bar"><i id="job-bar"></i></div>
+          <div class="job-actions">
+            <span id="job-time" class="hint"></span>
+            <button id="cancel" class="link danger" hidden>Cancel</button>
+          </div>
+          <p class="error" id="job-error" hidden></p>
+        </section>
+
+        <section class="section history-section">
+          <div class="section-head"><h2>Recent</h2><span class="hint" id="history-count"></span></div>
+          <div class="history" id="history"><p class="empty-note">Your generated models appear here.</p></div>
+        </section>
+      </aside>
+
+      <section class="stage">
+        <div class="stage-top">
+          <div class="segmented" role="group" aria-label="View mode">
+            <button class="seg active" data-view="solid">Solid</button>
+            <button class="seg" data-view="wire">Wireframe</button>
+            <button class="seg" data-view="normals">Normals</button>
+          </div>
+          <div class="stage-actions">
+            <button class="ghost" id="reset-view" title="Reset camera">Reset view</button>
+            <button class="ghost" id="screenshot" title="Save a PNG render">Snapshot</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap" id="canvas-wrap">
+          <canvas id="canvas"></canvas>
+          <div class="stage-empty" id="stage-empty">
+            <div class="orb" aria-hidden="true"><span></span></div>
+            <h2>Your model will appear here</h2>
+            <p>Upload a photo, tune the print size, then generate a watertight mesh.</p>
+          </div>
+          <div class="loading" id="loading" hidden>
+            <div class="spinner"></div>
+            <p id="loading-text">Building geometry…</p>
+          </div>
+          <div class="viewer-label" id="viewer-label" hidden></div>
+        </div>
+
+        <div class="result" id="result" hidden>
+          <div class="result-left">
+            <div class="views" id="views" hidden></div>
+            <div class="stats" id="stats"></div>
+          </div>
+          <div class="downloads" id="downloads"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div class="lightbox" id="lightbox" hidden>
+    <div class="lightbox-panel" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="lightbox-head">
+        <h3 id="lightbox-title">Generated views</h3>
+        <button type="button" class="ghost" id="lightbox-close">Close</button>
+      </div>
+      <div class="lightbox-grid" id="lightbox-grid"></div>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <script defer src="./dist/app.v10.js"></script>
+</body>
+</html>
