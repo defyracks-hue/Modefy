@@ -397,19 +397,52 @@ function renderHistory() {
     el.innerHTML = `<p class="empty-note">Your generated models appear here.</p>`;
     return;
   }
+  const trashIcon = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 5h10M6 5V3h4v2m-6 0 1 9h6l1-9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   el.innerHTML = done
-    .slice(0, 12)
-    .map(
-      (j) => `<button class="history-item ${state.job?.id === j.id ? "active" : ""}" data-id="${j.id}">
-        <img src="${BASE}api/jobs/${j.id}/image" alt="" loading="lazy" />
-        <span class="history-meta"><strong>${escapeHtml(j.name || "Untitled")}</strong><span>${escapeHtml(j.status)} · ${escapeHtml((j.options?.heightMm ?? 100) + " mm")}</span></span>
-      </button>`,
-    )
+    .slice(0, 60)
+    .map((j) => {
+      const removable = j.status === "done" || j.status === "failed" || j.status === "cancelled";
+      return `<div class="history-row">
+        <button type="button" class="history-item ${state.job?.id === j.id ? "active" : ""}" data-id="${j.id}">
+          <img src="${BASE}api/jobs/${j.id}/image" alt="" loading="lazy" />
+          <span class="history-meta"><strong>${escapeHtml(j.name || "Untitled")}</strong><span>${escapeHtml(j.status)} · ${escapeHtml((j.options?.heightMm ?? 100) + " mm")}</span></span>
+        </button>
+        ${removable ? `<button type="button" class="history-remove" data-remove="${j.id}" title="Remove model" aria-label="Remove ${escapeHtml(j.name || "model")}">${trashIcon}</button>` : ""}
+      </div>`;
+    })
     .join("");
   el.querySelectorAll(".history-item").forEach((btn) =>
     btn.addEventListener("click", () => {
       const job = state.jobs.find((j) => j.id === btn.dataset.id);
       if (job) showJob(job);
+    }),
+  );
+  el.querySelectorAll(".history-remove").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const job = state.jobs.find((j) => j.id === btn.dataset.remove);
+      if (!job) return;
+      const label = job.name || "this model";
+      if (!confirm(`Remove "${label}"?\n\nThis deletes its saved files and its Kaggle kernel. This cannot be undone.`)) return;
+      btn.disabled = true;
+      try {
+        const res = await fetch(`${BASE}api/jobs/${job.id}`, { method: "DELETE" });
+        if (!res.ok && res.status !== 404) throw new Error("delete failed");
+        if (state.job?.id === job.id) {
+          state.job = null;
+          clearModel();
+          $("result").hidden = true;
+          $("job-card").hidden = true;
+          $("downloads").innerHTML = "";
+          $("job-error").hidden = true;
+          $("cancel").hidden = true;
+          $("loading").hidden = true;
+        }
+        await refreshJobs();
+        toast("Model removed.");
+      } catch {
+        btn.disabled = false;
+        toast("Could not remove the model.");
+      }
     }),
   );
 }
