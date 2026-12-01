@@ -10,6 +10,7 @@ const PORT = Number(process.env.PORT || 7690);
 const BASE = "/Modefy";
 const MAX_UPLOAD = 20 * 1024 * 1024;
 const PY = join(ROOT, ".venv", "bin", "python");
+const KAGGLE = process.env.KAGGLE_BIN || "/opt/modefy/.venv-kaggle/bin/kaggle";
 
 mkdirSync(JOBS, { recursive: true });
 
@@ -106,6 +107,33 @@ function json(data: unknown, status = 200) {
 
 function safeId(id: string) {
   return /^[a-z0-9]{6,40}$/i.test(id);
+}
+
+async function deleteKaggleKernel(id: string) {
+  const meta = join(jobDir(id), "kaggle", "kernel", "kernel-metadata.json");
+  if (!existsSync(meta)) return;
+  let ref = "";
+  try {
+    ref = String(JSON.parse(readFileSync(meta, "utf8")).id || "");
+  } catch {
+    return;
+  }
+  if (!ref) return;
+  try {
+    const proc = Bun.spawn([KAGGLE, "kernels", "delete", ref, "-y"], {
+      env: { ...process.env, KAGGLE_CONFIG_DIR: process.env.KAGGLE_CONFIG_DIR || "/var/lib/modefy/.kaggle" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, , stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (code !== 0) console.error(`Kaggle kernel delete failed for ${ref}: ${stderr.slice(-500)}`);
+  } catch (exc) {
+    console.error(`Kaggle kernel delete failed for ${ref}: ${exc}`);
+  }
 }
 
 function contentType(path: string) {
@@ -384,9 +412,12 @@ const server = Bun.serve({
             job.status = "cancelled";
             job.stage = "Cancelled";
             writeJob(job);
+            await deleteKaggleKernel(id);
             return json({ job });
           }
-          queue.splice(queue.indexOf(id), 1);
+          const queuedAt = queue.indexOf(id);
+          if (queuedAt >= 0) queue.splice(queuedAt, 1);
+          await deleteKaggleKernel(id);
           rmSync(jobDir(id), { recursive: true, force: true });
           db.run("DELETE FROM jobs WHERE id = ?", [id]);
           return json({ ok: true });
