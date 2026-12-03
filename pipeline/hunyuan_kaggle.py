@@ -89,6 +89,8 @@ def _write_kernel_notebook(destination: Path, base_url: str, settings: dict | No
     notebook = json.loads(NOTEBOOK.read_text())
     settings = settings or {}
     if base_url or settings:
+        # Python literal, not JSON: the cell is executed, and JSON false/null are NameErrors there.
+        settings_literal = repr({key: settings[key] for key in sorted(settings)})
         notebook["cells"].insert(
             3,
             {
@@ -99,7 +101,7 @@ def _write_kernel_notebook(destination: Path, base_url: str, settings: dict | No
                 "outputs": [],
                 "source": [
                     f"WEIGHTS_BASE_URL = {json.dumps(base_url or '')}\n",
-                    f"HUNYUAN_SETTINGS = {json.dumps(settings, sort_keys=True)}\n",
+                    f"HUNYUAN_SETTINGS = {settings_literal}\n",
                     "print(\"Weights server:\", \"configured\" if WEIGHTS_BASE_URL else \"not configured\")\n",
                 ],
             },
@@ -107,7 +109,7 @@ def _write_kernel_notebook(destination: Path, base_url: str, settings: dict | No
     destination.write_text(json.dumps(notebook, indent=1) + "\n")
 
 
-def _extract_glb(output_dir: Path, destination: Path, log: list[str]) -> Path:
+def _extract_glb(output_dir: Path, destination: Path, log: list[str], require_textured: bool = True) -> Path:
     for archive in sorted(output_dir.rglob("*.zip")):
         target = output_dir / "extracted" / archive.stem
         target.mkdir(parents=True, exist_ok=True)
@@ -121,14 +123,32 @@ def _extract_glb(output_dir: Path, destination: Path, log: list[str]) -> Path:
         [p for p in output_dir.rglob("*.glb") if p.is_file()],
         key=lambda p: (p.name != "textured_mesh.glb", len(p.parts), p.name),
     )
-    if not candidates:
-        raise KaggleError("Kaggle finished but produced no GLB. Check the kernel log.")
-    shutil.copy2(candidates[0], destination)
-    log.append(f"selected {candidates[0]} -> {destination.name}")
+    if require_textured:
+        textured = [p for p in candidates if p.name == "textured_mesh.glb"]
+        if not textured:
+            raise KaggleError(
+                "Kaggle finished without textured_mesh.glb: the texture stage failed. See kaggle.log/kernels logs."
+            )
+        chosen = textured[0]
+    else:
+        white = [p for p in candidates if p.name == "white_mesh.glb"]
+        if not white:
+            raise KaggleError("Kaggle finished without white_mesh.glb: the shape stage produced no mesh.")
+        chosen = white[0]
+    shutil.copy2(chosen, destination)
+    log.append(f"selected {chosen} -> {destination.name}")
     return destination
 
 
-def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings: dict | None = None) -> dict:
+def generate(
+    image: str | Path,
+    job_dir: str | Path,
+    emit,
+    job_id: str,
+    settings: dict | None = None,
+    paint_image: str | Path | None = None,
+    views: dict | None = None,
+) -> dict:
     if not configured():
         raise KaggleError("Kaggle is not configured. Add KAGGLE_API_TOKEN and KAGGLE_USERNAME.")
     if not NOTEBOOK.exists():
@@ -150,6 +170,19 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings
         directory.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(image, input_dir / "input.png")
+    # The texture stage can be pointed at the untouched photo while the shape stage keeps the FLUX render.
+    if paint_image:
+        shutil.copy2(paint_image, input_dir / "paint.png")
+    # Multi-view shape conditioning: the front/left/right/back renders as separate inputs.
+    staged_views = {}
+    for view in ("front", "left", "right", "back"):
+        source = (views or {}).get(view)
+        if source and Path(source).is_file():
+            shutil.copy2(source, input_dir / f"mv-{view}.png")
+            staged_views[view] = f"mv-{view}.png"
+    if len(staged_views) == 4 and settings is not None:
+        settings = dict(settings)
+        settings["multiview"] = True
     (input_dir / "dataset-metadata.json").write_text(
         json.dumps(
             {
@@ -179,6 +212,9 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings
         sources = [input_ref]
         if weights_ref:
             sources.append(weights_ref)
+        env_ref = os.environ.get("MODEFY_FACE_ENV_REF", "").strip()
+        if env_ref and env_ref not in sources:
+            sources.append(env_ref)
         (kernel_dir / "kernel-metadata.json").write_text(
             json.dumps(
                 {
@@ -204,12 +240,12 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings
         accelerator = os.environ.get("KAGGLE_ACCELERATOR", "NvidiaTeslaT4")
         _run(["kernels", "push", "-p", str(kernel_dir), "--accelerator", accelerator], log, timeout=300)
 
-        deadline = time.time() + TIMEOUT_SECONDS
+        deadline = time.time() + (max(TIMEOUT_SECONDS, 7200) if (settings or {}).get("multiview") else TIMEOUT_SECONDS)
         last_status = ""
         while time.time() < deadline:
             try:
                 status = _run(["kernels", "status", kernel_ref], log, timeout=90)
-            except KaggleError as exc:
+            except (KaggleError, OSError) as exc:
                 log.append(str(exc))
                 time.sleep(POLL_SECONDS)
                 continue
@@ -223,7 +259,8 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings
             elif "queued" in low:
                 last_status = "Kaggle: waiting for a GPU worker"
             elapsed = time.time() - started
-            emit(min(82, 46 + int(elapsed / max(1, TIMEOUT_SECONDS) * 36)), last_status or "Kaggle: working")
+            budget = max(TIMEOUT_SECONDS, 7200) if (settings or {}).get("multiview") else TIMEOUT_SECONDS
+            emit(min(82, 46 + int(elapsed / max(1, budget) * 36)), last_status or "Kaggle: working")
             time.sleep(POLL_SECONDS)
         else:
             raise KaggleError("Kaggle run exceeded the 90 minute timeout.")
@@ -233,7 +270,12 @@ def generate(image: str | Path, job_dir: str | Path, emit, job_id: str, settings
             _run(["kernels", "output", kernel_ref, "-p", str(output_dir)], log, timeout=900)
         except KaggleError as exc:
             log.append(str(exc))
-        glb = _extract_glb(output_dir, Path(job_dir) / "hunyuan-textured.glb", log)
+        glb = _extract_glb(
+            output_dir,
+            Path(job_dir) / "hunyuan-textured.glb",
+            log,
+            require_textured=bool((settings or {}).get("texture", True)),
+        )
         return {
             "glb": str(glb),
             "kernel": kernel_ref,

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Submit a Modefy image to a Kaggle-hosted Hi3D workspace over HTTP.
+
+The workspace runs Hi3Dv1.0 (https://github.com/hi3d-official/Hi3Dv1.0) end to end:
+coarse geometry is generated internally (Hunyuan3D-2 mini, see demo/image_to_mesh.py),
+then refined to high-resolution geometry (demo/refine_mesh.py). This module only speaks
+the documented HTTP API that such a workspace exposes:
+
+    POST {HI3D_API_URL}/jobs              multipart: image, resolution, num_inference_steps[, seed]
+                                          -> 201 {"id": "..."}
+    GET  {HI3D_API_URL}/jobs/{id}         -> {"id","status","progress","error","glb_url"}
+                                          status: queued | running | done | failed
+    GET  {HI3D_API_URL}/jobs/{id}/output  -> binary refined.glb when done
+
+Auth: a Bearer token is sent when HI3D_API_TOKEN is set. Only the Python standard
+library is used, because the Modefy venv has no requests/flask.
+"""
+from __future__ import annotations
+
+import io
+import json
+import mimetypes
+import os
+import time
+import uuid
+import urllib.error
+import urllib.request
+
+DEFAULT_STEPS = 25
+
+
+class Hi3DError(Exception):
+    pass
+
+
+def _base() -> str:
+    return (os.environ.get("HI3D_API_URL") or "").rstrip("/")
+
+
+def _token() -> str:
+    return (os.environ.get("HI3D_API_TOKEN") or "").strip()
+
+
+def _timeout() -> float:
+    return float(os.environ.get("HI3D_TIMEOUT_SECONDS", "5400") or 5400)
+
+
+def _poll() -> float:
+    return float(os.environ.get("HI3D_POLL_SECONDS", "20") or 20)
+
+
+def configured() -> bool:
+    return bool(_base())
+
+
+def _request(url, method="GET", headers=None, data=None):
+    headers = dict(headers or {})
+    if _token():
+        headers["Authorization"] = "Bearer " + _token()
+    req = urllib.request.Request(url, method=method, headers=headers, data=data)
+    return urllib.request.urlopen(req, timeout=120)
+
+
+def _json(url):
+    with _request(url) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _multipart(fields, files):
+    boundary = "----modefyHi3D" + uuid.uuid4().hex
+    body = io.BytesIO()
+    for name, value in fields:
+        body.write(
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+             f"{value}\r\n").encode("utf-8")
+        )
+    for name, (path, filename) in files.items():
+        ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        body.write(
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+             f"Content-Type: {ctype}\r\n\r\n").encode("utf-8")
+        )
+        with open(path, "rb") as fh:
+            body.write(fh.read())
+        body.write(b"\r\n")
+    body.write(f"--{boundary}--\r\n".encode("utf-8"))
+    return body.getvalue(), "multipart/form-data; boundary=" + boundary
+
+
+def _submit(image, resolution, steps, seed):
+    fields = [("resolution", str(resolution)), ("num_inference_steps", str(steps))]
+    if seed is not None:
+        fields.append(("seed", str(int(seed))))
+    payload, ctype = _multipart(fields, {"image": (image, os.path.basename(image))})
+    try:
+        with _request(_base() + "/jobs", method="POST", headers={"Content-Type": ctype}, data=payload) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise Hi3DError(f"Hi3D submit failed ({exc.code}): {detail}") from exc
+    rid = str(body.get("id") or "")
+    if not rid:
+        raise Hi3DError("Hi3D submit response had no job id")
+    return rid
+
+
+def _download(url, dest):
+    with _request(url) as resp:
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                fh.write(chunk)
+
+
+def generate(image, job_dir, emit, job_id, settings=None):
+    if not configured():
+        raise Hi3DError(
+            "Hi3D Kaggle API is not configured. Add HI3D_API_URL in /etc/modefy/modefy.env."
+        )
+    settings = settings or {}
+    resolution = str(settings.get("resolution", "1024"))
+    steps = int(settings.get("num_inference_steps", DEFAULT_STEPS))
+    seed = settings.get("seed")
+
+    emit(28, "Submitting to Hi3D Kaggle API")
+    job = _submit(image, resolution, steps, seed)
+
+    started = time.time()
+    last = -1
+    status = {}
+    while True:
+        status = _json(_base() + "/jobs/" + job)
+        state = str(status.get("status") or "running").lower()
+        pct = int(status.get("progress") or 0)
+        em_pct = 32 + int(max(0, min(pct, 100)) * 0.52)
+        if em_pct != last:
+            emit(em_pct, f"Hi3D refinement {pct}%")
+            last = em_pct
+        if state == "done":
+            break
+        if state == "failed":
+            raise Hi3DError(str(status.get("error") or "Hi3D job failed"))
+        if time.time() - started > _timeout():
+            raise Hi3DError("Hi3D job timed out")
+        time.sleep(_poll())
+
+    emit(90, "Downloading refined mesh")
+    glb = os.path.join(job_dir, "hi3d_refined.glb")
+    url = str(status.get("glb_url") or "").strip()
+    try:
+        if url:
+            _download(url, glb)
+        else:
+            _download(_base() + "/jobs/" + job + "/output", glb)
+    except urllib.error.HTTPError as exc:
+        raise Hi3DError(f"Hi3D download failed ({exc.code})") from exc
+    if not os.path.exists(glb) or os.path.getsize(glb) == 0:
+        raise Hi3DError("Hi3D returned an empty GLB")
+    return {"glb": glb, "id": job, "url": _base() + "/jobs/" + job}

@@ -52,12 +52,26 @@
         </section>
 
         <section class="section">
-          <div class="section-head"><h2>Style direction</h2><span class="hint" id="flux-status">FLUX: checking…</span></div>
-          <textarea id="style-prompt" maxlength="800" rows="3" placeholder="Describe the final mesh — e.g. smooth matte vinyl figurine, simplified clothing, slightly oversized head, neutral pose, clean surfaces"></textarea>
-          <label class="check">
-            <input type="checkbox" id="use-flux" disabled />
-            <span><strong>Three-view FLUX pass</strong><small>Generate front, side and back views before reconstruction.</small></span>
-          </label>
+          <div class="section-head"><h2>Creation path</h2><span class="hint" id="flux-status">FLUX: checking…</span></div>
+          <div class="path-grid">
+            <label class="path-card">
+              <input type="radio" name="path" value="direct" checked />
+              <span class="path-copy"><strong>Single image</strong><small>Bypass FLUX. Send the uploaded photo straight to Hunyuan.</small></span>
+            </label>
+            <label class="path-card">
+              <input type="radio" name="path" value="multiview" />
+              <span class="path-copy"><strong>Three FLUX views</strong><small>Generate left, right and back angles, review them, then run multiview.</small></span>
+            </label>
+          </div>
+          <div class="flux-options" id="flux-options" hidden>
+            <textarea id="style-prompt" maxlength="800" rows="3" placeholder="Describe the final mesh — e.g. smooth matte vinyl figurine, simplified clothing, neutral pose, clean surfaces"></textarea>
+            <div class="field">
+              <div class="field-row"><label for="strength">Change from original</label><output id="strength-out">Balanced</output></div>
+              <input id="strength" type="range" min="0" max="100" step="5" value="50" />
+              <div class="scale-labels"><span>Faithful</span><span>Balanced</span><span>Bold</span></div>
+            </div>
+          </div>
+          <p class="tip" id="path-note">No FLUX pass: the uploaded photo goes to the engine after you review it.</p>
         </section>
 
         <section class="section">
@@ -67,6 +81,7 @@
             <select id="engine">
               <option value="triposr" selected>TripoSR · local CPU</option>
               <option value="hunyuan" disabled>Hunyuan3D 2.1 · Kaggle GPU</option>
+              <option value="hi3d" disabled>Hi3D v1.0 · Kaggle API</option>
             </select>
             <p class="tip" id="engine-note">Local CPU reconstruction, about 3 minutes.</p>
           </div>
@@ -78,6 +93,31 @@
             <div class="field-row"><label for="detail">Surface detail</label><output id="detail-out">Balanced</output></div>
             <input id="detail" type="range" min="0" max="3" step="1" value="1" />
             <div class="scale-labels"><span>Draft</span><span>Balanced</span><span>Fine</span><span>High</span></div>
+          </div>
+          <div class="field">
+            <label for="texture">Output</label>
+            <select id="texture">
+              <option value="on" selected>Textured · PBR</option>
+              <option value="off">Geometry only · no texture</option>
+            </select>
+            <p class="tip" id="texture-note">Geometry only skips Hunyuan's paint stage — faster, and returns an untextured mesh.</p>
+          </div>
+          <div class="field">
+            <label for="portrait">Portrait likeness</label>
+            <select id="portrait">
+              <option value="off" selected>Off</option>
+              <option value="on">On · match the face</option>
+            </select>
+            <p class="tip" id="portrait-note">Crops and restores the face first, then reconstructs with identity-preserving settings.</p>
+          </div>
+          <div class="field">
+            <label for="comfy">ComfyUI finish</label>
+            <select id="comfy">
+              <option value="off" selected>Off</option>
+              <option value="local">On · Local (127.0.0.1:8188)</option>
+              <option value="vast">On · Vast.ai GPU (82.98.239.122:8188)</option>
+            </select>
+            <p class="tip" id="comfy-note">Runs the ComfyUI post workflow. Vast.ai uses the remote ComfyUI server at 82.98.239.122:8188 for generation/post-processing.</p>
           </div>
           <div class="field-grid">
             <div class="field">
@@ -100,7 +140,7 @@
         </section>
 
         <button class="primary" id="generate" disabled>
-          <span>Generate 3D model</span>
+          <span>Continue to review</span>
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m7 4 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
 
@@ -127,10 +167,12 @@
         <div class="stage-top">
           <div class="segmented" role="group" aria-label="View mode">
             <button class="seg active" data-view="solid">Solid</button>
+            <button class="seg" data-view="plain" title="Hide the texture and show the bare geometry">Untextured</button>
             <button class="seg" data-view="wire">Wireframe</button>
             <button class="seg" data-view="normals">Normals</button>
           </div>
           <div class="stage-actions">
+            <button class="ghost" id="chat-toggle" title="Open the stage assistant">Assistant</button>
             <button class="ghost" id="reset-view" title="Reset camera">Reset view</button>
             <button class="ghost" id="screenshot" title="Save a PNG render">Snapshot</button>
           </div>
@@ -147,6 +189,51 @@
             <div class="spinner"></div>
             <p id="loading-text">Building geometry…</p>
           </div>
+          <div class="review" id="review" hidden>
+            <div class="review-head">
+              <div>
+                <h2 id="review-title">Review before reconstruction</h2>
+                <p id="review-sub">Check the images and prompt before anything is sent to the engine.</p>
+              </div>
+              <span class="pill subtle" id="review-path"></span>
+            </div>
+            <div class="review-grid" id="review-grid"></div>
+            <div class="review-controls" id="review-controls">
+              <label class="review-field" id="review-prompt-field">Style prompt
+                <textarea id="review-prompt" rows="2" maxlength="800" placeholder="Describe the restyle for the FLUX views"></textarea>
+              </label>
+              <div class="review-field" id="review-strength-field">
+                <div class="field-row"><label for="review-strength">Change from original</label><output id="review-strength-out">Balanced</output></div>
+                <input id="review-strength" type="range" min="0" max="100" step="5" value="50" />
+                <div class="scale-labels"><span>Faithful</span><span>Balanced</span><span>Bold</span></div>
+              </div>
+            </div>
+            <div class="review-actions">
+              <label class="review-inline" for="review-texture">Output
+                <select id="review-texture">
+                  <option value="on">Textured · PBR</option>
+                  <option value="off">Geometry only · no texture</option>
+                </select>
+              </label>
+              <button class="ghost" id="review-regenerate" type="button">Regenerate all views</button>
+              <button class="ghost" id="review-switch" type="button">Use three FLUX views</button>
+              <button class="primary" id="review-confirm" type="button"><span>Confirm &amp; generate</span></button>
+              <span class="review-inline" id="review-likeness" hidden>Likeness —</span>
+            </div>
+            <p class="tip" id="review-hint"></p>
+          </div>
+          <section class="chat" id="chat" hidden aria-label="Stage assistant">
+            <header class="chat-head">
+              <strong>Stage assistant</strong>
+              <button class="ghost" id="chat-close" type="button">Close</button>
+            </header>
+            <div class="chat-log" id="chat-log"></div>
+            <div class="chat-quick" id="chat-quick"></div>
+            <form class="chat-form" id="chat-form">
+              <input id="chat-input" placeholder="e.g. regenerate the back view" autocomplete="off" maxlength="600" />
+              <button class="ghost" type="submit">Send</button>
+            </form>
+          </section>
           <div class="viewer-label" id="viewer-label" hidden></div>
         </div>
 
@@ -170,6 +257,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v12.js"></script>
+  <script defer src="./dist/app.v17.js"></script>
 </body>
 </html>

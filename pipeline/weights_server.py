@@ -27,6 +27,11 @@ INCLUDE = (
     "tencent/Hunyuan3D-2.1/",
     "facebook/dinov2-giant/",
 )
+MV_INCLUDE = "tencent/Hunyuan3D-2mv/"
+MV_FILES = (
+    "tencent/Hunyuan3D-2mv/hunyuan3d-dit-v2-mv/model.fp16.ckpt",
+    "tencent/Hunyuan3D-2mv/hunyuan3d-dit-v2-mv/config.yaml",
+)
 STANDALONE = {"RealESRGAN_x4plus.pth", "u2net/u2net.onnx"}
 EXCLUDE_PARTS = {".cache", ".git", "__pycache__"}
 EXCLUDE_NAMES = {"dataset-metadata.json", "_STAGED"}
@@ -45,11 +50,12 @@ def included(rel: str) -> bool:
     parts = rel.split("/")
     if any(part in EXCLUDE_PARTS or part.startswith(".") for part in parts):
         return False
-    return rel in STANDALONE or rel.startswith(INCLUDE)
+    return rel in STANDALONE or rel.startswith(INCLUDE) or rel.startswith(MV_INCLUDE)
 
 
 def manifest() -> dict:
     files = []
+    mv_files = []
     total = 0
     for path in ROOT.rglob("*"):
         if not path.is_file():
@@ -58,10 +64,16 @@ def manifest() -> dict:
         if not included(rel):
             continue
         size = path.stat().st_size
-        files.append({"path": rel, "size": size})
+        entry = {"path": rel, "size": size}
+        if rel.startswith(MV_INCLUDE):
+            mv_files.append(entry)
+            continue
+        files.append(entry)
         total += size
     files.sort(key=lambda item: item["path"])
+    mv_files.sort(key=lambda item: item["path"])
     present = {item["path"] for item in files}
+    mv_present = {item["path"] for item in mv_files}
     ready = all(rel in present for rel in REQUIRED)
     return {
         "version": 1,
@@ -69,6 +81,8 @@ def manifest() -> dict:
         "total": total,
         "files": files,
         "required": list(REQUIRED),
+        "mv_ready": all(rel in mv_present for rel in MV_FILES),
+        "mv_files": mv_files,
     }
 
 

@@ -14,6 +14,9 @@ const state = {
   view: "solid",
   model: null,
   hunyuanReady: false,
+  hi3dReady: false,
+  chatOpen: false,
+  reviewKey: "",
 };
 
 const detailMap = [
@@ -227,6 +230,8 @@ function clearModel() {
   state.model = null;
 }
 
+const plainMaterial = new THREE.MeshStandardMaterial({ color: 0xc6cad1, roughness: 0.86, metalness: 0.02, side: THREE.FrontSide });
+
 function applyView(mode) {
   if (!viewer) return;
   state.view = mode;
@@ -236,6 +241,11 @@ function applyView(mode) {
     if (mode === "solid") {
       if (o.userData.originalMaterial) o.material = o.userData.originalMaterial;
       if (o.material) o.material.wireframe = false;
+    } else if (mode === "plain") {
+      if (!o.material) return;
+      if (!o.userData.originalMaterial) o.userData.originalMaterial = o.material;
+      o.material = plainMaterial;
+      o.material.wireframe = false;
     } else if (mode === "wire") {
       if (!o.userData.originalMaterial) o.userData.originalMaterial = o.material;
       if (o.material) {
@@ -318,6 +328,8 @@ function statsFor(job) {
   if (s.watertight !== undefined) items.push(["Mesh", s.watertight ? "Watertight" : "Needs repair"]);
   if (s.volumeCm3) items.push(["Volume", `${s.volumeCm3} cm³`]);
   if (s.rig) items.push(["Rig", s.rig]);
+  if (s.texture !== undefined) items.push(["Texture", s.texture ? "PBR" : "Geometry only"]);
+  if (s.likeness) items.push(["Likeness", `${s.likeness.best.cosine.toFixed(2)} ${s.likeness.passed ? "pass" : "below bar"}`]);
   if (s.hollow) items.push(["Shell", "2 mm hollow"]);
   $("stats").innerHTML = items.map(([k, v]) => `<div class="stat"><small>${escapeHtml(k)}</small><strong>${escapeHtml(String(v))}</strong></div>`).join("");
   const views = ["view-front.png", "view-left.png", "view-right.png", "view-back.png"].filter((name) => job.files?.[name]);
@@ -368,10 +380,16 @@ async function showJob(job, scroll = false) {
   state.job = job;
   setProgress(job);
   renderHistory();
+  renderChat(job);
+  if (job.status === "review") {
+    showReview(job, scroll);
+    return;
+  }
+  hideReview();
   $("result").hidden = job.status !== "done";
   if (job.status !== "done") clearModel();
-  if (job.status === "done" && job.files?.["model.glb"]) {
-    if (viewer) {
+  if (job.status === "done") {
+    if (job.files?.["model.glb"] && viewer) {
       try {
         await loadModel(`${BASE}api/jobs/${job.id}/files/model.glb`);
       } catch {
@@ -391,7 +409,7 @@ function escapeHtml(s) {
 
 function renderHistory() {
   const el = $("history");
-  const done = state.jobs.filter((j) => j.status === "done" || j.status === "failed" || j.status === "running" || j.status === "queued");
+  const done = state.jobs.filter((j) => j.status === "done" || j.status === "review" || j.status === "failed" || j.status === "running" || j.status === "queued");
   $("history-count").textContent = done.length ? `${done.length} model${done.length === 1 ? "" : "s"}` : "";
   if (!done.length) {
     el.innerHTML = `<p class="empty-note">Your generated models appear here.</p>`;
@@ -401,7 +419,7 @@ function renderHistory() {
   el.innerHTML = done
     .slice(0, 60)
     .map((j) => {
-      const removable = j.status === "done" || j.status === "failed" || j.status === "cancelled";
+      const removable = j.status === "done" || j.status === "review" || j.status === "failed" || j.status === "cancelled";
       return `<div class="history-row">
         <button type="button" class="history-item ${state.job?.id === j.id ? "active" : ""}" data-id="${j.id}">
           <img src="${BASE}api/jobs/${j.id}/image" alt="" loading="lazy" />
@@ -431,6 +449,7 @@ function renderHistory() {
           state.job = null;
           clearModel();
           $("result").hidden = true;
+          $("review").hidden = true;
           $("job-card").hidden = true;
           $("downloads").innerHTML = "";
           $("job-error").hidden = true;
@@ -469,12 +488,13 @@ function pollJob(id) {
       if (prev >= 0) state.jobs[prev] = job;
       else state.jobs.unshift(job);
       setProgress(job);
-      if (job.status === "done" || job.status === "failed" || job.status === "cancelled") {
+      if (job.status === "done" || job.status === "failed" || job.status === "cancelled" || job.status === "review") {
         clearInterval(state.poll);
         state.poll = null;
         $("generate").disabled = !state.file;
         await refreshJobs();
         await showJob(job);
+        if (job.status === "review") toast("Review the images and prompt, then confirm to send.");
         if (job.status === "done") toast("Model ready — STL, OBJ and rigged GLB exported.");
         if (job.status === "failed") toast("Generation failed. See the message in the job card.");
       }
@@ -485,6 +505,7 @@ function pollJob(id) {
 async function generate() {
   if (!state.file) return;
   const d = detailMap[Number($("detail").value)];
+  const path = currentPath();
   const fd = new FormData();
   fd.append("image", state.file);
   fd.append("name", state.file.name.replace(/\.[^.]+$/, ""));
@@ -494,8 +515,12 @@ async function generate() {
   fd.append("rig", $("rig").value);
   fd.append("base", $("base").value);
   fd.append("stylePrompt", $("style-prompt").value.trim());
-  fd.append("engine", $("engine").value);
-  fd.append("useFlux", $("engine").value === "hunyuan" || $("use-flux").checked ? "on" : "off");
+  fd.append("changeStrength", String(Number($("strength").value) / 100));
+  fd.append("texture", $("texture").value);
+  fd.append("portrait", $("portrait").value);
+  fd.append("comfy", $("comfy").value);
+  fd.append("path", path);
+  fd.append("engine", path === "multiview" ? "hunyuan" : $("engine").value);
 
   $("generate").disabled = true;
   $("result").hidden = true;
@@ -508,10 +533,267 @@ async function generate() {
     if (!res.ok) throw new Error(data.error || "Upload failed");
     state.jobs.unshift(data.job);
     await showJob(data.job, true);
-    pollJob(data.job.id);
+    if (data.job.status === "review") $("generate").disabled = !state.file;
+    else pollJob(data.job.id);
   } catch (err) {
     toast(err.message || "Could not start generation.");
     $("generate").disabled = !state.file;
+  }
+}
+
+function currentPath() {
+  const input = document.querySelector('input[name="path"]:checked');
+  return input?.value === "multiview" ? "multiview" : "direct";
+}
+
+function strengthLabel(value) {
+  const v = Math.max(0, Math.min(100, Number(value) || 0));
+  return v <= 25 ? `Faithful · ${v}%` : v >= 75 ? `Bold · ${v}%` : `Balanced · ${v}%`;
+}
+
+function setRangeFill(input) {
+  const min = Number(input.min);
+  const max = Number(input.max);
+  const pct = ((Number(input.value) - min) / (max - min)) * 100;
+  input.style.setProperty("--fill", `${pct}%`);
+}
+
+function updatePathUI() {
+  const multi = currentPath() === "multiview";
+  $("flux-options").hidden = !multi;
+  if (multi) $("engine").value = "hunyuan";
+  $("path-note").textContent = multi
+    ? "FLUX generates left, right and back views. Nothing is sent to Kaggle until you review and confirm."
+    : "No FLUX pass: the uploaded photo goes to the engine after you review it.";
+  updateEngineUI();
+}
+
+function reviewImageUrl(job, name) {
+  return `${BASE}api/jobs/${job.id}/views/${name}?v=${encodeURIComponent(job.updatedAt || job.createdAt || "")}`;
+}
+
+function showReview(job, scroll = false) {
+  const multi = String(job.options?.path || "direct") === "multiview";
+  const strength = Math.round(Number(job.options?.changeStrength ?? 0.5) * 100);
+  const height = Number(job.options?.heightMm ?? 100);
+  const pathRadio = document.querySelector(`input[name="path"][value="${multi ? "multiview" : "direct"}"]`);
+  if (pathRadio && !pathRadio.disabled) pathRadio.checked = true;
+  $("style-prompt").value = String(job.options?.stylePrompt || "");
+  $("texture").value = job.options?.texture === false ? "off" : "on";
+  $("portrait").value = job.options?.portrait ? "on" : "off";
+  $("comfy").value = job.options?.comfyServer && job.options.comfyServer !== "off"
+    ? job.options.comfyServer
+    : (job.options?.comfy ? "local" : "off");
+  $("strength").value = String(strength);
+  $("strength-out").textContent = strengthLabel(strength);
+  setRangeFill($("strength"));
+  $("height").value = String(height);
+  $("height-out").textContent = `${height} mm`;
+  setRangeFill($("height"));
+  const jobEngine = String(job.options?.engine || "triposr");
+  if (jobEngine === "hi3d" && state.hi3dReady) $("engine").value = "hi3d";
+  else if (state.hunyuanReady) $("engine").value = jobEngine === "hunyuan" ? "hunyuan" : "triposr";
+  updatePathUI();
+  const isHi3d = jobEngine === "hi3d";
+  $("review").hidden = false;
+  $("stage-empty").hidden = true;
+  $("loading").hidden = true;
+  $("result").hidden = true;
+  $("review-title").textContent = multi ? "Review the three FLUX views" : isHi3d ? "Review the source image for Hi3D" : "Review the source image";
+  $("review-sub").textContent = multi
+    ? "Check every angle and the prompt. Regenerate anything that drifted, then confirm to send the reviewed views to Hunyuan multiview."
+    : isHi3d
+      ? "Confirm to send the reviewed photo to Hi3D on Kaggle for high-resolution geometry refinement."
+      : "Check the photo and settings. Confirm to send the single image straight to the engine — no FLUX pass.";
+  const textureControl = $("review-texture")?.closest(".review-inline");
+  if (textureControl) textureControl.hidden = isHi3d;
+  $("review-path").textContent = multi ? "FLUX multiview" : "Single image";
+  const views = job.views || {};
+  const names = multi ? ["front", "left", "right", "back"] : ["front"];
+  $("review-grid").innerHTML = names
+    .map((name) => {
+      const has = Boolean(views[name]);
+      const isSource = name === "front" && views.front === job.source;
+      const image = has
+        ? `<img src="${reviewImageUrl(job, name)}" alt="${escapeHtml(name)} view" />`
+        : `<div class="review-empty">No ${escapeHtml(name)} view yet</div>`;
+      const regen = multi && !isSource ? `<button type="button" class="tile-regen" data-regen="${name}">Regenerate</button>` : "";
+      return `<figure class="review-tile">${image}<figcaption><span>${escapeHtml(name)}${isSource ? ' <span class="tile-tag">· source</span>' : ""}</span>${regen}</figcaption></figure>`;
+    })
+    .join("");
+  $("review-controls").hidden = !multi;
+  $("review-prompt-field").hidden = !multi;
+  $("review-strength-field").hidden = !multi;
+  $("review-regenerate").hidden = !multi;
+  $("review-texture").value = job.options?.texture === false ? "off" : "on";
+  const likeness = job.stats?.likeness;
+  $("review-likeness").hidden = !likeness;
+  if (likeness) $("review-likeness").textContent = `Likeness ${likeness.best.cosine.toFixed(2)}`;
+  $("review-switch").textContent = multi ? "Use single image instead" : "Use three FLUX views";
+  $("review-prompt").value = String(job.options?.stylePrompt || "");
+  $("review-strength").value = String(strength);
+  $("review-strength-out").textContent = strengthLabel(strength);
+  setRangeFill($("review-strength"));
+  $("review-confirm").innerHTML = `<span>${multi ? "Confirm &amp; run multiview" : `Confirm &amp; send to ${escapeHtml(job.engine || "engine")}`}</span>`;
+  $("review-confirm").disabled = false;
+  $("review-hint").textContent = multi
+    ? "The prompt and change strength only affect the FLUX views. Geometry only skips Hunyuan's paint stage; textured bakes PBR on the second GPU."
+    : isHi3d
+      ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. The Kaggle workspace generates its coarse mesh internally."
+      : "No FLUX: the reviewed photo is exactly what the engine receives. Geometry only skips Hunyuan's paint stage; textured bakes PBR on the second GPU.";
+  if (state.reviewKey !== job.id) {
+    state.reviewKey = job.id;
+    openChat();
+  }
+  if (scroll) $("review").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function hideReview() {
+  $("review").hidden = true;
+}
+
+async function saveReview(patch) {
+  if (!state.job || state.job.status !== "review") return null;
+  try {
+    const res = await fetch(`${BASE}api/jobs/${state.job.id}/review`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (res.ok && data.job) {
+      state.job = data.job;
+      const index = state.jobs.findIndex((j) => j.id === data.job.id);
+      if (index >= 0) state.jobs[index] = data.job;
+      renderHistory();
+      return data.job;
+    }
+  } catch {}
+  return null;
+}
+
+async function confirmReview() {
+  if (!state.job) return;
+  const multi = String(state.job.options?.path) === "multiview";
+  $("review-confirm").disabled = true;
+  await saveReview({
+    stylePrompt: $("review-prompt").value.trim(),
+    changeStrength: Number($("review-strength").value) / 100,
+    texture: $("review-texture").value === "on",
+  });
+  try {
+    const res = await fetch(`${BASE}api/jobs/${state.job.id}/confirm`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not confirm this job.");
+    await showJob(data.job);
+    pollJob(data.job.id);
+    toast(multi ? "Confirmed — running Hunyuan multiview." : "Confirmed — sending to the engine.");
+  } catch (err) {
+    toast(err.message || "Could not confirm this job.");
+    $("review-confirm").disabled = false;
+  }
+}
+
+async function regenerateViews(views) {
+  if (!state.job) return;
+  const list = views && views.length ? views : ["left", "right", "back"];
+  try {
+    const res = await fetch(`${BASE}api/jobs/${state.job.id}/regenerate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        views: list,
+        stylePrompt: $("review-prompt").value.trim(),
+        changeStrength: Number($("review-strength").value) / 100,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not regenerate the views.");
+    await showJob(data.job);
+    pollJob(data.job.id);
+    toast(`Regenerating ${list.join(", ")}…`);
+  } catch (err) {
+    toast(err.message || "Could not regenerate the views.");
+  }
+}
+
+async function switchPath() {
+  if (!state.job) return;
+  const multi = String(state.job.options?.path || "direct") === "multiview";
+  if (multi) {
+    const job = await saveReview({ path: "direct" });
+    if (job) showJob(job);
+    toast("Switched to the single-image path.");
+  } else {
+    await regenerateViews();
+  }
+}
+
+function chatChips(job) {
+  if (!job) return ["What's next?", "How does this work?"];
+  if (job.status === "review") {
+    return String(job.options?.path) === "multiview"
+      ? ["What's next?", "Regenerate back", "Closer to photo", "Geometry only", "Send it"]
+      : ["What's next?", "Use multiview", "Geometry only", "Send it"];
+  }
+  if (job.status === "running" || job.status === "queued") return ["Status"];
+  return ["Status", "What's next?"];
+}
+
+function renderChat(job = state.job) {
+  const log = $("chat-log");
+  if (!log) return;
+  const messages = job?.chat || [];
+  if (!job) {
+    log.innerHTML = `<div class="chat-msg assistant">Upload a photo to start. I can guide the stages, change the prompt, regenerate views or confirm the build.</div>`;
+  } else if (!messages.length) {
+    log.innerHTML = `<div class="chat-msg assistant">I'll guide this job through its stages. Ask “what's next” at any time.</div>`;
+  } else {
+    log.innerHTML = messages
+      .map((m) => `<div class="chat-msg ${m.role === "user" ? "user" : "assistant"}">${escapeHtml(m.text)}</div>`)
+      .join("");
+  }
+  log.scrollTop = log.scrollHeight;
+  $("chat-quick").innerHTML = chatChips(job)
+    .map((text) => `<button type="button" data-chip="${escapeHtml(text)}">${escapeHtml(text)}</button>`)
+    .join("");
+  $("chat-input").disabled = !job;
+  $("chat-input").placeholder = job ? "e.g. regenerate the back view" : "Upload a photo first";
+}
+
+function openChat() {
+  state.chatOpen = true;
+  $("chat").hidden = false;
+  document.querySelector(".stage")?.classList.add("chat-open");
+  renderChat(state.job);
+}
+
+function closeChat() {
+  state.chatOpen = false;
+  $("chat").hidden = true;
+  document.querySelector(".stage")?.classList.remove("chat-open");
+}
+
+async function sendChat(text) {
+  const message = String(text || "").trim();
+  if (!message) return;
+  if (!state.job) {
+    toast("Upload a photo first — the assistant works on a job.");
+    return;
+  }
+  $("chat-input").value = "";
+  try {
+    const res = await fetch(`${BASE}api/jobs/${state.job.id}/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "The assistant could not answer.");
+    await showJob(data.job);
+    if (data.job.status === "queued" || data.job.status === "running") pollJob(data.job.id);
+  } catch (err) {
+    toast(err.message || "The assistant could not answer.");
   }
 }
 
@@ -626,8 +908,43 @@ function bind() {
     updateRange($("detail"));
   });
   $("engine").addEventListener("change", () => {
-    if ($("engine").value === "hunyuan") $("use-flux").checked = true;
     updateEngineUI();
+  });
+  document.querySelectorAll('input[name="path"]').forEach((radio) => radio.addEventListener("change", updatePathUI));
+  $("strength").addEventListener("input", () => {
+    $("strength-out").textContent = strengthLabel(Number($("strength").value));
+    setRangeFill($("strength"));
+  });
+  $("review-confirm").addEventListener("click", confirmReview);
+  $("review-regenerate").addEventListener("click", () => regenerateViews());
+  $("review-switch").addEventListener("click", switchPath);
+  $("review-grid").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-regen]");
+    if (button) regenerateViews([button.dataset.regen]);
+  });
+  $("review-prompt").addEventListener("change", () => saveReview({ stylePrompt: $("review-prompt").value.trim() }));
+  $("review-strength").addEventListener("input", () => {
+    const value = Number($("review-strength").value);
+    $("review-strength-out").textContent = strengthLabel(value);
+    setRangeFill($("review-strength"));
+  });
+  $("review-strength").addEventListener("change", () =>
+    saveReview({ changeStrength: Number($("review-strength").value) / 100 }),
+  );
+  $("review-texture").addEventListener("change", () => saveReview({ texture: $("review-texture").value === "on" }));
+  $("texture").addEventListener("change", () => {
+    updateEngineUI();
+    if (state.job?.status === "review") saveReview({ texture: $("texture").value === "on" });
+  });
+  $("chat-toggle").addEventListener("click", () => (state.chatOpen ? closeChat() : openChat()));
+  $("chat-close").addEventListener("click", closeChat);
+  $("chat-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendChat($("chat-input").value);
+  });
+  $("chat-quick").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-chip]");
+    if (button) sendChat(button.dataset.chip);
   });
   $("generate").addEventListener("click", generate);
   $("cancel").addEventListener("click", async () => {
@@ -674,19 +991,38 @@ function bind() {
   }
   updateRange($("height"));
   updateRange($("detail"));
+  $("strength-out").textContent = strengthLabel(Number($("strength").value));
+  setRangeFill($("strength"));
+  updatePathUI();
 }
 
 function updateEngineUI() {
-  const hunyuan = $("engine").value === "hunyuan";
+  const pathMulti = currentPath() === "multiview";
+  const hunyuan = pathMulti || $("engine").value === "hunyuan";
+  const isHi3d = !pathMulti && $("engine").value === "hi3d";
   const pill = $("engine-pill");
-  if (pill) pill.innerHTML = `<i></i> ${hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
-  if (hunyuan) {
-    $("estimate").textContent = "Hunyuan3D 2.1 via Kaggle: roughly 15–30 min, textured PBR output. The licence excludes the UK, EU and South Korea.";
+  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? "Hi3D · Kaggle API" : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
+  $("texture-note").textContent = isHi3d
+    ? "Hi3D v1.0 outputs geometry only — no texture pass is run."
+    : hunyuan
+      ? "Geometry only skips Hunyuan's paint stage — faster, and returns an untextured mesh."
+      : "TripoSR always outputs geometry; High mode bakes view colours when texture is on.";
+  if (pathMulti) {
+    $("estimate").textContent =
+      "FLUX views first, then Hunyuan3D multiview on Kaggle: roughly 15–30 min plus 1–3 min for the views. Nothing runs until you confirm the review.";
+  } else if (isHi3d) {
+    const choice = detailMap[Number($("detail").value)];
+    $("estimate").textContent =
+      `Hi3D v1.0 on Kaggle refines high-resolution geometry from the reviewed photo (${choice.quality} → resolution ${choice.quality === "draft" ? 512 : choice.quality === "balanced" ? 1024 : 1536}). Expect several minutes on a GPU; geometry only. Nothing runs until you confirm the review.`;
+  } else if (hunyuan) {
+    $("estimate").textContent =
+      "Single image to Hunyuan3D 2.1 on Kaggle: roughly 15–30 min, textured PBR output. The licence excludes the UK, EU and South Korea. Nothing runs until you confirm the review.";
   } else {
     const choice = detailMap[Number($("detail").value)];
-    $("estimate").textContent = choice.quality === "high"
-      ? "High: 256-resolution extraction with 4 views and colour bake. Expect 5–8 min on this CPU."
-      : "Estimate: about 3 min on this CPU. Exports are watertight, millimetre-scaled and sit flat on the bed.";
+    $("estimate").textContent =
+      choice.quality === "high"
+        ? "High: 256-resolution extraction with colour bake. Expect 5–8 min on this CPU after you confirm the review."
+        : "About 3 min on this CPU after you confirm the review. Exports are watertight, millimetre-scaled and sit flat on the bed.";
   }
 }
 
@@ -696,7 +1032,6 @@ async function loadConfig() {
     const data = await res.json();
     const ready = Boolean(data.flux?.configured);
     const chain = data.flux?.cloudflare && data.flux?.bfl ? "Cloudflare → BFL" : data.flux?.cloudflare ? "Cloudflare" : data.flux?.bfl ? "BFL" : "not configured";
-    $("use-flux").disabled = !ready;
     $("flux-status").textContent = ready ? `FLUX: ${chain}` : "FLUX: not configured";
     $("flux-status").title = ready ? `FLUX provider chain: ${chain}` : "Add Cloudflare Workers AI or BFL credentials in /etc/modefy/modefy.env";
 
@@ -708,10 +1043,27 @@ async function loadConfig() {
       option.textContent = state.hunyuanReady ? "Hunyuan3D 2.1 · Kaggle GPU" : "Hunyuan3D 2.1 · not configured";
     }
     if (!state.hunyuanReady && $("engine").value === "hunyuan") $("engine").value = "triposr";
+    const hi = data.hi3d || {};
+    state.hi3dReady = Boolean(hi.configured);
+    const hi3dOption = document.querySelector('#engine option[value="hi3d"]');
+    if (hi3dOption) {
+      hi3dOption.disabled = !state.hi3dReady;
+      hi3dOption.textContent = state.hi3dReady ? "Hi3D v1.0 · Kaggle API" : "Hi3D v1.0 · not configured";
+    }
+    if (!state.hi3dReady && $("engine").value === "hi3d") $("engine").value = "triposr";
+    const multiRadio = document.querySelector('input[name="path"][value="multiview"]');
+    if (multiRadio && (!ready || !state.hunyuanReady)) {
+      multiRadio.disabled = true;
+      multiRadio.closest(".path-card")?.classList.add("is-disabled");
+      if (currentPath() === "multiview") {
+        const direct = document.querySelector('input[name="path"][value="direct"]');
+        if (direct) direct.checked = true;
+      }
+    }
     $("engine-note").textContent = state.hunyuanReady
       ? `Runs on Kaggle T4 GPUs${hy.weightsDataset ? " with the cached weights dataset" : hy.weightsLocal ? " — local weights cached, but the Kaggle dataset is not attached" : " — weights download once per job"}. ${hy.licenseNote || ""}`
       : "Add KAGGLE_API_TOKEN and KAGGLE_USERNAME in /etc/modefy/modefy.env to enable the Kaggle GPU engine.";
-    updateEngineUI();
+    updatePathUI();
   } catch {
     $("flux-status").textContent = "FLUX: unavailable";
     $("engine-note").textContent = "Engine configuration unavailable.";
@@ -720,6 +1072,7 @@ async function loadConfig() {
 
 loadConfig();
 refreshJobs().then(() => {
-  const latest = state.jobs.find((j) => j.status === "done");
+  const latest = state.jobs.find((j) => j.status === "review") || state.jobs.find((j) => j.status === "done");
   if (latest) showJob(latest);
+  renderChat(state.job);
 });

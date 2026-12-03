@@ -31,7 +31,23 @@ HUNYUAN_PRESETS = {
     "balanced": {"steps": 40, "octree_resolution": 320, "max_faces": 100000},
     "fine": {"steps": 50, "octree_resolution": 384, "max_faces": 150000},
     "high": {"steps": 50, "octree_resolution": 384, "max_faces": 300000},
+    "portrait": {"steps": 50, "octree_resolution": 384, "max_faces": 200000},
 }
+PORTRAIT_TEXTURE_VIEWS = 8
+PORTRAIT_TEXTURE_RESOLUTION = 1024
+HI3D_PRESETS = {"draft": 512, "balanced": 1024, "fine": 1536, "high": 1536, "portrait": 1024}
+
+
+def hi3d_settings(opts: dict) -> dict:
+    quality = str(opts.get("quality", "balanced")).lower()
+    settings = {
+        "resolution": HI3D_PRESETS.get(quality, 1024),
+        "num_inference_steps": int(os.environ.get("HI3D_STEPS", "25") or 25),
+    }
+    seed = os.environ.get("HI3D_SEED")
+    if seed:
+        settings["seed"] = int(seed)
+    return settings
 
 
 def hunyuan_detail_settings(opts: dict) -> dict:
@@ -39,7 +55,7 @@ def hunyuan_detail_settings(opts: dict) -> dict:
     preset = HUNYUAN_PRESETS.get(quality, HUNYUAN_PRESETS["balanced"])
     detail = min(2.0, max(0.2, float(opts.get("detail", 0.6) or 0.6)))
     scale = 0.5 + detail * 0.5
-    max_faces = PRINT_TARGET_FACES if quality == "high" else int(
+    max_faces = preset["max_faces"] if quality in ("high", "portrait") else int(
         min(PRINT_TARGET_FACES, max(40000, preset["max_faces"] * scale))
     )
     return {
@@ -48,8 +64,15 @@ def hunyuan_detail_settings(opts: dict) -> dict:
         "octree_resolution": preset["octree_resolution"],
         "num_chunks": 8000,
         "max_faces": max_faces,
-        "texture_views": 6,
-        "texture_resolution": 512,
+        "texture": bool(opts.get("texture", True)),
+        # 6 views @512 peaks at 13.4 GB and fits a 16 GB T4; 8 views peaks over 14 GB and OOMs.
+        # A 24 GB card can raise these through the environment.
+        "texture_views": int(os.environ.get("HY3D_TEXTURE_VIEWS", PORTRAIT_TEXTURE_VIEWS if quality == "portrait" else 6)),
+        "texture_resolution": int(
+            os.environ.get("HY3D_TEXTURE_RESOLUTION", PORTRAIT_TEXTURE_RESOLUTION if quality == "portrait" else 512)
+        ),
+        # High and portrait keep the baked 4096 atlas; other presets halve it to keep the GLB small.
+        "texture_downsample": quality not in ("high", "portrait"),
     }
 
 
@@ -484,6 +507,7 @@ def process_hunyuan(
     started: float,
     detail: float = 1.0,
     base_cut_mm: float | None = None,
+    with_texture: bool = True,
 ) -> tuple[dict, dict]:
     loaded = trimesh.load(glb_path, force="scene")
     if isinstance(loaded, trimesh.Trimesh):
@@ -525,13 +549,16 @@ def process_hunyuan(
     files = {"model.stl": "model.stl", "model.obj": "model.obj"}
 
     try:
+        if not with_texture:
+            raise RuntimeError("geometry-only run")
         textured.apply_scale(target_mm / float(textured.extents[1]) / 1000.0)
         tb = textured.bounds
         textured.apply_translation([-(tb[0][0] + tb[1][0]) / 2, -tb[0][1], -(tb[0][2] + tb[1][2]) / 2])
         textured.export(os.path.join(outdir, "model.glb"))
         files["model.glb"] = "model.glb"
     except Exception as exc:
-        print(f"Textured GLB export failed: {exc}", file=sys.stderr, flush=True)
+        if with_texture:
+            print(f"Textured GLB export failed: {exc}", file=sys.stderr, flush=True)
         glb_mesh = mesh_print.copy()
         glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
         glb_mesh.apply_scale(0.001)
@@ -550,7 +577,8 @@ def process_hunyuan(
         "watertight": bool(mesh_print.is_watertight),
         "windingConsistent": bool(mesh_print.is_winding_consistent),
         "volumeCm3": round(abs(float(mesh_print.volume)) / 1000.0, 2),
-        "rig": "None (textured Hunyuan)",
+        "rig": "None (textured Hunyuan)" if with_texture else "None (geometry only)",
+        "texture": with_texture,
         "flux": flux_note or "off",
         "resolution": "Kaggle T4",
         "seconds": round(time.time() - started, 1),
@@ -558,10 +586,113 @@ def process_hunyuan(
     return stats, files
 
 
+def _finalize_export(
+    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False
+):
+    emit(82, "Preparing print geometry")
+    raw_extent = mesh.extents
+    if raw_extent[2] <= 1e-9:
+        fail("Generated mesh is empty")
+    scale_mm = target_mm / float(raw_extent[2])
+    mesh.apply_scale(scale_mm)
+    mb = mesh.bounds
+    mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
+
+    mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
+
+    if base:
+        mesh_print = flatten_base(mesh_print, target_mm, base_cut_mm)
+
+    if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
+        mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
+    b = mesh_print.bounds
+    mesh_print.apply_translation([-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]])
+
+    if views:
+        try:
+            from visual_hull import constrain
+
+            mesh_print, hull_info = constrain(
+                mesh_print, views["front"], views["left"], views["back"], views.get("right"), resolution=96
+            )
+            if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
+                mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
+            hb = mesh_print.bounds
+            mesh_print.apply_translation([-(hb[0][0] + hb[1][0]) / 2, -(hb[0][1] + hb[1][1]) / 2, -hb[0][2]])
+            flux_note = f"4 FLUX views; hull {hull_info}"
+        except Exception as exc:
+            flux_note = f"3 FLUX views; hull skipped: {exc}"
+            print(flux_note, file=sys.stderr, flush=True)
+
+    if high_style:
+        try:
+            trimesh.smoothing.filter_humphrey(mesh_print, alpha=0.1, beta=0.35, iterations=6)
+            hb2 = mesh_print.bounds
+            mesh_print.apply_translation([0, 0, -hb2[0][2]])
+        except Exception as exc:
+            print(f"High-mode smoothing skipped: {exc}", file=sys.stderr, flush=True)
+        if views and bool(opts.get("texture", True)):
+            try:
+                bake_front_colors(mesh_print, views["front"])
+                flux_note += "; colour bake"
+            except Exception as exc:
+                print(f"Colour bake skipped: {exc}", file=sys.stderr, flush=True)
+
+    emit(88, "Writing STL and OBJ")
+    print_mesh = _cap_faces(mesh_print.copy())
+    print_mesh.export(os.path.join(outdir, "model.stl"))
+    files["model.stl"] = "model.stl"
+    print_mesh.export(os.path.join(outdir, "model.obj"))
+    files["model.obj"] = "model.obj"
+
+    emit(91, "Writing GLB")
+    glb_mesh = mesh_print.copy()
+    glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+    glb_mesh.apply_scale(0.001)
+    gb = glb_mesh.bounds
+    glb_mesh.apply_translation([-(gb[0][0] + gb[1][0]) / 2, -gb[0][1], -(gb[0][2] + gb[1][2]) / 2])
+    export_static_glb(glb_mesh, os.path.join(outdir, "model.glb"))
+    files["model.glb"] = "model.glb"
+
+    rig_label = "None"
+    rig_mode = str(opts.get("rig", "auto"))
+    if rig_mode != "none":
+        emit(95, "Building armature and skin")
+        try:
+            rig_label = export_rigged_glb(glb_mesh, os.path.join(outdir, "model-rigged.glb"), rig_mode)
+            if os.path.exists(os.path.join(outdir, "model-rigged.glb")):
+                files["model-rigged.glb"] = "model-rigged.glb"
+        except Exception as exc:
+            print(f"Rig export failed: {exc}", file=sys.stderr, flush=True)
+            rig_label = "None"
+
+    ext = print_mesh.extents
+    stats = {
+        "widthMm": round(float(ext[0]), 1),
+        "depthMm": round(float(ext[1]), 1),
+        "heightMm": round(float(ext[2]), 1),
+        "triangles": int(len(print_mesh.faces)),
+        "vertices": int(len(print_mesh.vertices)),
+        "watertight": bool(print_mesh.is_watertight),
+        "windingConsistent": bool(print_mesh.is_winding_consistent),
+        "volumeCm3": round(abs(float(print_mesh.volume)) / 1000.0, 2),
+        "rig": rig_label,
+        "texture": bool(opts.get("texture", True)),
+        "flux": flux_note or "off",
+        "resolution": resolution,
+        "seconds": round(time.time() - started, 1),
+    }
+    print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": engine_label}), flush=True)
+    emit(100, "Ready")
+    return stats, files
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
     ap.add_argument("--image", required=True)
+    ap.add_argument("--stage", choices=("views", "render"), default="render")
+    ap.add_argument("--views", default="left,right,back")
     args = ap.parse_args()
 
     started = time.time()
@@ -577,8 +708,10 @@ def main() -> None:
     base_cut_mm = opts.get("baseCutMm")
     base_cut_mm = float(base_cut_mm) if base_cut_mm is not None else None
     engine = str(opts.get("engine") or "triposr").lower()
-    use_flux = bool(opts.get("useFlux"))
+    path_mode = str(opts.get("path") or ("multiview" if opts.get("useFlux") else "direct"))
     style_prompt = str(opts.get("stylePrompt") or "")[:800]
+    change_strength = min(1.0, max(0.0, float(opts.get("changeStrength", 0.5) or 0.5)))
+    source_rel = str(job.get("source") or os.path.basename(args.image))
     views = {}
     flux_note = ""
     files = {}
@@ -590,43 +723,158 @@ def main() -> None:
         image.thumbnail((max_side, max_side), Image.LANCZOS)
     prepared = os.path.join(args.dir, "source.png")
     image.save(prepared)
+    if os.path.basename(prepared) != source_rel:
+        source_rel = os.path.basename(prepared)
     mesh_input = prepared
 
-    if use_flux:
-        emit(8, "Generating front, side and back views")
+    if args.stage == "views":
+        requested = [v.strip() for v in args.views.split(",") if v.strip() in ("front", "left", "right", "back")]
+        if not requested:
+            fail("No known views requested")
+        existing = {k: v for k, v in (job.get("views") or {}).items() if isinstance(v, str)}
+        emit(6, f"Generating {', '.join(requested)} view{'s' if len(requested) > 1 else ''} with FLUX")
         try:
             from flux_views import generate_views
 
-            views, provider = generate_views(prepared, args.dir, style_prompt, emit)
-            mesh_input = views["front"]
-            for name in ("front", "left", "right", "back"):
-                files[f"view-{name}.png"] = f"view-{name}.png"
-            flux_note = f"4 FLUX views ({provider})"
+            generated, provider = generate_views(
+                prepared, args.dir, style_prompt, emit, views=requested, strength=change_strength
+            )
         except Exception as exc:
-            flux_note = f"FLUX unavailable: {exc}"
-            print(flux_note, file=sys.stderr, flush=True)
+            fail(f"FLUX view generation failed: {exc}")
+        for name, generated_path in generated.items():
+            existing[name] = os.path.basename(generated_path)
+        if "front" not in generated:
+            existing.setdefault("front", source_rel)
+        existing.setdefault("front", source_rel)
+        payload = {
+            "views": {k: existing[k] for k in ("front", "left", "right", "back") if existing.get(k)},
+            "provider": provider,
+            "prompt": style_prompt,
+            "strength": change_strength,
+        }
+        print("@@VIEWS " + json.dumps(payload), flush=True)
+        emit(100, "Views ready for review")
+        return
+
+    if path_mode == "multiview":
+        stored = job.get("views") or {}
+        for name in ("front", "left", "right", "back"):
+            rel = stored.get(name)
+            if isinstance(rel, str):
+                candidate = os.path.join(args.dir, os.path.basename(rel))
+                if os.path.isfile(candidate):
+                    views[name] = candidate
+        if "front" not in views:
+            views["front"] = prepared
+        if any(name not in views for name in ("left", "right", "back")):
+            fail("The reviewed views are missing. Regenerate the FLUX views before confirming.")
+        mesh_input = views["front"]
+        for name in ("front", "left", "right", "back"):
+            files[f"view-{name}.png"] = os.path.basename(views[name])
+        flux_note = "3 FLUX views (reviewed)"
 
     if engine == "hunyuan":
+        portrait = bool(opts.get("portrait"))
+        face_restored = None
+        identity = None
+        if portrait:
+            from face_prep import prepare as face_prepare
+
+            face_dir = os.path.join(args.dir, "face")
+            prep = face_prepare(prepared, face_dir, os.environ.get("MODEFY_FACE_MODEL_DIR", "weights-hunyuan"))
+            face_restored = prep.restored
+            identity = os.path.join(face_dir, "identity.npy")
+            mesh_input = prep.restored
+            files["face-restored.png"] = os.path.basename(prep.restored)
+            emit(32, "Face prepared for likeness")
         emit(30, "Submitting to Kaggle GPU")
         from hunyuan_kaggle import generate as hunyuan_generate
 
+        settings = hunyuan_detail_settings({**opts, "quality": "portrait"} if portrait else opts)
         try:
             kaggle = hunyuan_generate(
                 mesh_input,
                 args.dir,
                 emit,
                 job.get("id", os.path.basename(args.dir)),
-                settings=hunyuan_detail_settings(opts),
+                settings=settings,
+                paint_image=prepared,
+                views={k: views[k] for k in ("front", "left", "right", "back") if views.get(k)} if views else None,
             )
         except Exception as exc:
             fail(f"Hunyuan3D via Kaggle failed: {exc}")
         stats, model_files = process_hunyuan(
-            kaggle["glb"], args.dir, target_mm, base, emit, flux_note, started, detail, base_cut_mm
+            kaggle["glb"],
+            args.dir,
+            target_mm,
+            base,
+            emit,
+            flux_note,
+            started,
+            detail,
+            base_cut_mm,
+            with_texture=bool(opts.get("texture", True)),
         )
         files.update(model_files)
         stats["kaggle"] = kaggle.get("url", "")
+        if portrait and opts.get("comfy"):
+            from portrait_post import run as portrait_run
+            from comfy_post import ComfyClient
+
+            comfy_url = opts.get("comfyUrl") or ""
+            client = ComfyClient(comfy_url) if comfy_url else ComfyClient()
+            post = portrait_run(kaggle["glb"], face_restored, identity, args.dir, client=client)
+            stats["likeness"] = post["likeness"]
+            for path in post["files"]:
+                files[os.path.basename(path)] = os.path.basename(path)
+            emit(96, f"Likeness {post['likeness']['best']['cosine']:.2f}")
         print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": "Hunyuan3D 2.1"}), flush=True)
         emit(100, "Ready")
+        return
+
+    if engine == "hi3d":
+        from hi3d_api import configured as hi3d_api_configured, generate as hi3d_generate
+        from vast_hi3d import configured as vast_hi3d_configured, ensure_ready as vast_hi3d_ensure_ready, mark_active as vast_hi3d_mark_active, mark_idle as vast_hi3d_mark_idle
+
+        if not (hi3d_api_configured() or vast_hi3d_configured()):
+            fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
+        settings = hi3d_settings(opts)
+        emit(20, "Ensuring Hi3D GPU is ready")
+        try:
+            hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
+        except Exception as exc:
+            fail(f"Hi3D GPU unavailable: {exc}")
+        os.environ["HI3D_API_URL"] = hi3d_url
+        vast_hi3d_mark_active()
+        emit(26, "Submitting to Hi3D GPU")
+        try:
+            out = hi3d_generate(
+                mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)), settings=settings
+            )
+        except Exception as exc:
+            vast_hi3d_mark_idle()
+            fail(f"Hi3D generation failed: {exc}")
+        finally:
+            vast_hi3d_mark_idle()
+        emit(86, "Loading refined geometry")
+        mesh = trimesh.load(out["glb"], force="mesh", process=False)
+        if isinstance(mesh, trimesh.Scene):
+            geoms = [g for g in mesh.geometry.values() if isinstance(g, trimesh.Trimesh)]
+            if not geoms:
+                fail("Hi3D GLB contains no mesh geometry")
+            mesh = geoms[0] if len(geoms) == 1 else trimesh.util.concatenate(geoms)
+        if len(mesh.vertices) == 0:
+            fail("Hi3D returned an empty mesh")
+        if (os.environ.get("HI3D_UP_AXIS") or "z").lower() == "y":
+            mesh = mesh.copy()
+            mesh.apply_transform(
+                np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
+            )
+        stats, files = _finalize_export(
+            mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started,
+            int(settings["resolution"]), flux_note or "Hi3D geometry refinement", "Hi3D v1.0", files,
+        )
+        stats["hi3d"] = out.get("url", "")
         return
 
     emit(14 if not views else 22, "Removing background")
@@ -664,100 +912,10 @@ def main() -> None:
     emit(78, "Repairing mesh")
     mesh = clean_mesh(mesh)
 
-    emit(82, "Preparing print geometry")
-    raw_extent = mesh.extents
-    if raw_extent[2] <= 1e-9:
-        fail("Generated mesh is empty")
-    scale_mm = target_mm / float(raw_extent[2])
-    mesh.apply_scale(scale_mm)
-    mb = mesh.bounds
-    mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
-
-    mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
-
-    if base:
-        mesh_print = flatten_base(mesh_print, target_mm, base_cut_mm)
-
-    if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
-        mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
-    b = mesh_print.bounds
-    mesh_print.apply_translation([-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]])
-
-    if views:
-        try:
-            from visual_hull import constrain
-
-            mesh_print, hull_info = constrain(
-                mesh_print, views["front"], views["left"], views["back"], views.get("right"), resolution=96
-            )
-            if abs(float(mesh_print.extents[2]) - target_mm) > 0.5:
-                mesh_print.apply_scale(target_mm / float(mesh_print.extents[2]))
-            hb = mesh_print.bounds
-            mesh_print.apply_translation([-(hb[0][0] + hb[1][0]) / 2, -(hb[0][1] + hb[1][1]) / 2, -hb[0][2]])
-            flux_note = f"4 FLUX views; hull {hull_info}"
-        except Exception as exc:
-            flux_note = f"3 FLUX views; hull skipped: {exc}"
-            print(flux_note, file=sys.stderr, flush=True)
-
-    if resolution >= 224:
-        try:
-            trimesh.smoothing.filter_humphrey(mesh_print, alpha=0.1, beta=0.35, iterations=6)
-            hb2 = mesh_print.bounds
-            mesh_print.apply_translation([0, 0, -hb2[0][2]])
-        except Exception as exc:
-            print(f"High-mode smoothing skipped: {exc}", file=sys.stderr, flush=True)
-        if views:
-            try:
-                bake_front_colors(mesh_print, views["front"])
-                flux_note += "; colour bake"
-            except Exception as exc:
-                print(f"Colour bake skipped: {exc}", file=sys.stderr, flush=True)
-
-    emit(88, "Writing STL and OBJ")
-    print_mesh = _cap_faces(mesh_print.copy())
-    print_mesh.export(os.path.join(args.dir, "model.stl"))
-    files["model.stl"] = "model.stl"
-    print_mesh.export(os.path.join(args.dir, "model.obj"))
-    files["model.obj"] = "model.obj"
-
-    emit(91, "Writing GLB")
-    glb_mesh = mesh_print.copy()
-    glb_mesh.apply_transform(np.array([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
-    glb_mesh.apply_scale(0.001)
-    gb = glb_mesh.bounds
-    glb_mesh.apply_translation([-(gb[0][0] + gb[1][0]) / 2, -gb[0][1], -(gb[0][2] + gb[1][2]) / 2])
-    export_static_glb(glb_mesh, os.path.join(args.dir, "model.glb"))
-    files["model.glb"] = "model.glb"
-
-    rig_label = "None"
-    if rig_mode != "none":
-        emit(95, "Building armature and skin")
-        try:
-            rig_label = export_rigged_glb(glb_mesh, os.path.join(args.dir, "model-rigged.glb"), rig_mode)
-            if os.path.exists(os.path.join(args.dir, "model-rigged.glb")):
-                files["model-rigged.glb"] = "model-rigged.glb"
-        except Exception as exc:
-            print(f"Rig export failed: {exc}", file=sys.stderr, flush=True)
-            rig_label = "None"
-
-    ext = print_mesh.extents
-    stats = {
-        "widthMm": round(float(ext[0]), 1),
-        "depthMm": round(float(ext[1]), 1),
-        "heightMm": round(float(ext[2]), 1),
-        "triangles": int(len(print_mesh.faces)),
-        "vertices": int(len(print_mesh.vertices)),
-        "watertight": bool(print_mesh.is_watertight),
-        "windingConsistent": bool(print_mesh.is_winding_consistent),
-        "volumeCm3": round(abs(float(print_mesh.volume)) / 1000.0, 2),
-        "rig": rig_label,
-        "flux": flux_note or "off",
-        "resolution": resolution,
-        "seconds": round(time.time() - started, 1),
-    }
-    result = {"stats": stats, "files": files, "engine": "TripoSR"}
-    print("@@RESULT " + json.dumps(result), flush=True)
-    emit(100, "Ready")
+    stats, files = _finalize_export(
+        mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, "TripoSR", files, views or None, resolution >= 224
+    )
+    return
 
 
 if __name__ == "__main__":

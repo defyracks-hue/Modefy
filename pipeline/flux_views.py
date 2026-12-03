@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import datetime
 import io
@@ -5,6 +7,7 @@ import json
 import os
 import time
 
+import numpy as np
 import requests
 from PIL import Image
 
@@ -50,11 +53,15 @@ class FluxError(RuntimeError):
 
 
 VIEW_DIRECTIONS = (
-    ("front", "front-facing"),
-    ("left", "left side, rotated 90 degrees"),
-    ("right", "right side, rotated 90 degrees the other way"),
-    ("back", "back, rotated 180 degrees"),
+    ("front", "front view with the subject facing the camera"),
+    ("left", "strict left profile view: the subject's face and nose point to the LEFT edge of the image"),
+    ("right", "strict right profile view: the subject's face and nose point to the RIGHT edge of the image"),
+    ("back", "rear view of the subject seen from directly behind"),
 )
+DEFAULT_VIEWS = ("left", "right", "back")
+PORTRAIT_STYLE = "photorealistic, identity-preserving, keep the exact facial features and proportions, no stylisation"
+PORTRAIT_DEFAULT_STRENGTH = 0.20
+PORTRAIT_STRENGTH_RANGE = (0.10, 0.35)
 
 
 def configured_providers() -> list[str]:
@@ -70,14 +77,46 @@ def is_configured() -> bool:
     return bool(configured_providers())
 
 
-def _prompt(style: str, direction: str) -> str:
-    style = style.strip() or "clean stylized 3D-printable figurine, simplified forms, smooth surfaces"
+def _strength_directive(strength: float) -> str:
+    """FLUX.2 has no numeric denoise/strength input, so the distance from the photo is expressed in the prompt."""
+    strength = min(1.0, max(0.0, float(strength)))
+    if strength <= 0.2:
+        return (
+            "Stay extremely close to the input photo. Keep the subject's exact identity, proportions, clothing, "
+            "hair, colours and pose. Only remove the background and clean the silhouette; do not restyle, "
+            "redesign or add detail."
+        )
+    if strength <= 0.45:
+        return (
+            "Stay close to the input photo. Keep the subject's identity, proportions, clothing and colours. "
+            "Clean the background, tidy stray details and lightly simplify surfaces, but do not redesign the subject."
+        )
+    if strength <= 0.7:
+        return (
+            "Keep the subject recognisably the same, then restyle it. You may simplify and smooth forms, "
+            "neaten clothing and hair, and adjust the pose to a neutral standing stance."
+        )
     return (
-        f"Use the subject in the input image exactly. Restyle it as: {style}. "
+        "Boldly restyle the subject. Preserve identity and key features, but take creative freedom with "
+        "proportions, surface detail, clothing and pose."
+    )
+
+
+def _prompt(style: str, direction: str, strength: float = 0.5, portrait: bool = False) -> str:
+    style = style.strip() or "clean stylized 3D-printable figurine, simplified forms, smooth surfaces"
+    identity = (
+        " Preserve the person's identity exactly: same face shape, eyes, nose, mouth, skin and hair. "
+        "Do not restyle the face."
+        if portrait
+        else ""
+    )
+    return (
+        f"{_strength_directive(strength)} Use the subject in the input image. Style direction: {style}. "
         f"Generate one clean orthographic {direction} view intended for 3D reconstruction. "
         "Keep the same identity, proportions, clothing, hair and colors. Full body, centered, neutral standing pose, "
         "arms slightly away from the body, feet visible, plain pure white background, soft even studio lighting, "
         "no shadow on the background, no border, no text, no annotations."
+        f"{identity}"
     )
 
 
@@ -111,12 +150,14 @@ def _cloudflare_one(prompt: str, image_bytes: bytes, seed: int) -> bytes:
         raise FluxError(f"Cloudflare response was not an image: {response.text[:300]}")
 
 
-def _cloudflare_views(image_path: str, out_dir: str, style: str, emit) -> dict:
+def _cloudflare_views(image_path: str, out_dir: str, style: str, emit, wanted, strength: float, portrait: bool = False) -> dict:
     image_bytes = open(image_path, "rb").read()
     paths = {}
-    for index, (name, direction) in enumerate(VIEW_DIRECTIONS):
+    for index, (name, direction) in enumerate(wanted):
         emit(10 + index * 3, f"Generating {name} view with Cloudflare FLUX")
-        raw = _cloudflare_one(_prompt(style, direction), image_bytes, int(os.getenv("FLUX_SEED", "42")) + index)
+        raw = _cloudflare_one(
+            _prompt(style, direction, strength, portrait), image_bytes, int(os.getenv("FLUX_SEED", "42")) + index
+        )
         path = os.path.join(out_dir, f"view-{name}.png")
         _save_image(raw, path)
         paths[name] = path
@@ -168,22 +209,64 @@ def _bfl_one(prompt: str, image_bytes: bytes, seed: int) -> bytes:
     raise FluxError("BFL timed out")
 
 
-def _bfl_views(image_path: str, out_dir: str, style: str, emit) -> dict:
+def _bfl_views(image_path: str, out_dir: str, style: str, emit, wanted, strength: float, portrait: bool = False) -> dict:
     image_bytes = open(image_path, "rb").read()
     paths = {}
-    for index, (name, direction) in enumerate(VIEW_DIRECTIONS):
+    for index, (name, direction) in enumerate(wanted):
         emit(10 + index * 3, f"Generating {name} view with BFL FLUX")
-        raw = _bfl_one(_prompt(style, direction), image_bytes, int(os.getenv("FLUX_SEED", "42")) + index)
+        raw = _bfl_one(
+            _prompt(style, direction, strength, portrait), image_bytes, int(os.getenv("FLUX_SEED", "42")) + index
+        )
         path = os.path.join(out_dir, f"view-{name}.png")
         _save_image(raw, path)
         paths[name] = path
     return paths
 
 
-def generate_views(image_path: str, out_dir: str, style: str, emit) -> tuple[dict, str]:
+def _same_side(left_path: str, right_path: str) -> tuple[bool, float, float]:
+    a = np.asarray(Image.open(left_path).convert("L").resize((256, 256)), dtype=np.float32)
+    b = np.asarray(Image.open(right_path).convert("L").resize((256, 256)), dtype=np.float32)
+    same = float(np.abs(a - b).mean())
+    mirrored = float(np.abs(a - b[:, ::-1]).mean())
+    return same < mirrored * 0.85, same, mirrored
+
+
+def _fix_profiles(views: dict) -> tuple[dict, str]:
+    """FLUX often returns the left profile for the "right" prompt; a duplicate side teaches MV nothing."""
+    left, right = views.get("left"), views.get("right")
+    if not left or not right:
+        return views, ""
+    duplicate, same, mirrored = _same_side(left, right)
+    if not duplicate:
+        return views, ""
+    Image.open(left).convert("RGB").transpose(Image.FLIP_LEFT_RIGHT).save(right)
+    return views, f"right mirrored from left (FLUX repeated the left profile: {same:.0f} vs mirror {mirrored:.0f})"
+
+
+def generate_views(
+    image_path: str,
+    out_dir: str,
+    style: str,
+    emit,
+    views: tuple[str, ...] | list[str] | None = None,
+    strength: float | None = None,
+    portrait: bool = False,
+) -> tuple[dict, str]:
     providers = configured_providers()
     if not providers:
         raise FluxError("No FLUX provider configured (Cloudflare or BFL)")
+
+    if portrait:
+        low, high = PORTRAIT_STRENGTH_RANGE
+        strength = PORTRAIT_DEFAULT_STRENGTH if strength is None else min(max(float(strength), low), high)
+        style = PORTRAIT_STYLE
+    else:
+        strength = 0.5 if strength is None else max(0.0, min(1.0, float(strength)))
+
+    requested = tuple(views) if views else DEFAULT_VIEWS
+    wanted = [item for item in VIEW_DIRECTIONS if item[0] in requested]
+    if not wanted:
+        raise FluxError("No known views requested")
 
     order = os.getenv("FLUX_PROVIDER", "auto").strip().lower()
     if order in {"cloudflare", "bfl"}:
@@ -193,11 +276,18 @@ def generate_views(image_path: str, out_dir: str, style: str, emit) -> tuple[dic
     for provider in providers:
         try:
             if provider == "cloudflare":
-                result = _cloudflare_views(image_path, out_dir, style, emit)
+                result = _cloudflare_views(image_path, out_dir, style, emit, wanted, strength, portrait)
                 _clear_cloudflare_exhausted()
-                return result, "cloudflare"
+                result, note = _fix_profiles(result)
+                if note:
+                    emit(22, note)
+                return result, "cloudflare" + (f"; {note}" if note else "")
             if provider == "bfl":
-                return _bfl_views(image_path, out_dir, style, emit), "bfl"
+                result = _bfl_views(image_path, out_dir, style, emit, wanted, strength, portrait)
+                result, note = _fix_profiles(result)
+                if note:
+                    emit(22, note)
+                return result, "bfl" + (f"; {note}" if note else "")
         except Exception as exc:
             errors.append(f"{provider}: {exc}")
             text = str(exc).lower()

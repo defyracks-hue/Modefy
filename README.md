@@ -10,10 +10,11 @@ photo ──► background removal ──► reconstruction ──► repair ─
 
 ## What it does
 
-- **Two engines.** TripoSR on local CPU (about 3 minutes per model) and Hunyuan3D 2.1 on Kaggle T4 GPUs for textured output (about 15–30 minutes).
+- **Three engines.** TripoSR on local CPU (about 3 minutes per model), Hunyuan3D 2.1 on Kaggle T4 GPUs for textured output (about 15–30 minutes), and Hi3D v1.0 high-resolution geometry sent to a Kaggle workspace's HTTP API.
 - **Print-first geometry.** Uniform scale to the requested height (20–300 mm), optional flat-base boolean cut, watertight check, winding consistency, volume and triangle count in a printability report.
 - **Rig for Blender.** A 20-bone humanoid armature with four-weight skin when the shape is humanoid, otherwise a single prop bone. Imports directly as a skinned mesh plus armature.
-- **Optional FLUX pass.** A style prompt drives front/left/right/back views through Cloudflare Workers AI (BFL fallback); the front view feeds reconstruction and a CPU visual hull constrains the result.
+- **Two creation paths, with a review gate.** Send the uploaded photo straight to Hunyuan (no FLUX), or generate left/right/back FLUX views for multiview. Both pause on a review screen showing every image, the prompt and the change strength; nothing goes to Kaggle until you confirm, and views or settings can be regenerated there.
+- **Stage assistant.** A job-aware chat guides the flow and can change the prompt, strength, height or path, regenerate named views and confirm the build.
 - **Phone-friendly uploads.** The browser decodes and downscales to 1600 px JPEG where it can; HEIC that the browser cannot read is converted server-side with pillow-heif.
 - **One job at a time.** Jobs queue in-process, report progress through `job.json` and a SQLite index, and can be cancelled or deleted.
 
@@ -80,6 +81,14 @@ KAGGLE_BIN=/opt/modefy/.venv-kaggle/bin/kaggle
 KAGGLE_ACCELERATOR=NvidiaTeslaT4
 KAGGLE_WEIGHTS_DATASET=owner/dataset
 HY3D_WEIGHTS_DIR=/opt/modefy/weights-hunyuan
+
+# Hi3D v1.0 engine via a Kaggle workspace's HTTP API
+HI3D_API_URL=https://...       # enables the Hi3D engine
+HI3D_API_TOKEN=...             # optional Bearer token
+HI3D_STEPS=25                  # num_inference_steps sent to the workspace
+HI3D_UP_AXIS=z                 # z (default) or y to flip a Y-up GLB to Z-up
+HI3D_TIMEOUT_SECONDS=5400
+HI3D_POLL_SECONDS=20
 ```
 
 `GET /api/config` reports which providers are live; the UI disables the FLUX toggle or the Hunyuan engine when credentials are missing, and an empty `KEY=` line in the EnvironmentFile overrides any `Environment=` value in a drop-in.
@@ -97,7 +106,7 @@ HY3D_WEIGHTS_DIR=/opt/modefy/weights-hunyuan
 
 High also runs four-view FLUX generation, Humphrey smoothing and a front-view colour bake, and produces a coloured GLB (`COLOR_0`). Keep one High job at a time — it uses swap on this host.
 
-**Hunyuan3D 2.1 (Kaggle GPU)** — the FLUX front view (or the source photo) is uploaded as a temporary private Kaggle dataset, a vendored Hunyuan3D 2.1 notebook runs on a T4 with the cached weights dataset attached, and the returned `textured_mesh.glb` is converted into the same scaled print exports. Expect 15–30 minutes and one weekly GPU quota per run.
+**Hunyuan3D 2.1 (Kaggle GPU)** — the FLUX front view (or the source photo) is uploaded as a temporary private Kaggle dataset, a vendored Hunyuan3D 2.1 notebook runs on a T4 with the cached weights dataset attached, and the returned `textured_mesh.glb` is converted into the same scaled print exports. Set **Output → Geometry only** to skip the paint worker entirely: the run returns `white_mesh.glb`, finishes much faster, and uses less VRAM. Expect 15–30 minutes textured, less for geometry only, and one weekly GPU quota per run.
 
 ```bash
 # build/refresh the 17.8 GB local weight cache and publish it as a private Kaggle dataset
@@ -109,14 +118,39 @@ High also runs four-view FLUX generation, Humphrey smoothing and a front-view co
 
 > Hunyuan3D 2.1 and its outputs fall under the Tencent Hunyuan 3D 2.1 Community License, which excludes the UK, EU and South Korea. Review it before commercial use. Kaggle GPUs and internet also require a phone-verified Kaggle account; an unverified account runs with `torch 2.11.0+cpu` and no DNS.
 
-## FLUX view pass
+### Hi3D v1.0 (Kaggle workspace API)
 
-When enabled, the pipeline generates front, left, right and back views:
+Pick **Hi3D v1.0** as the engine to send the reviewed photo to a Kaggle workspace that hosts [Hi3Dv1.0](https://github.com/hi3d-official/Hi3Dv1.0) and exposes an HTTP API. The workspace generates the coarse mesh internally (Hi3D's `image_to_mesh` uses Hunyuan3D-2 mini) and returns a refined, geometry-only GLB, which Modefy converts to the same millimetre-scaled STL/OBJ/GLB and rigged exports as the other engines. Hi3D has no texture pass.
+
+```bash
+# config only; the pipeline needs no local model weights for this engine
+HI3D_API_URL=https://<workspace-api>/
+```
+
+Hi3D requires an NVIDIA GPU with compute capability 8.0+ (Kaggle's free T4/P100 are below that floor) and its results carry the Hi3D Open License Agreement v1.0 — commercial integrations must display "Powered by Hi3D 1.0". The wire contract the workspace must implement is **docs/hi3d-api.md**.
+
+### Portrait likeness mode
+
+Turn on **Portrait likeness** to make the result match the face in the photo instead of a generic figurine. The chain is:
+
+1. `pipeline/face_prep.py` detects the largest face (insightface buffalo_l), crops it square with a 25% margin, restores and upscales it to 1024 px (RealESRGAN via spandrel, CodeFormer/GFPGAN when installed), and writes an ArcFace embedding (`identity.npy`).
+2. `pipeline/flux_views.py` switches to an identity-preserving profile: change strength 0.20 (clamped to 0.10–0.35) and a prompt that forbids restyling the face.
+3. `pipeline/run_job.py` uses the `portrait` quality preset: octree 384, 50 steps, 200k faces, 8 texture views at 1024 px, 4096 atlas kept.
+4. With **ComfyUI finish** on, `pipeline/portrait_post.py` drives a ComfyUI instance through `comfyui/workflows/portrait-post.json` (photo-to-UV bake with `Fitting_Mesh_With_Multiview_Images`, remesh, export) and `portrait-render.json` (front render). Select **Local** (`COMFY_URL`, default `http://127.0.0.1:8188`) or **Vast.ai GPU** (`MODEFY_VAST_COMFY_URL`, default `http://82.98.239.122:8188`) in the UI.
+5. `pipeline/likeness_qa.py` scores the render against the source embedding (ArcFace cosine, default bar 0.60, `MODEFY_LIKENESS_BUDGET` attempts) and the best attempt is reported as `stats.likeness`.
+
+Kaggle still generates every mesh; ComfyUI only post-processes. The face wheels and weights ship as a private dataset (`vendor/hunyuan-kaggle/env-dataset`, built by `build.sh`, attached through `MODEFY_FACE_ENV_REF`) because Kaggle has no custom Docker images.
+
+## FLUX review pass
+
+Multiview mode generates three angled views (left, right, back) and keeps the uploaded photo as the front reference. The review screen shows all four images, the prompt and the change strength; regenerate any view, edit the prompt or strength, or switch back to the single-image path before confirming.
 
 - **Cloudflare Workers AI** — multipart call with `prompt` and `input_image_0`.
 - **Black Forest Labs** — async `/v1/<model>` with `polling_url` polling.
 
-A Cloudflare 429, quota or neuron error writes the day's date to `/var/lib/modefy/flux-quota.json`, and later jobs go straight to BFL for the rest of the day. If both providers fail, the job continues from the original photo and records the reason in its stats. The CPU visual hull intersects the front-view reconstruction with the side silhouettes; it constrains the result but does not add real surface detail beyond TripoSR's native 256³.
+FLUX.2 has no numeric denoise/strength input, so **change from original** (0–1) is expressed through prompt directives: `≤0.2` keeps the photo almost unchanged, `0.5` is a light restyle, `≥0.75` takes creative freedom. The prompt and strength only affect the FLUX views — Hunyuan reconstructs from the images.
+
+After confirmation, the three views plus the source are staged as a private Kaggle input dataset with `multiview=True`, and the notebook loads the Hunyuan3D-2mv checkpoint (falling back to single-view on any MV failure). The single-image path skips all of this and sends the photo directly. A cloudflare 429/quota/neuron error marks the day exhausted in `/var/lib/modefy/flux-quota.json` and later jobs go straight to BFL.
 
 ## API
 
@@ -127,11 +161,16 @@ All routes are under `/Modefy`.
 | `GET` | `/healthz` | `{ok, active, queued}` |
 | `GET` | `/api/config` | FLUX and Hunyuan provider status |
 | `GET` | `/api/jobs` | last 60 jobs, newest first |
-| `POST` | `/api/jobs` | multipart upload: `image` (≤20 MB), `name`, `heightMm`, `quality`, `rig`, `base`, `detail`, `stylePrompt`, `useFlux`, `engine` |
-| `GET` | `/api/jobs/:id` | job record, progress and stats |
+| `POST` | `/api/jobs` | multipart upload: `image` (≤20 MB), `name`, `heightMm`, `quality`, `rig`, `base`, `detail`, `stylePrompt`, `changeStrength`, `path` (`direct`/`multiview`), `texture` (`on`/`off`), `engine` (`triposr`/`hunyuan`/`hi3d`) |
+| `GET` | `/api/jobs/:id` | job record, progress, review views, chat and stats |
 | `DELETE` | `/api/jobs/:id` | cancel a running job, delete a queued or finished one |
 | `GET` | `/api/jobs/:id/image` | source photo |
+| `GET` | `/api/jobs/:id/views/:name` | `front`, `left`, `right`, `back` review image |
 | `GET` | `/api/jobs/:id/files/:name` | `model.stl`, `model.obj`, `model.glb`, `model-rigged.glb`, `view-*.png` |
+| `POST` | `/api/jobs/:id/review` | update prompt, change strength, path, texture or height while in review |
+| `POST` | `/api/jobs/:id/regenerate` | `{views?: ["left"], stylePrompt?, changeStrength?}` — rerun FLUX and return to review |
+| `POST` | `/api/jobs/:id/confirm` | queue reconstruction from the reviewed images |
+| `POST` | `/api/jobs/:id/chat` | `{message}` → stage assistant reply and any applied action |
 | `POST` | `/api/client-error` | browser error reports, logged to the journal |
 
 `DELETE` on a running job only marks it cancelled and leaves it in history; a second `DELETE` after the pipeline exits removes the directory. A direct API upload with no option fields defaults to `heightMm 100`, `quality balanced`, `detail 0.6`.
@@ -160,9 +199,11 @@ pipeline/flux_views.py    Cloudflare/BFL view generation
 pipeline/visual_hull.py   CPU silhouette hull constraint
 pipeline/hunyuan_kaggle.py    Kaggle kernel driver
 pipeline/hunyuan_weights.py   weight cache builder/publisher
+pipeline/hi3d_api.py          Hi3D Kaggle-workspace HTTP client
 pipeline/weights_server.py    token-guarded weight file server
 deploy.sh                 host install/move script
 docs/topology.md          deployment topology, ports and data flow
+docs/hi3d-api.md          Hi3D workspace HTTP API contract
 ```
 
 Not in the repository: the Python virtualenvs, `node_modules`, the TripoSR checkout, and every model weight directory — a fresh clone needs those set up separately.

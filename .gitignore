@@ -4,4 +4,11 @@ node_modules/
 weights/
 weights-hunyuan/
 TripoSR/
+
+# agent planning notes (not app code)
+.omo/
+
+# private Kaggle offline-wheel dataset source (published separately)
+vendor/hunyuan-kaggle/env-dataset/
+
 *.log

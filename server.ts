@@ -5,11 +5,11 @@ import { basename, extname, join, normalize, resolve } from "node:path";
 const ROOT = import.meta.dir;
 const DATA = process.env.MODEFY_DATA || join(ROOT, "data");
 const JOBS = join(DATA, "jobs");
-const PUBLIC = join(ROOT, "public");
+const PUBLIC = process.env.MODEFY_PUBLIC || join(ROOT, "public");
 const PORT = Number(process.env.PORT || 7690);
 const BASE = "/Modefy";
 const MAX_UPLOAD = 20 * 1024 * 1024;
-const PY = join(ROOT, ".venv", "bin", "python");
+const PY = process.env.MODEFY_PYTHON || join(ROOT, ".venv", "bin", "python");
 const KAGGLE = process.env.KAGGLE_BIN || "/opt/modefy/.venv-kaggle/bin/kaggle";
 
 mkdirSync(JOBS, { recursive: true });
@@ -38,10 +38,12 @@ for (const rel of new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) {
   } catch {}
 }
 
+type ChatMessage = { role: "assistant" | "user"; text: string; at: string };
+
 type Job = {
   id: string;
   createdAt: string;
-  status: "queued" | "running" | "done" | "failed" | "cancelled";
+  status: "queued" | "running" | "review" | "done" | "failed" | "cancelled";
   progress: number;
   stage: string;
   name: string;
@@ -51,6 +53,13 @@ type Job = {
   error?: string;
   files?: Record<string, string>;
   durationMs?: number;
+  updatedAt?: string;
+  phase?: "views" | "render" | "review";
+  views?: Record<string, string>;
+  source?: string;
+  requestedViews?: string[];
+  viewProvider?: string;
+  chat?: ChatMessage[];
 };
 
 const queue: string[] = [];
@@ -65,13 +74,37 @@ function readJob(id: string): Job | null {
   const file = join(jobDir(id), "job.json");
   if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8")) as Job;
+    const job = JSON.parse(readFileSync(file, "utf8")) as Job;
+    job.chat = readChat(id);
+    return job;
   } catch {
     return null;
   }
 }
 
+function chatFile(id: string) {
+  return join(jobDir(id), "chat.json");
+}
+
+function readChat(id: string): ChatMessage[] {
+  try {
+    const data = JSON.parse(readFileSync(chatFile(id), "utf8"));
+    return Array.isArray(data) ? (data as ChatMessage[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeChat(id: string, chat: ChatMessage[]) {
+  const target = chatFile(id);
+  try {
+    writeFileSync(target + ".tmp", JSON.stringify(chat.slice(-80), null, 2));
+    renameSync(target + ".tmp", target);
+  } catch {}
+}
+
 function writeJob(job: Job) {
+  job.updatedAt = new Date().toISOString();
   const target = join(jobDir(job.id), "job.json");
   writeFileSync(target + ".tmp", JSON.stringify(job, null, 2));
   renameSync(target + ".tmp", target);
@@ -88,7 +121,9 @@ function listJobs(): Job[] {
   return files
     .map((f) => {
       try {
-        return JSON.parse(readFileSync(join(JOBS, f), "utf8")) as Job;
+        const job = JSON.parse(readFileSync(join(JOBS, f), "utf8")) as Job;
+        job.chat = readChat(job.id);
+        return job;
       } catch {
         return null;
       }
@@ -186,8 +221,9 @@ function serveFile(path: string, download?: string) {
 async function runJob(job: Job) {
   active = { id: job.id, proc: null as unknown as ReturnType<typeof Bun.spawn> };
   const dir = jobDir(job.id);
-  const image = (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
-  if (!image) {
+  const phase = job.phase === "views" ? "views" : "render";
+  const source = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
+  if (!source || !existsSync(join(dir, source))) {
     job.status = "failed";
     job.error = "Uploaded image missing";
     writeJob(job);
@@ -197,14 +233,39 @@ async function runJob(job: Job) {
   }
   job.status = "running";
   job.progress = 3;
-  job.stage = "Loading model";
+  job.stage = phase === "views" ? "Generating FLUX views" : "Loading model";
   writeJob(job);
 
+  const scriptArgs = [
+    PY,
+    join(ROOT, "pipeline", "run_job.py"),
+    "--dir",
+    dir,
+    "--image",
+    join(dir, source),
+    "--stage",
+    phase,
+  ];
+  if (phase === "views") scriptArgs.push("--views", (job.requestedViews || ["left", "right", "back"]).join(","));
+
   const started = Date.now();
-  const proc = Bun.spawn(
-    [PY, join(ROOT, "pipeline", "run_job.py"), "--dir", dir, "--image", join(dir, image)],
-    { cwd: ROOT, stdout: "pipe", stderr: "pipe", env: { ...process.env, PYTHONUNBUFFERED: "1", OMP_NUM_THREADS: "4" } },
-  );
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(scriptArgs, {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PYTHONUNBUFFERED: "1", OMP_NUM_THREADS: "4" },
+    });
+  } catch (err) {
+    job.status = "failed";
+    job.stage = "Failed";
+    job.error = `Could not start the pipeline: ${String(err)}`;
+    writeJob(job);
+    active = null;
+    drain();
+    return;
+  }
   active = { id: job.id, proc };
 
   let stderr = "";
@@ -230,6 +291,10 @@ async function runJob(job: Job) {
             job.stage = m[2] || job.stage;
             writeJob(job);
           }
+        } else if (line.startsWith("@@VIEWS ")) {
+          const payload = JSON.parse(line.slice(8));
+          job.views = payload.views || {};
+          job.viewProvider = payload.provider || "";
         } else if (line.startsWith("@@RESULT ")) {
           const result = JSON.parse(line.slice(9));
           job.stats = result.stats;
@@ -247,10 +312,22 @@ async function runJob(job: Job) {
       job.status = "cancelled";
       job.stage = "Cancelled";
       cancelled.delete(job.id);
-    } else if (code === 0 && job.files) {
+    } else if (code === 0 && phase === "views" && job.views && Object.keys(job.views).length) {
+      job.status = "review";
+      job.phase = "review";
+      job.progress = 0;
+      job.stage = "Review views";
+      job.requestedViews = undefined;
+      appendChat(
+        job,
+        "assistant",
+        "Your three angled views are ready. Check the front, left, right and back images, edit the prompt or change strength, regenerate any view that looks wrong, then confirm to run Hunyuan multiview.",
+      );
+    } else if (code === 0 && phase === "render" && job.files) {
       job.status = "done";
       job.progress = 100;
       job.stage = "Ready";
+      appendChat(job, "assistant", "Reconstruction finished. Your STL, OBJ and GLB exports are ready to download.");
     } else if (job.status !== "cancelled") {
       job.status = "failed";
       job.error = job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`;
@@ -281,7 +358,7 @@ function drain() {
 
 function parseOptions(form: FormData) {
   const num = (v: FormDataEntryValue | null, fallback: number, min: number, max: number) => {
-    const n = Number(v);
+    const n = v === null || v === "" ? NaN : Number(v);
     return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
   };
   return {
@@ -290,10 +367,206 @@ function parseOptions(form: FormData) {
     rig: String(form.get("rig") || "auto"),
     base: String(form.get("base") || "on") === "on",
     stylePrompt: String(form.get("stylePrompt") || "").slice(0, 800),
-    useFlux: String(form.get("useFlux") || "off") === "on",
+    changeStrength: num(form.get("changeStrength"), 0.5, 0, 1),
+    texture: String(form.get("texture") || "on") !== "off",
+    portrait: String(form.get("portrait") || "off") === "on",
+    comfy: (() => { const v = String(form.get("comfy") || "off"); return v !== "off"; })(),
+    comfyServer: (() => { const v = String(form.get("comfy") || "off"); return v === "vast" ? "vast" : v === "local" || v === "on" ? "local" : "off"; })(),
+    comfyUrl: (() => { const v = String(form.get("comfy") || "off"); return v === "vast" ? (process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188") : (process.env.COMFY_URL || ""); })(),
+    path: String(form.get("path") || "direct") === "multiview" ? "multiview" : "direct",
+    useFlux: String(form.get("path") || "direct") === "multiview",
     detail: num(form.get("detail"), 0.6, 0.2, 2),
-    engine: String(form.get("engine") || "triposr") === "hunyuan" ? "hunyuan" : "triposr",
+    engine: (() => {
+      const v = String(form.get("engine") || "triposr");
+      return v === "hunyuan" ? "hunyuan" : v === "hi3d" ? "hi3d" : "triposr";
+    })(),
   };
+}
+
+const VIEW_NAMES = ["front", "left", "right", "back"] as const;
+
+function appendChat(job: Job, role: ChatMessage["role"], text: string) {
+  if (!job.chat) job.chat = readChat(job.id);
+  job.chat.push({ role, text, at: new Date().toISOString() });
+  job.chat = job.chat.slice(-80);
+  writeChat(job.id, job.chat);
+}
+
+function sourceName(job: Job) {
+  return job.source || "input.png";
+}
+
+function queueJob(job: Job) {
+  job.status = "queued";
+  job.progress = 0;
+  queue.push(job.id);
+  writeJob(job);
+  drain();
+}
+
+function startViews(job: Job, views: string[], reason = "Queued for FLUX views") {
+  job.phase = "views";
+  job.requestedViews = views;
+  job.stage = reason;
+  job.error = undefined;
+  queueJob(job);
+}
+
+function confirmJob(job: Job) {
+  if (job.options.portrait) {
+    job.options.engine = "hunyuan";
+    job.options.useFlux = true;
+    job.options.quality = "portrait";
+  }
+  const pathMode = String(job.options.path || "direct");
+  if (pathMode === "multiview") {
+    const views = job.views || {};
+    const missing = ["left", "right", "back"].filter((name) => !views[name]);
+    if (missing.length) throw new Error(`Regenerate the missing views first: ${missing.join(", ")}`);
+    job.options.useFlux = true;
+    job.options.engine = "hunyuan";
+    job.engine = "Hunyuan3D 2.1";
+  }
+  job.phase = "render";
+  job.stage = "Queued for reconstruction";
+  job.error = undefined;
+  queueJob(job);
+}
+
+function stageStatus(job: Job) {
+  const views = job.views || {};
+  const prompt = String(job.options.stylePrompt || "").trim();
+  const strength = Number(job.options.changeStrength ?? 0.5);
+  const output = job.options.texture === false ? "geometry only" : "textured PBR";
+  if (job.status === "review") {
+    if (String(job.options.path) === "multiview") {
+      const names = VIEW_NAMES.filter((n) => views[n]).join(", ");
+      return `You are reviewing the FLUX views (${names || "none yet"}).\nPrompt: ${prompt || "(none - FLUX uses its default clean-figurine style)"}\nChange strength: ${strength.toFixed(2)}. Output: ${output}.\nAsk me to regenerate a view, change the prompt or strength, switch to geometry only, or say "send it" to run Hunyuan multiview.`;
+    }
+    return `The uploaded photo is ready for the single-image path (no FLUX). Engine: ${job.engine}. Output: ${output}.\nSay "send it" to start Kaggle, or ask me to switch to the three-view multiview path.`;
+  }
+  if (job.status === "running" || job.status === "queued") {
+    return `The job is ${job.status}: ${job.stage} (${Math.round(job.progress || 0)}%). I can change the plan once it pauses for review.`;
+  }
+  if (job.status === "failed") return `This job failed: ${(job.error || "unknown error").slice(0, 500)}. Start a new job after adjusting the prompt or source.`;
+  if (job.status === "done") return "This model is finished. Download the STL, OBJ or GLB from the result bar; new jobs start from the upload panel.";
+  return `Status: ${job.status} - ${job.stage}.`;
+}
+
+function commandsHelp() {
+  return [
+    "I can drive the creation stages. Try:",
+    "- \"what's next\" / \"status\"",
+    "- \"make it a matte vinyl figurine\" (sets the style prompt)",
+    "- \"more stylized\" / \"closer to the photo\" / \"strength 0.7\"",
+    "- \"regenerate the back view\" / \"regenerate all views\"",
+    "- \"use the single image instead\" / \"use multiview\"",
+    "- \"make it 150 mm tall\"",
+    "- \"send it\" / \"confirm\" once the images look right",
+  ].join("\n");
+}
+
+function handleChat(job: Job, message: string): string {
+  const text = message.trim().slice(0, 600);
+  const low = text.toLowerCase();
+  const review = job.status === "review";
+  const currentStrength = Number(job.options.changeStrength ?? 0.5);
+
+  if (/^(\/help|help|commands|what can you do)/.test(low)) return commandsHelp();
+  if (/^(status|what'?s next|what next|where am i|what do i do|next step)\b/.test(low)) return stageStatus(job);
+
+  if (!review) return stageStatus(job);
+
+  const viewMentions = (["front", "left", "right", "back"] as const).filter((v) =>
+    new RegExp(`\\b${v}\\b`).test(low),
+  );
+  const confirmIntent =
+    /(send it|send to|confirm|approve|go ahead|looks good|looks right|start (the )?(hunyuan|kaggle|generation|reconstruction)|generate (it|the model))/.test(low) &&
+    !/(regenerate|redo|retry|again)/.test(low);
+
+  if (confirmIntent) {
+    try {
+      confirmJob(job);
+      return "Confirmed. Queued for reconstruction - Kaggle can take 15-30 minutes. I will post the result here when it lands.";
+    } catch (err) {
+      return `I could not confirm yet: ${String(err)}`;
+    }
+  }
+
+  if (/(regenerate|redo|retry|try again)/.test(low)) {
+    const views = viewMentions.length ? [...viewMentions] : ["left", "right", "back"];
+    job.options.path = "multiview";
+    job.options.useFlux = true;
+    job.options.engine = "hunyuan";
+    job.engine = "Hunyuan3D 2.1";
+    startViews(job, views, `Queued FLUX regeneration: ${views.join(", ")}`);
+    return `Regenerating ${views.join(", ")} with FLUX. I will pause for review again when they finish.`;
+  }
+
+  const strengthMatch = low.match(/(?:strength|change|diffusion|restyle|stylize|stylise)\D{0,20}(\d{1,3})\s*%?/);
+  let strength: number | null = null;
+  if (strengthMatch) {
+    const raw = Number(strengthMatch[1]);
+    strength = raw > 1 ? raw / 100 : raw;
+  } else if (/(closer to (the )?(photo|original)|less change|more faithful|minimal change|keep it like)/.test(low)) {
+    strength = currentStrength - 0.15;
+  } else if (/(more styl|more creative|bolder|bigger change|more different)/.test(low)) {
+    strength = currentStrength + 0.15;
+  }
+  if (strength !== null) {
+    const clamped = Math.round(Math.max(0, Math.min(1, strength)) * 100) / 100;
+    job.options.changeStrength = clamped;
+    return `Change strength is now ${clamped.toFixed(2)}. Regenerate the views to apply it.`;
+  }
+
+  if (/(geometry[- ]only|no texture|without texture|untextured|skip (the )?texture|no paint)/.test(low)) {
+    job.options.texture = false;
+    return "Output set to geometry only. Hunyuan will skip the paint stage and return the untextured mesh; the STL/OBJ are unchanged.";
+  }
+
+  if (/(textured|texture on|with texture|pbr|full texture)/.test(low)) {
+    job.options.texture = true;
+    return "Output set to textured PBR. The paint stage will run on the second GPU.";
+  }
+
+  const heightMatch = low.match(/(?:height|size|tall|scale)\D{0,20}(\d{2,3})\s*mm/) || low.match(/\b(\d{2,3})\s*mm\b/);
+  if (heightMatch) {
+    job.options.heightMm = Math.max(20, Math.min(300, Number(heightMatch[1])));
+    return `Target height set to ${String(job.options.heightMm)} mm. This is applied when you confirm.`;
+  }
+
+  if (/(bypass|direct|single[- ]image|no flux|without flux|skip flux)/.test(low)) {
+    job.options.path = "direct";
+    job.options.useFlux = false;
+    job.views = { front: sourceName(job) };
+    return "Switched to the single-image path. No FLUX views will be generated; confirm to send the uploaded photo straight to the engine.";
+  }
+
+  if (/(multiview|multi[- ]view|three (angled )?views|use flux|with flux)/.test(low)) {
+    job.options.path = "multiview";
+    job.options.useFlux = true;
+    job.options.engine = "hunyuan";
+    job.engine = "Hunyuan3D 2.1";
+    const missing = (["left", "right", "back"] as const).filter((v) => !job.views?.[v]);
+    if (missing.length) {
+      startViews(job, [...missing], "Queued for FLUX views");
+      return `Switched to multiview. Generating the missing ${missing.join(", ")} view(s) now.`;
+    }
+    return "Switched to the three-view multiview path. The existing views will be sent after you confirm.";
+  }
+
+  const promptMatch = text.match(/^(?:prompt|style)\s*[:=-]\s*(.+)$/i);
+  if (promptMatch) {
+    job.options.stylePrompt = promptMatch[1].slice(0, 800);
+    return `Style prompt updated. Regenerate the views to apply it, or confirm if you are happy with the current images.`;
+  }
+
+  if (/\?$/.test(text) || /^(what|why|how|when|where|who|should|can|could|do|does|is)\b/.test(low)) {
+    return stageStatus(job);
+  }
+
+  job.options.stylePrompt = text.slice(0, 800);
+  return `Style prompt set to \"${text.slice(0, 200)}\". Ask me to regenerate the views to apply it, or confirm to send the current images.`;
 }
 
 const server = Bun.serve({
@@ -307,7 +580,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=12`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=17`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -337,6 +610,24 @@ const server = Bun.serve({
             weightsDataset: process.env.KAGGLE_WEIGHTS_DATASET || null,
             weightsLocal,
             licenseNote: "Hunyuan3D 2.1 excludes the UK, EU and South Korea.",
+          },
+          hi3d: {
+            configured: Boolean(process.env.HI3D_API_URL) || (Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE)),
+            apiUrl: process.env.HI3D_API_URL || null,
+            vast: {
+              configured: Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE),
+              idleSeconds: Math.max(30, Number(process.env.HI3D_VAST_IDLE_SECONDS || "300")),
+            },
+            licenseNote: 'Hi3D v1.0 is geometry-only; commercial integrations must display "Powered by Hi3D 1.0".',
+          },
+          comfy: {
+            defaultUrl: process.env.COMFY_URL || "http://127.0.0.1:8188",
+            vastUrl: process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188",
+            servers: [
+              { id: "off", label: "Off" },
+              { id: "local", label: "Local (127.0.0.1:8188)" },
+              { id: "vast", label: "Vast.ai GPU (82.98.239.122:8188)" },
+            ],
           },
         });
       }
@@ -377,22 +668,40 @@ const server = Bun.serve({
                           ? ".tiff"
                           : ".jpg"
           : `.${nameExt}`;
-        await Bun.write(join(dir, "input" + ext), file);
+        const inputRel = "input" + ext;
+        await Bun.write(join(dir, inputRel), file);
 
+        const options = parseOptions(form);
+        const pathMode = String(options.path);
+        if (pathMode === "multiview") options.engine = "hunyuan";
         const job: Job = {
           id,
           createdAt: new Date().toISOString(),
-          status: "queued",
+          status: pathMode === "multiview" ? "queued" : "review",
+          phase: pathMode === "multiview" ? "views" : "review",
           progress: 0,
-          stage: "Queued",
+          stage: pathMode === "multiview" ? "Queued for FLUX views" : "Review source",
           name: (form.get("name") as string) || file.name.replace(/\.[^.]+$/, "") || "Untitled",
-          engine: String(form.get("engine") || "triposr") === "hunyuan" ? "Hunyuan3D 2.1" : "TripoSR",
-          options: parseOptions(form),
+          engine:
+            options.engine === "hunyuan" ? "Hunyuan3D 2.1" : options.engine === "hi3d" ? "Hi3D v1.0" : "TripoSR",
+          options,
           files: {},
+          source: inputRel,
+          views: pathMode === "direct" ? { front: inputRel } : {},
+          chat: [],
         };
+        appendChat(
+          job,
+          "assistant",
+          pathMode === "multiview"
+            ? "Generating three angled views with FLUX (left, right, back). I will pause here when they are ready so you can check the images and prompt before anything is sent to Kaggle."
+            : "Photo uploaded for the single-image path - no FLUX. Review the source and settings, then confirm to send it straight to Hunyuan. Ask me to switch to the three-view multiview path if you want a FLUX pass first.",
+        );
         writeJob(job);
-        queue.push(id);
-        drain();
+        if (pathMode === "multiview") {
+          queue.push(id);
+          drain();
+        }
         return json({ job }, 201);
       }
 
@@ -424,8 +733,74 @@ const server = Bun.serve({
         }
         if (rest === "image") {
           const dir = jobDir(id);
-          const f = (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
-          return f ? serveFile(join(dir, f)) : json({ error: "No image" }, 404);
+          const f = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
+          return f && existsSync(join(dir, f)) ? serveFile(join(dir, f)) : json({ error: "No image" }, 404);
+        }
+        if (rest.startsWith("views/")) {
+          const name = basename(rest.slice(6)).replace(/\.[^.]+$/, "");
+          const rel = job.views?.[name] || (name === "front" ? job.source : undefined);
+          if (!rel) return json({ error: "No view" }, 404);
+          return serveFile(join(jobDir(id), basename(rel)));
+        }
+        if (rest === "review" && req.method === "POST") {
+          if (job.status !== "review") return json({ error: "This job is not awaiting review." }, 409);
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          if (typeof body.stylePrompt === "string") job.options.stylePrompt = body.stylePrompt.slice(0, 800);
+          if (body.changeStrength !== undefined) {
+            const n = Number(body.changeStrength);
+            if (Number.isFinite(n)) job.options.changeStrength = Math.max(0, Math.min(1, n));
+          }
+          if (body.path === "direct" || body.path === "multiview") job.options.path = body.path;
+          if (body.texture !== undefined) job.options.texture = Boolean(body.texture);
+          if (body.heightMm !== undefined) {
+            const n = Number(body.heightMm);
+            if (Number.isFinite(n)) job.options.heightMm = Math.max(20, Math.min(300, n));
+          }
+          writeJob(job);
+          return json({ job });
+        }
+        if (rest === "regenerate" && req.method === "POST") {
+          if (job.status !== "review") return json({ error: "Wait until the job is in review." }, 409);
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          if (typeof body.stylePrompt === "string") job.options.stylePrompt = body.stylePrompt.slice(0, 800);
+          if (body.changeStrength !== undefined) {
+            const n = Number(body.changeStrength);
+            if (Number.isFinite(n)) job.options.changeStrength = Math.max(0, Math.min(1, n));
+          }
+          const requested = Array.isArray(body.views)
+            ? body.views.filter((v): v is string => typeof v === "string" && VIEW_NAMES.includes(v as (typeof VIEW_NAMES)[number]))
+            : [];
+          job.options.path = "multiview";
+          job.options.useFlux = true;
+          job.options.engine = "hunyuan";
+          job.engine = "Hunyuan3D 2.1";
+          startViews(job, requested.length ? requested : ["left", "right", "back"]);
+          return json({ job });
+        }
+        if (rest === "confirm" && req.method === "POST") {
+          if (job.status !== "review") return json({ error: "Wait until the job is in review." }, 409);
+          try {
+            confirmJob(job);
+          } catch (err) {
+            return json({ error: String(err) }, 409);
+          }
+          appendChat(job, "assistant", "Confirmed. Queued for reconstruction - this can take 15-30 minutes on Kaggle.");
+          writeJob(job);
+          return json({ job });
+        }
+        if (rest === "chat" && req.method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as { message?: unknown };
+          const message = typeof body.message === "string" ? body.message : "";
+          if (!message.trim()) return json({ error: "Type a message first." }, 400);
+          appendChat(job, "user", message.trim().slice(0, 600));
+          const reply = handleChat(job, message);
+          appendChat(job, "assistant", reply);
+          if (job.status === "queued") {
+            // The handler already queued this job; the worker may have moved it to running.
+            return json({ reply, job: readJob(id) || job });
+          }
+          writeJob(job);
+          return json({ reply, job });
         }
         if (rest.startsWith("files/")) {
           const name = basename(rest.slice(6));
@@ -454,5 +829,16 @@ const server = Bun.serve({
     }
   },
 });
+
+const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
+if (process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE) {
+  setInterval(() => {
+    Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep"], {
+      cwd: ROOT,
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+  }, hi3dVastSweepMs);
+}
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);
