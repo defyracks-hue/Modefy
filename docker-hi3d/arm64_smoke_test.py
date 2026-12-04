@@ -169,6 +169,36 @@ def check_attention() -> None:
     assert error < 1e-5
 
 
+def check_pymeshlab() -> None:
+    """Run the meshing + io filters Hi3D postprocessing uses.
+
+    Importing pymeshlab is not enough: several plugin libraries link system
+    libs (OpenGL, harfbuzz) and are skipped silently when those are missing,
+    which only shows up when the coarse mesh is postprocessed.
+    """
+    import os
+    import tempfile
+
+    import pymeshlab
+
+    ms = pymeshlab.MeshSet()
+    ms.create_cube()
+    before = ms.current_mesh().face_number()
+    ms.apply_filter(
+        "meshing_decimation_quadric_edge_collapse",
+        targetfacenum=6,
+        qualitythr=1.0,
+    )
+    after = ms.current_mesh().face_number()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "cube.ply")
+        ms.save_current_mesh(path)
+        ms.load_new_mesh(path)
+    reloaded = ms.current_mesh().face_number()
+    print("pymeshlab decimation", before, "->", after, "reload", reloaded)
+    assert before == 12 and 0 < after <= 6 and reloaded == after
+
+
 def check_sparse_tensor() -> None:
     """Exercise SPARC3D's SparseTensor wrapper and its state-dict layout."""
     from sparc3d.nn.sparse.basic import SparseTensor
@@ -204,6 +234,7 @@ def check_sparse_tensor() -> None:
 def main() -> None:
     check_torch()
     check_imports()
+    check_pymeshlab()
     check_spconv()
     check_sparse_tensor()
     check_attention()
