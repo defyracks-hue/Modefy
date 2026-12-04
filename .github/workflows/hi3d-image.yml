@@ -1,0 +1,133 @@
+name: Build Hi3D GPU image (GHCR)
+
+# Builds docker-hi3d and pushes it to GHCR. The image is ~15 GB, so the job moves
+# Docker's data-root onto the runner's large /mnt volume and frees the toolchain
+# directories first. flash-attn is installed from its prebuilt wheels by default;
+# set flash_attn_force_build=true to compile it (adds ~1-2 h).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Extra image tag (latest and sha-<short> are always pushed)
+        required: false
+        default: ""
+      cuda_arch_list:
+        description: TORCH_CUDA_ARCH_LIST for compiled CUDA extensions
+        required: false
+        default: "8.0;8.6;8.9;9.0"
+      flash_attn_force_build:
+        description: Compile flash-attn from source instead of using prebuilt wheels
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "docker-hi3d/**"
+      - ".github/workflows/hi3d-image.yml"
+
+concurrency:
+  group: hi3d-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/modefy-hi3d
+
+jobs:
+  build:
+    name: Build and push linux/amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -eux
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h /
+
+      - name: Move Docker data-root to /mnt
+        run: |
+          set -eux
+          sudo systemctl stop docker.socket docker.service || true
+          sudo mkdir -p /mnt/docker
+          echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker.socket docker.service
+          docker info --format 'root={{.DockerRootDir}} driver={{.Driver}}'
+          df -h / /mnt
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          set -euo pipefail
+          tags="${IMAGE}:latest"$'\n'"${IMAGE}:sha-${GITHUB_SHA::7}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            tags="${tags}"$'\n'"${IMAGE}:${{ inputs.tag }}"
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-hi3d
+          file: docker-hi3d/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            FLASH_ATTENTION_FORCE_BUILD=${{ inputs.flash_attn_force_build && 'TRUE' || 'FALSE' }}
+            TORCH_CUDA_ARCH_LIST=${{ inputs.cuda_arch_list || '8.0;8.6;8.9;9.0' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=Modefy Hi3D GPU API
+
+      - name: Inspect pushed manifest
+        run: |
+          set -eux
+          docker buildx imagetools inspect "${IMAGE}:latest" | head -40
+          docker image prune -af || true
+          df -h / /mnt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Hi3D image"
+            echo ""
+            echo '```'
+            printf '%s\n' "${{ steps.tags.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo ""
+            echo "Make the GHCR package public (once) so Vast.ai can pull it without registry credentials:"
+            echo "<https://github.com/users/${{ github.repository_owner }}/packages/container/modefy-hi3d/settings>"
+          } >> "$GITHUB_STEP_SUMMARY"

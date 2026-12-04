@@ -8,6 +8,31 @@ Docker image that runs Hi3D refinement on a CUDA GPU and exposes the Modefy Hi3D
 - Hunyuan3D-2 mini turbo coarse stage for image -> coarse mesh -> refined GLB
 - HTTP API on `HI3D_PORT` (default `8080`)
 
+## Prebuilt image (GHCR)
+
+`.github/workflows/hi3d-image.yml` builds this directory on an Ubuntu runner and pushes:
+
+```
+ghcr.io/defyracks-hue/modefy-hi3d:latest
+ghcr.io/defyracks-hue/modefy-hi3d:sha-<short>
+```
+
+Trigger it from **Actions → Build Hi3D GPU image (GHCR) → Run workflow**, or from a
+notebook with a `repo` + `workflow` token (`kaggle/hi3d_image_build.ipynb` does the
+dispatch, polling, and manifest verification). The image is ~15 GB and needs Ampere
+(8.0+) or newer.
+
+The GHCR package starts private: make it public under **Package settings → Change
+visibility → Public** so Vast.ai can pull it without registry credentials, then run it
+with
+
+```bash
+docker run --gpus all -p 8080:8080 \
+  -v /data/hi3d-jobs:/data/hi3d-jobs \
+  -v /data/hf-cache:/root/.cache/huggingface \
+  ghcr.io/defyracks-hue/modefy-hi3d:latest
+```
+
 ## Build
 
 Build on a CUDA-capable host with Docker/NVIDIA container toolkit:
