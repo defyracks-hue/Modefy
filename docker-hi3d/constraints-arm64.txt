@@ -1,0 +1,35 @@
+# arm64 / sm_121 (NVIDIA GB10) stack.
+#
+# torch 2.14.1 is the newest aarch64 wheel with a cp310 build; it is CUDA 13.0
+# and carries sm_120 kernels, which run on the GB10's sm_121.  Triton 3.8 JITs
+# SPARC3D's voxelization kernels for the device at first use.
+torch==2.14.1
+torchvision==0.29.1
+triton==3.8.0
+
+# Hi3D's verified Python stack, kept at the versions the amd64 image uses.
+transformers==4.46.3
+huggingface-hub==0.36.2
+diffusers==0.31.0
+tokenizers==0.20.3
+safetensors==0.4.5
+accelerate==1.2.1
+numpy==1.26.4
+
+# Runtime dependencies (all have cp310 aarch64 wheels).
+pillow==10.4.0
+trimesh==4.6.8
+pyfqmr==0.5.0
+scikit-image==0.24.0
+scipy==1.14.1
+opencv-python-headless==4.10.0.84
+pymeshlab==2025.7
+onnxruntime==1.23.0
+rembg==2.0.69
+numba==0.60.0
+llvmlite==0.43.0
+einops==0.8.0
+omegaconf==2.3.0
+pygltflib==1.16.5
+tqdm==4.67.1
+pyyaml==6.0.2

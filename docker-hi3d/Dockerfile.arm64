@@ -1,0 +1,102 @@
+# arm64 / sm_121 (NVIDIA GB10) Hi3D image.
+#
+# The GB10 is arm64 with compute capability 12.1.  spconv and flash-attn have no
+# aarch64 wheels (and their CUDA sources predate sm_121), so this image installs
+# pure-PyTorch compatibility layers for the exact APIs SPARC3D uses.  Everything
+# else is the same Python 3.10 stack as the amd64 image, on a CUDA 13 aarch64
+# PyTorch wheel.
+FROM python:3.10-slim-bookworm
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG HI3D_REPO=https://github.com/hi3d-official/Hi3Dv1.0.git
+ARG HI3D_REF=main
+ARG HUNYUAN_REPO=https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git
+ARG HUNYUAN_REF=main
+ARG TORCH_CUDA_ARCH_LIST=12.1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_CONFIG_FILE=/dev/null \
+    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    HF_HOME=/root/.cache/huggingface \
+    HI3D_HOST=0.0.0.0 \
+    HI3D_PORT=8080 \
+    HI3D_DATA_DIR=/data/hi3d-jobs \
+    HI3D_MODEL=hi3d-official/Hi3Dv1.0 \
+    HI3D_COARSE_MODEL=tencent/Hunyuan3D-2mini \
+    HI3D_COARSE_SUBFOLDER=hunyuan3d-dit-v2-mini-turbo \
+    HI3D_DEVICE=cuda \
+    HI3D_REMOVE_BACKGROUND=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates \
+        libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt
+RUN git clone --depth 1 --branch "${HI3D_REF}" "${HI3D_REPO}" /opt/sparc3d \
+    && git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2
+
+COPY constraints-arm64.txt /etc/sparc3d-constraints.txt
+ENV PIP_CONSTRAINT=/etc/sparc3d-constraints.txt
+
+# CUDA 13.0 aarch64 torch + the matching Triton wheel (also pinned in the
+# constraints file, which governs every later pip call).
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install \
+        "torch==2.14.1" \
+        "torchvision==0.29.1" \
+        "triton==3.8.0"
+
+# Pure-PyTorch replacements for the two packages without aarch64 wheels.
+COPY shims /opt/shims
+ENV PYTHONPATH=/opt/shims
+
+RUN pip install --no-deps -e /opt/sparc3d \
+    && pip install --no-deps -e /opt/Hunyuan3D-2
+
+RUN pip install \
+        transformers==4.46.3 \
+        huggingface-hub==0.36.2 \
+        diffusers==0.31.0 \
+        tokenizers==0.20.3 \
+        safetensors==0.4.5 \
+        accelerate==1.2.1 \
+        numpy==1.26.4 \
+        pillow==10.4.0 \
+        trimesh==4.6.8 \
+        pyfqmr==0.5.0 \
+        scikit-image==0.24.0 \
+        scipy==1.14.1 \
+        opencv-python-headless==4.10.0.84 \
+        pymeshlab==2025.7 \
+        onnxruntime==1.23.0 \
+        rembg==2.0.69 \
+        numba==0.60.0 \
+        llvmlite==0.43.0 \
+        einops==0.8.0 \
+        omegaconf==2.3.0 \
+        pygltflib==1.16.5 \
+        tqdm==4.67.1 \
+        pyyaml==6.0.2
+
+WORKDIR /app
+COPY server.py /app/server.py
+COPY entrypoint.sh /app/entrypoint.sh
+COPY arm64_smoke_test.py /app/arm64_smoke_test.py
+RUN chmod +x /app/entrypoint.sh
+
+# Fail the build (before the push) if the aarch64 stack is incomplete or the
+# compatibility layers drift.  The checks are CPU-only; GPU kernels are exercised
+# by the first real job.
+RUN python3 /app/arm64_smoke_test.py
+
+EXPOSE 8080
+VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
+ENTRYPOINT ["/app/entrypoint.sh"]
+CMD ["python3", "/app/server.py"]

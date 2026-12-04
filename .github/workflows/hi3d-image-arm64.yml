@@ -1,0 +1,151 @@
+name: Build Hi3D GPU image (GHCR, arm64 / GB10)
+
+# Native arm64 build for the NVIDIA GB10 (DGX Spark): arm64 CPU + sm_121.
+# The image is based on the CUDA 13.0 aarch64 PyTorch wheel and ships pure-
+# PyTorch replacements for spconv and flash-attn, which have no aarch64 wheels.
+# No CUDA extension is compiled, so the build is a few minutes, not hours.
+#
+# The standard arm64 runner has a 14 GB SSD, so this uses plain `docker build`
+# and `docker push` (no separate BuildKit cache volume) and drives the build
+# from the daemon's storage.  The image is ~7 GB, not the ~15 GB amd64 one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Extra image tag (arm64, gb10 and sha-<short>-arm64 are always pushed)
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "docker-hi3d/Dockerfile.arm64"
+      - "docker-hi3d/constraints-arm64.txt"
+      - "docker-hi3d/shims/**"
+      - "docker-hi3d/arm64_smoke_test.py"
+      - "docker-hi3d/server.py"
+      - "docker-hi3d/entrypoint.sh"
+      - ".github/workflows/hi3d-image-arm64.yml"
+
+concurrency:
+  group: hi3d-image-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/modefy-hi3d
+
+jobs:
+  build:
+    name: Build and push linux/arm64 (sm_121)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -eux
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h /
+
+      - name: Use a larger scratch disk when one is mounted
+        run: |
+          set -eux
+          root_avail=$(df --output=avail -B1 / | tail -n 1)
+          mnt_avail=0
+          if [ -d /mnt ]; then
+            mnt_avail=$(df --output=avail -B1 /mnt | tail -n 1)
+          fi
+          echo "available: root=${root_avail}B mnt=${mnt_avail}B"
+          if [ "${mnt_avail:-0}" -gt "${root_avail:-0}" ]; then
+            sudo systemctl stop docker.socket docker.service || true
+            sudo mkdir -p /mnt/docker
+            echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+            sudo systemctl start docker.socket docker.service
+          fi
+          docker info --format 'root={{.DockerRootDir}} driver={{.Driver}} arch={{.Architecture}}'
+          df -h /
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Build the image
+        run: |
+          set -eux
+          docker build --pull --progress=plain \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.title=Modefy Hi3D GPU API (arm64 / GB10 sm_121)" \
+            --label "org.opencontainers.image.description=Hi3D refinement API for NVIDIA GB10 (arm64, sm_121)" \
+            -f docker-hi3d/Dockerfile.arm64 \
+            -t "${IMAGE}:arm64" \
+            docker-hi3d
+          docker image inspect "${IMAGE}:arm64" \
+            --format 'arch={{.Architecture}} os={{.Os}} size={{.Size}}'
+
+      - name: Smoke test the built image
+        run: |
+          set -eux
+          docker run --rm "${IMAGE}:arm64" python3 /app/arm64_smoke_test.py
+
+      - name: Push to GHCR
+        id: push
+        run: |
+          set -euo pipefail
+          tags="${IMAGE}:arm64"$'\n'"${IMAGE}:gb10"$'\n'"${IMAGE}:sha-${GITHUB_SHA::7}-arm64"
+          if [ -n "${{ inputs.tag }}" ]; then
+            tags="${tags}"$'\n'"${IMAGE}:${{ inputs.tag }}"
+          fi
+          while IFS= read -r tag; do
+            docker tag "${IMAGE}:arm64" "$tag"
+            docker push "$tag"
+          done <<< "$tags"
+          digest=$(docker image inspect "${IMAGE}:arm64" --format '{{index .RepoDigests 0}}')
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "pushed ${digest}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Hi3D arm64 / GB10 image"
+            echo ""
+            echo '```'
+            printf '%s\n' "${{ steps.push.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Digest: \`${{ steps.push.outputs.digest }}\`"
+            echo ""
+            echo "Pull on a GB10 (arm64) host:"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${IMAGE}:arm64"
+            echo '```'
+            echo ""
+            echo "Make the GHCR package public (once) so Vast.ai can pull it without registry credentials:"
+            echo "<https://github.com/users/${{ github.repository_owner }}/packages/container/modefy-hi3d/settings>"
+            echo ""
+            echo "Verify from anywhere:"
+            echo ""
+            echo '```bash'
+            echo "docker manifest inspect ${IMAGE}:arm64 | head -20"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

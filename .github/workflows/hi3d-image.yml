@@ -25,6 +25,10 @@ on:
     branches: [main]
     paths:
       - "docker-hi3d/**"
+      - "!docker-hi3d/Dockerfile.arm64"
+      - "!docker-hi3d/constraints-arm64.txt"
+      - "!docker-hi3d/shims/**"
+      - "!docker-hi3d/arm64_smoke_test.py"
       - ".github/workflows/hi3d-image.yml"
 
 concurrency:

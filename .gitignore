@@ -1,6 +1,8 @@
 node_modules/
 .venv/
 .venv-kaggle/
+__pycache__/
+*.pyc
 weights/
 weights-hunyuan/
 TripoSR/
