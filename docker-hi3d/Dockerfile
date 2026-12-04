@@ -52,7 +52,7 @@ RUN pip3 install packaging ninja psutil \
     && pip3 install ".[inference,demo]"
 
 RUN git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2 \
-    && pip3 install einops diffusers opencv-python-headless pymeshlab scikit-image tqdm pyyaml \
+    && pip3 install -c /etc/sparc3d-constraints.txt einops diffusers opencv-python-headless pymeshlab scikit-image tqdm pyyaml \
     && pip3 install --no-deps -e /opt/Hunyuan3D-2
 
 WORKDIR /app

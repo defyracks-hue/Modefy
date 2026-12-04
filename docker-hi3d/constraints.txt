@@ -4,4 +4,6 @@ triton==3.1.0
 spconv-cu120==2.3.6
 flash-attn==2.7.4.post1
 transformers==4.46.3
+huggingface-hub==0.36.2
+diffusers==0.31.0
 numpy==1.26.4
