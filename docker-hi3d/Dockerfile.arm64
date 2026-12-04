@@ -36,8 +36,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # GL/X libs for pymeshlab's Qt plugins.  Its aarch64 wheel bundles Qt and the
 # mesh libraries but not harfbuzz/freetype/fontconfig/OpenGL, so the meshing and
 # io plugins fail to load without the system copies.
+# build-essential provides the C compiler Triton needs to JIT-compile SPARC3D's
+# voxelization kernels at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates \
+        git ca-certificates build-essential \
         libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
         libharfbuzz0b libfreetype6 libfontconfig1 libxcb1 libice6 libcom-err2 libgmp10 libgpg-error0 \
         libopengl0 libglx0 \
