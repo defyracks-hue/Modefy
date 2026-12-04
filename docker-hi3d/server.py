@@ -171,13 +171,13 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
             pct = 50
         _set_job(job_id, progress=min(95, max(30, pct)))
 
+    _set_job(job_id, progress=30)
     return pipeline(
         image,
         coarse_mesh,
         resolution=resolution,
         num_inference_steps=steps,
         seed=seed,
-        progress_callback=progress_cb,
     )
 
 
