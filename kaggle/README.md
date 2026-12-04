@@ -12,7 +12,7 @@ verifies the GHCR manifest, and prints the Modefy wiring for the finished image.
    A classic token with `repo` + `workflow` is enough; the image push itself uses the
    workflow's own `GITHUB_TOKEN` with `packages: write`, so no `write:packages` PAT is
    needed.
-4. Run all cells. First build: roughly 40–90 minutes.
+4. Run all cells. First build: roughly 10–20 minutes on a hosted runner.
 
 ## Why the build is not run inside the notebook
 
