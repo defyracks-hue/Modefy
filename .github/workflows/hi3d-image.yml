@@ -112,13 +112,7 @@ jobs:
       - name: Verify installed Python stack
         run: |
           set -eux
-          docker run --rm "${IMAGE}:latest" python3 -c '
-import diffusers, huggingface_hub, torch, transformers, spconv
-from diffusers.utils.torch_utils import randn_tensor
-from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
-assert huggingface_hub.__version__.startswith("0."), huggingface_hub.__version__
-print("stack ok:", torch.__version__, transformers.__version__, diffusers.__version__, huggingface_hub.__version__, getattr(spconv, "__version__", "?"))
-'
+          docker run --rm "${IMAGE}:latest" python3 -c 'import diffusers, huggingface_hub, torch, transformers, spconv; from diffusers.utils.torch_utils import randn_tensor; from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline; assert huggingface_hub.__version__.startswith("0."), huggingface_hub.__version__; print("stack ok", torch.__version__, transformers.__version__, diffusers.__version__, huggingface_hub.__version__, getattr(spconv, "__version__", "?"))'
 
       - name: Inspect pushed manifest
         run: |
