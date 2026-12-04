@@ -33,9 +33,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_DEVICE=cuda \
     HI3D_REMOVE_BACKGROUND=1
 
+# GL/X libs for pymeshlab's Qt plugins.  Its aarch64 wheel bundles Qt and the
+# mesh libraries but not harfbuzz/freetype/fontconfig, so import fails without
+# the system copies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates \
         libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
+        libharfbuzz0b libfreetype6 libfontconfig1 libxcb1 libice6 libcom-err2 libgmp10 libgpg-error0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt
