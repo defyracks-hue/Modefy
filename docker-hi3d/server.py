@@ -114,7 +114,7 @@ def _load_coarse():
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 
         kwargs: dict[str, Any] = {
-            "model": COARSE_MODEL,
+            "model_path": COARSE_MODEL,
             "subfolder": COARSE_SUBFOLDER,
             "use_safetensors": True,
             "device": DEVICE,
