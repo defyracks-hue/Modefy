@@ -1,4 +1,4 @@
-# arm64 / sm_121 (NVIDIA GB10) Hi3D image.
+﻿# arm64 / sm_121 (NVIDIA GB10) Hi3D image.
 #
 # The GB10 is arm64 with compute capability 12.1.  spconv and flash-attn have no
 # aarch64 wheels (and their CUDA sources predate sm_121), so this image installs
@@ -107,3 +107,7 @@ EXPOSE 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["python3", "/app/server.py"]
+
+# Debug/progress screen
+COPY debug_server.py /app/debug_server.py
+

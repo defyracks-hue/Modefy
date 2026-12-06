@@ -16,6 +16,11 @@ on:
         description: Extra image tag (arm64, gb10 and sha-<short>-arm64 are always pushed)
         required: false
         default: ""
+      debug_ssh:
+        description: Enable SSH debug access (port 22 + tunnel) for troubleshooting
+        type: boolean
+        required: false
+        default: true
   push:
     branches: [main]
     paths:
@@ -25,6 +30,7 @@ on:
       - "docker-hi3d/arm64_smoke_test.py"
       - "docker-hi3d/server.py"
       - "docker-hi3d/entrypoint.sh"
+      - "docker-hi3d/debug_server.py"
       - ".github/workflows/hi3d-image-arm64.yml"
 
 concurrency:
@@ -121,6 +127,15 @@ jobs:
             echo "digest=$digest"
           } >> "$GITHUB_OUTPUT"
           echo "pushed ${digest}"
+
+      - name: Keep runner alive for SSH debug on failure
+        if: ${{ failure() && inputs.debug_ssh != false }}
+        run: |
+          echo "Build failed. SSH debug is enabled; keeping runner alive for 45 minutes."
+          echo "=== BORE TUNNEL (SSH) ==="
+          cat /tmp/bore.log || true
+          echo "========================="
+          sleep 2700
 
       - name: Summary
         if: always()
