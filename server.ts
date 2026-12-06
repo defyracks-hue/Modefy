@@ -145,11 +145,13 @@ type Job = {
   files?: Record<string, string>;
   durationMs?: number;
   updatedAt?: string;
-  phase?: "views" | "render" | "review";
+  phase?: "views" | "render" | "review" | "restyle";
   views?: Record<string, string>;
   source?: string;
   requestedViews?: string[];
   viewProvider?: string;
+  restyled?: { image: string; provider: string };
+  restyleError?: string;
   chat?: ChatMessage[];
 };
 
@@ -312,8 +314,11 @@ function serveFile(path: string, download?: string) {
 async function runJob(job: Job) {
   active = { id: job.id, proc: null as unknown as ReturnType<typeof Bun.spawn> };
   const dir = jobDir(job.id);
-  const phase = job.phase === "views" ? "views" : "render";
-  const source = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
+  const phase = job.phase === "views" || job.phase === "restyle" ? job.phase : "render";
+  const original = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
+  // A restyle always starts from the original photo; a render sends the restyled one when present.
+  const restyledPath = job.restyled?.image && existsSync(join(dir, job.restyled.image)) ? job.restyled.image : "";
+  const source = phase === "restyle" ? original : restyledPath || original;
   if (!source || !existsSync(join(dir, source))) {
     job.status = "failed";
     job.error = "Uploaded image missing";
@@ -324,7 +329,7 @@ async function runJob(job: Job) {
   }
   job.status = "running";
   job.progress = 3;
-  job.stage = phase === "views" ? "Generating FLUX views" : "Loading model";
+  job.stage = phase === "views" ? "Generating FLUX views" : phase === "restyle" ? "Restyling the source image" : "Loading model";
   writeJob(job);
 
   const scriptArgs = [
@@ -386,6 +391,10 @@ async function runJob(job: Job) {
           const payload = JSON.parse(line.slice(8));
           job.views = payload.views || {};
           job.viewProvider = payload.provider || "";
+        } else if (line.startsWith("@@RESTYLE ")) {
+          const payload = JSON.parse(line.slice(10));
+          job.restyled = { image: payload.image, provider: payload.provider || "" };
+          job.viewProvider = payload.provider || job.viewProvider;
         } else if (line.startsWith("@@RESULT ")) {
           const result = JSON.parse(line.slice(9));
           job.stats = result.stats;
@@ -403,6 +412,30 @@ async function runJob(job: Job) {
       job.status = "cancelled";
       job.stage = "Cancelled";
       cancelled.delete(job.id);
+    } else if (code === 0 && phase === "restyle") {
+      job.status = "review";
+      job.phase = "review";
+      job.progress = 0;
+      job.error = undefined;
+      job.stage = job.restyled?.image ? "Review restyled image" : "Review source";
+      appendChat(
+        job,
+        "assistant",
+        job.restyled?.image
+          ? "The restyled image is ready. Regenerate it with a different prompt, revert to the original photo, or confirm to send the restyled image to the engine."
+          : "The restyle finished but returned no image. Try again or confirm with the original photo.",
+      );
+    } else if (phase === "restyle" && job.status !== "cancelled") {
+      // A restyle is an optional edit: on failure stay in review with the original photo.
+      const reason = job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`;
+      job.status = "review";
+      job.phase = "review";
+      job.progress = 0;
+      job.stage = "Review source";
+      job.error = undefined;
+      writeFileSync(join(dir, "restyle.log"), reason);
+      appendChat(job, "assistant", `Restyle failed: ${reason.slice(0, 400)}. You can change the prompt and try again, or confirm to send the original photo.`);
+      job.restyleError = reason.slice(0, 600);
     } else if (code === 0 && phase === "views" && job.views && Object.keys(job.views).length) {
       job.status = "review";
       job.phase = "review";
@@ -425,9 +458,18 @@ async function runJob(job: Job) {
       job.stage = "Failed";
     }
   } catch (err) {
-    job.status = "failed";
-    job.error = String(err);
-    job.stage = "Failed";
+    if (phase === "restyle") {
+      job.status = "review";
+      job.phase = "review";
+      job.progress = 0;
+      job.stage = "Review source";
+      job.restyleError = String(err).slice(0, 600);
+      appendChat(job, "assistant", `Restyle failed: ${String(err).slice(0, 400)}. You can try again or confirm with the original photo.`);
+    } else {
+      job.status = "failed";
+      job.error = String(err);
+      job.stage = "Failed";
+    }
     try {
       proc.kill();
     } catch {}
@@ -688,7 +730,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=20`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=21`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -915,6 +957,35 @@ const server = Bun.serve({
           const rel = job.views?.[name] || (name === "front" ? job.source : undefined);
           if (!rel) return json({ error: "No view" }, 404);
           return serveFile(join(jobDir(id), basename(rel)));
+        }
+        if (rest === "restyled") {
+          const rel = job.restyled?.image;
+          return rel && existsSync(join(jobDir(id), basename(rel))) ? serveFile(join(jobDir(id), basename(rel))) : json({ error: "No restyled image" }, 404);
+        }
+        if (rest === "restyle" && req.method === "POST") {
+          if (job.status !== "review") return json({ error: "Wait until the job is in review." }, 409);
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          if (body.revert) {
+            job.restyled = undefined;
+            job.stage = "Review source";
+            job.viewProvider = undefined;
+            writeJob(job);
+            return json({ job });
+          }
+          if (typeof body.prompt === "string") job.options.restylePrompt = body.prompt.slice(0, 800);
+          if (body.changeStrength !== undefined) {
+            const n = Number(body.changeStrength);
+            if (Number.isFinite(n)) job.options.restyleStrength = Math.max(0, Math.min(1, n));
+          }
+          if (!String(job.options.restylePrompt || "").trim()) {
+            return json({ error: "Describe what to change, e.g. remove the background and any text." }, 400);
+          }
+          if (!process.env.CLOUDFLARE_ACCOUNT_ID && !process.env.BFL_API_KEY) {
+            return json({ error: "Image restyling needs a FLUX provider. Add a Cloudflare AI or BFL key to enable it." }, 409);
+          }
+          job.phase = "restyle";
+          queueJob(job);
+          return json({ job });
         }
         if (rest === "review" && req.method === "POST") {
           if (job.status !== "review") return json({ error: "This job is not awaiting review." }, 409);

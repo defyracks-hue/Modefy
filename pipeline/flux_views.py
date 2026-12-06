@@ -223,6 +223,77 @@ def _bfl_views(image_path: str, out_dir: str, style: str, emit, wanted, strength
     return paths
 
 
+def _restyle_prompt(prompt: str, strength: float = 0.5, portrait: bool = False) -> str:
+    prompt = prompt.strip()
+    identity = (
+        " Preserve the person's identity exactly: same face shape, eyes, nose, mouth, skin and hair. "
+        "Do not restyle the face."
+        if portrait
+        else ""
+    )
+    instruction = (
+        prompt
+        if prompt
+        else "Remove the background and any text, logos or annotations, and clean up the subject."
+    )
+    return (
+        f"{_strength_directive(strength)} Use the subject in the input image. {instruction} "
+        "Produce one image of the same subject, centered, full body, neutral pose, arms slightly away "
+        "from the body. Plain pure white background, soft even studio lighting, no shadow on the "
+        "background, no border, no text, no annotations, no watermark."
+        f"{identity}"
+    )
+
+
+def _generate_one(provider: str, prompt: str, image_bytes: bytes, seed: int) -> bytes:
+    if provider == "cloudflare":
+        return _cloudflare_one(prompt, image_bytes, seed)
+    if provider == "bfl":
+        return _bfl_one(prompt, image_bytes, seed)
+    raise FluxError(f"Unknown FLUX provider: {provider}")
+
+
+def generate_restyle(
+    image_path: str,
+    out_path: str,
+    prompt: str,
+    strength: float | None = None,
+    portrait: bool = False,
+) -> tuple[str, str]:
+    """Image-to-image a single restyled photo. Returns (provider, note)."""
+    providers = configured_providers()
+    if not providers:
+        raise FluxError("No FLUX provider configured. Add a Cloudflare AI or BFL key to enable image restyling.")
+
+    if portrait:
+        low, high = PORTRAIT_STRENGTH_RANGE
+        strength = PORTRAIT_DEFAULT_STRENGTH if strength is None else min(max(float(strength), low), high)
+    else:
+        strength = 0.5 if strength is None else max(0.0, min(1.0, float(strength)))
+
+    order = os.getenv("FLUX_PROVIDER", "auto").strip().lower()
+    if order in {"cloudflare", "bfl"}:
+        providers = [order] if order in providers else providers
+
+    image_bytes = open(image_path, "rb").read()
+    full_prompt = _restyle_prompt(prompt, strength, portrait)
+    seed = int(os.getenv("FLUX_SEED", "42"))
+    errors = []
+    for provider in providers:
+        try:
+            raw = _generate_one(provider, full_prompt, image_bytes, seed)
+            _save_image(raw, out_path)
+            if provider == "cloudflare":
+                _clear_cloudflare_exhausted()
+            return provider, ""
+        except Exception as exc:
+            errors.append(f"{provider}: {exc}")
+            text = str(exc).lower()
+            if provider == "cloudflare" and ("429" in text or "quota" in text or "neuron" in text or "allocation" in text):
+                _mark_cloudflare_exhausted()
+    raise FluxError("; ".join(errors) or "FLUX restyle failed")
+
+
 def _same_side(left_path: str, right_path: str) -> tuple[bool, float, float]:
     a = np.asarray(Image.open(left_path).convert("L").resize((256, 256)), dtype=np.float32)
     b = np.asarray(Image.open(right_path).convert("L").resize((256, 256)), dtype=np.float32)

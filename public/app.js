@@ -15,6 +15,7 @@ const state = {
   model: null,
   hunyuanReady: false,
   hi3dReady: false,
+  fluxReady: false,
   chatOpen: false,
   reviewKey: "",
 };
@@ -638,17 +639,32 @@ function showReview(job, scroll = false) {
   $("review-path").textContent = multi ? "FLUX multiview" : "Single image";
   const views = job.views || {};
   const names = multi ? ["front", "left", "right", "back"] : ["front"];
+  const restyled = job.restyled?.image || "";
   $("review-grid").innerHTML = names
     .map((name) => {
       const has = Boolean(views[name]);
       const isSource = name === "front" && views.front === job.source;
-      const image = has
-        ? `<img src="${reviewImageUrl(job, name)}" alt="${escapeHtml(name)} view" />`
+      const src = !multi && restyled ? `${BASE}api/jobs/${job.id}/restyled?v=${encodeURIComponent(job.updatedAt || "")}` : reviewImageUrl(job, name);
+      const image = (has || (!multi && restyled))
+        ? `<img src="${src}" alt="${escapeHtml(name)} view" />`
         : `<div class="review-empty">No ${escapeHtml(name)} view yet</div>`;
       const regen = multi && !isSource ? `<button type="button" class="tile-regen" data-regen="${name}">Regenerate</button>` : "";
-      return `<figure class="review-tile">${image}<figcaption><span>${escapeHtml(name)}${isSource ? ' <span class="tile-tag">· source</span>' : ""}</span>${regen}</figcaption></figure>`;
+      const tag = !multi && restyled ? ' <span class="tile-tag">· restyled</span>' : isSource ? ' <span class="tile-tag">· source</span>' : "";
+      return `<figure class="review-tile">${image}<figcaption><span>${escapeHtml(name)}${tag}</span>${regen}</figcaption></figure>`;
     })
     .join("");
+  const restyle = $("restyle");
+  if (restyle) {
+    restyle.hidden = multi;
+    $("restyle-prompt").value = String(job.options?.restylePrompt || "");
+    $("restyle-revert").hidden = !restyled;
+    $("restyle-status").textContent = restyled
+      ? `${job.viewProvider || "FLUX"} · restyled image in use`
+      : job.restyleError
+        ? "Last attempt failed — see the assistant"
+        : state.fluxReady ? "" : "Needs a FLUX provider";
+    $("restyle-run").disabled = !state.fluxReady || job.status !== "review";
+  }
   $("review-controls").hidden = !multi && !isHi3d;
   $("review-prompt-field").hidden = !multi;
   $("review-strength-field").hidden = !multi;
@@ -706,6 +722,38 @@ async function saveReview(patch) {
     }
   } catch {}
   return null;
+}
+
+async function runRestyle(override) {
+  if (!state.job) return;
+  const btn = $("restyle-run");
+  btn.disabled = true;
+  $("restyle-status").textContent = override?.revert ? "Reverting…" : "Generating restyled image…";
+  try {
+    const body = override || {
+      prompt: $("restyle-prompt").value.trim(),
+      changeStrength: Number($("review-strength").value) / 100,
+    };
+    const res = await fetch(`${BASE}api/jobs/${state.job.id}/restyle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not start the restyle.");
+    await showJob(data.job);
+    if (!override || !override.revert) {
+      setProgress(data.job);
+      pollJob(data.job.id);
+      toast("Restyling with FLUX — the review screen updates when it finishes.");
+    } else {
+      toast("Back to the original photo.");
+    }
+  } catch (err) {
+    $("restyle-status").textContent = "";
+    toast(err.message || "Could not restyle the image.");
+    btn.disabled = false;
+  }
 }
 
 async function confirmReview() {
@@ -1017,6 +1065,8 @@ function bind() {
   });
   $("vast-clear").addEventListener("click", () => saveVastSettings({ vastApiKey: null }));
   loadVastSettings();
+  $("restyle-run").addEventListener("click", () => runRestyle());
+  $("restyle-revert").addEventListener("click", () => runRestyle({ revert: true }));
   $("generate").addEventListener("click", generate);
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
@@ -1174,6 +1224,7 @@ async function loadConfig() {
     const res = await fetch(`${BASE}api/config`, { cache: "no-store" });
     const data = await res.json();
     const ready = Boolean(data.flux?.configured);
+    state.fluxReady = ready;
     const chain = data.flux?.cloudflare && data.flux?.bfl ? "Cloudflare → BFL" : data.flux?.cloudflare ? "Cloudflare" : data.flux?.bfl ? "BFL" : "not configured";
     $("flux-status").textContent = ready ? `FLUX: ${chain}` : "FLUX: not configured";
     $("flux-status").title = ready ? `FLUX provider chain: ${chain}` : "Add Cloudflare Workers AI or BFL credentials in /etc/modefy/modefy.env";

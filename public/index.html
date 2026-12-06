@@ -293,6 +293,18 @@
               <span class="review-inline" id="review-likeness" hidden>Likeness —</span>
             </div>
             <p class="tip" id="review-hint"></p>
+            <div class="restyle" id="restyle">
+              <div class="restyle-head">
+                <label for="restyle-prompt">Restyle the image before sending</label>
+                <span class="hint" id="restyle-status"></span>
+              </div>
+              <textarea id="restyle-prompt" rows="2" maxlength="800" placeholder="e.g. remove the background and any text, make it a clean studio shot, smooth the surface into a vinyl figurine"></textarea>
+              <div class="restyle-foot">
+                <span class="hint">Generates a new image with FLUX and sends that to the engine instead of the photo.</span>
+                <button class="ghost" type="button" id="restyle-run">Generate</button>
+                <button class="link" type="button" id="restyle-revert" hidden>Use original photo</button>
+              </div>
+            </div>
           </div>
           <section class="chat" id="chat" hidden aria-label="Stage assistant">
             <header class="chat-head">
@@ -329,6 +341,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v20.js"></script>
+  <script defer src="./dist/app.v21.js"></script>
 </body>
 </html>

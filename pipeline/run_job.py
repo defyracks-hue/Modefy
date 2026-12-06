@@ -707,7 +707,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
     ap.add_argument("--image", required=True)
-    ap.add_argument("--stage", choices=("views", "render"), default="render")
+    ap.add_argument("--stage", choices=("views", "render", "restyle"), default="render")
     ap.add_argument("--views", default="left,right,back")
     args = ap.parse_args()
 
@@ -742,6 +742,26 @@ def main() -> None:
     if os.path.basename(prepared) != source_rel:
         source_rel = os.path.basename(prepared)
     mesh_input = prepared
+
+    if args.stage == "restyle":
+        emit(6, "Restyling the source photo with FLUX")
+        style_prompt_restyle = str(opts.get("restylePrompt") or style_prompt)[:800]
+        try:
+            from flux_views import generate_restyle
+
+            out_path = os.path.join(args.dir, "restyled.png")
+            provider, note = generate_restyle(
+                prepared,
+                out_path,
+                style_prompt_restyle,
+                strength=min(1.0, max(0.0, float(opts.get("restyleStrength", change_strength) or change_strength))),
+                portrait=bool(opts.get("portrait")),
+            )
+        except Exception as exc:
+            fail(f"FLUX restyle failed: {exc}")
+        print("@@RESTYLE " + json.dumps({"image": "restyled.png", "provider": provider, "note": note}), flush=True)
+        emit(100, "Restyled image ready")
+        return
 
     if args.stage == "views":
         requested = [v.strip() for v in args.views.split(",") if v.strip() in ("front", "left", "right", "back")]
