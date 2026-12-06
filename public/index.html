@@ -207,6 +207,27 @@
           </form>
         </section>
 
+        <section class="section settings-section">
+          <div class="section-head"><h2>Cloudflare FLUX</h2><span class="hint" id="cf-status">checking…</span></div>
+          <form id="cf-form" autocomplete="off">
+            <div class="field">
+              <label for="cf-account">Account ID</label>
+              <input id="cf-account" type="text" spellcheck="false" autocomplete="off" placeholder="32-character account ID" />
+              <p class="tip">Workers AI account. Leave blank to use the value from modefy.env.</p>
+            </div>
+            <div class="field">
+              <label for="cf-token">API token</label>
+              <input id="cf-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste a Cloudflare API token" />
+              <p class="tip" id="cf-token-note">Needs the Workers AI permission. Stored on this host in the data folder, never in git or chat.</p>
+            </div>
+            <div class="settings-actions">
+              <button class="ghost" type="submit" id="cf-save">Save</button>
+              <button class="link" type="button" id="cf-clear" hidden>Clear token</button>
+              <span class="hint" id="cf-msg"></span>
+            </div>
+          </form>
+        </section>
+
         <button class="primary" id="generate" disabled>
           <span>Continue to review</span>
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m7 4 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -341,6 +362,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v21.js"></script>
+  <script defer src="./dist/app.v22.js"></script>
 </body>
 </html>

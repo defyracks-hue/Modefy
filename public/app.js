@@ -1067,6 +1067,11 @@ function bind() {
   loadVastSettings();
   $("restyle-run").addEventListener("click", () => runRestyle());
   $("restyle-revert").addEventListener("click", () => runRestyle({ revert: true }));
+  $("cf-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveCloudflareSettings();
+  });
+  $("cf-clear").addEventListener("click", () => saveCloudflareSettings({ cloudflareApiToken: null }));
   $("generate").addEventListener("click", generate);
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
@@ -1182,6 +1187,54 @@ function renderVastSettings(data) {
   $("vast-image").value = image.value || "";
   const onDemand = key.set && Boolean(image.value);
   $("vast-status").textContent = onDemand ? "on-demand ready" : key.set ? "image needed" : "key needed";
+  renderCloudflareSettings(data);
+}
+
+function renderCloudflareSettings(data) {
+  const cf = data.cloudflare || {};
+  const account = cf.accountId || {};
+  const token = cf.apiToken || {};
+  $("cf-account").value = account.value || "";
+  $("cf-token").value = "";
+  $("cf-token").placeholder = token.set
+    ? `Saved ${token.hint || "••••"} — paste a new token to replace`
+    : "Paste a Cloudflare API token";
+  $("cf-token-note").textContent = token.set
+    ? `${token.source === "env" ? "From modefy.env" : "Saved in settings"}. Needs the Workers AI permission.`
+    : "Needs the Workers AI permission. Stored on this host in the data folder, never in git or chat.";
+  $("cf-clear").hidden = token.source !== "settings";
+  $("cf-status").textContent = account.value && token.set ? "ready" : token.set ? "account needed" : "token needed";
+}
+
+function cfMessage(text, kind) {
+  const el = $("cf-msg");
+  el.textContent = text || "";
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("err", kind === "err");
+}
+
+async function saveCloudflareSettings(override) {
+  let body = override;
+  if (!body) {
+    body = { cloudflareAccountId: $("cf-account").value.trim() };
+    const typed = $("cf-token").value.trim();
+    if (typed) body.cloudflareApiToken = typed;
+  }
+  cfMessage("Saving…");
+  try {
+    const res = await fetch(`${BASE}api/settings`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not save.");
+    renderVastSettings(data);
+    cfMessage("Saved.", "ok");
+    await loadConfig();
+  } catch (err) {
+    cfMessage(err.message || "Could not save.", "err");
+  }
 }
 
 async function loadVastSettings() {

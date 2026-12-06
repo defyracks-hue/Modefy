@@ -18,7 +18,14 @@ mkdirSync(JOBS, { recursive: true });
 // service does not need a root edit plus restart; a saved value overrides the
 // one the unit file loaded at boot.
 const SETTINGS_FILE = join(DATA, "settings.json");
-const SETTING_KEYS = ["VAST_API_KEY", "HI3D_API_URL", "MODEFY_VAST_COMFY_URL", "HI3D_VAST_IMAGE"] as const;
+const SETTING_KEYS = [
+  "VAST_API_KEY",
+  "HI3D_API_URL",
+  "MODEFY_VAST_COMFY_URL",
+  "HI3D_VAST_IMAGE",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "CLOUDFLARE_API_TOKEN",
+] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 type SettingSource = "settings" | "env" | null;
 
@@ -27,12 +34,16 @@ const bootEnv: Record<SettingKey, string | undefined> = {
   HI3D_API_URL: process.env.HI3D_API_URL,
   MODEFY_VAST_COMFY_URL: process.env.MODEFY_VAST_COMFY_URL,
   HI3D_VAST_IMAGE: process.env.HI3D_VAST_IMAGE,
+  CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
+  CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
 };
 const settingSource: Record<SettingKey, SettingSource> = {
   VAST_API_KEY: null,
   HI3D_API_URL: null,
   MODEFY_VAST_COMFY_URL: null,
   HI3D_VAST_IMAGE: null,
+  CLOUDFLARE_ACCOUNT_ID: null,
+  CLOUDFLARE_API_TOKEN: null,
 };
 
 function readSettings(): Partial<Record<SettingKey, string>> {
@@ -102,6 +113,14 @@ function settingsView() {
     vastComfyUrl: { value: process.env.MODEFY_VAST_COMFY_URL || null, source: settingSource.MODEFY_VAST_COMFY_URL },
     vastImage: { value: process.env.HI3D_VAST_IMAGE || null, source: settingSource.HI3D_VAST_IMAGE },
     hi3dOnDemand: { imageSet: Boolean(process.env.HI3D_VAST_IMAGE) },
+    cloudflare: {
+      accountId: { value: process.env.CLOUDFLARE_ACCOUNT_ID || null, source: settingSource.CLOUDFLARE_ACCOUNT_ID },
+      apiToken: {
+        set: Boolean(process.env.CLOUDFLARE_API_TOKEN),
+        hint: process.env.CLOUDFLARE_API_TOKEN ? "••••" + process.env.CLOUDFLARE_API_TOKEN.slice(-4) : null,
+        source: settingSource.CLOUDFLARE_API_TOKEN,
+      },
+    },
   };
 }
 
@@ -730,7 +749,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=21`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=22`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -827,6 +846,19 @@ const server = Bun.serve({
           }
           setUrl("vastComfyUrl", "MODEFY_VAST_COMFY_URL");
           setUrl("hi3dApiUrl", "HI3D_API_URL");
+          const accountId = readText("cloudflareAccountId");
+          if (accountId !== undefined) {
+            if (!accountId) patch.CLOUDFLARE_ACCOUNT_ID = null;
+            else if (!/^[0-9a-f]{32}$/i.test(accountId)) throw new Error("A Cloudflare account ID is 32 hex characters.");
+            else patch.CLOUDFLARE_ACCOUNT_ID = accountId.toLowerCase();
+          }
+          const cfToken = readText("cloudflareApiToken");
+          if (cfToken !== undefined) {
+            if (!cfToken) patch.CLOUDFLARE_API_TOKEN = null;
+            else if (/\s/.test(cfToken)) throw new Error("A Cloudflare API token has no spaces.");
+            else if (cfToken.length < 20) throw new Error("That does not look like a Cloudflare API token.");
+            else patch.CLOUDFLARE_API_TOKEN = cfToken;
+          }
           const image = readText("vastImage");
           if (image !== undefined) {
             if (!image) patch.HI3D_VAST_IMAGE = null;
