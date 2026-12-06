@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, normalize, resolve } from "node:path";
 
 const ROOT = import.meta.dir;
@@ -13,6 +13,97 @@ const PY = process.env.MODEFY_PYTHON || join(ROOT, ".venv", "bin", "python");
 const KAGGLE = process.env.KAGGLE_BIN || "/opt/modefy/.venv-kaggle/bin/kaggle";
 
 mkdirSync(JOBS, { recursive: true });
+
+// Vast / Hi3D settings saved from the UI. Kept out of modefy.env so the
+// service does not need a root edit plus restart; a saved value overrides the
+// one the unit file loaded at boot.
+const SETTINGS_FILE = join(DATA, "settings.json");
+const SETTING_KEYS = ["VAST_API_KEY", "HI3D_API_URL", "MODEFY_VAST_COMFY_URL", "HI3D_VAST_IMAGE"] as const;
+type SettingKey = (typeof SETTING_KEYS)[number];
+type SettingSource = "settings" | "env" | null;
+
+const bootEnv: Record<SettingKey, string | undefined> = {
+  VAST_API_KEY: process.env.VAST_API_KEY,
+  HI3D_API_URL: process.env.HI3D_API_URL,
+  MODEFY_VAST_COMFY_URL: process.env.MODEFY_VAST_COMFY_URL,
+  HI3D_VAST_IMAGE: process.env.HI3D_VAST_IMAGE,
+};
+const settingSource: Record<SettingKey, SettingSource> = {
+  VAST_API_KEY: null,
+  HI3D_API_URL: null,
+  MODEFY_VAST_COMFY_URL: null,
+  HI3D_VAST_IMAGE: null,
+};
+
+function readSettings(): Partial<Record<SettingKey, string>> {
+  try {
+    const raw = JSON.parse(readFileSync(SETTINGS_FILE, "utf8")) as Record<string, unknown>;
+    const out: Partial<Record<SettingKey, string>> = {};
+    for (const key of SETTING_KEYS) {
+      const value = raw[key];
+      if (typeof value === "string" && value.trim()) out[key] = value.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+// A value saved here wins; otherwise the one modefy.env loaded at boot applies.
+function applySettings() {
+  const stored = readSettings();
+  for (const key of SETTING_KEYS) {
+    const value = stored[key] || bootEnv[key];
+    if (value) {
+      process.env[key] = value;
+      settingSource[key] = stored[key] ? "settings" : "env";
+    } else {
+      delete process.env[key];
+      settingSource[key] = null;
+    }
+  }
+}
+
+function writeSettings(patch: Partial<Record<SettingKey, string | null>>) {
+  const stored = readSettings();
+  for (const key of SETTING_KEYS) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    if (value) stored[key] = value;
+    else delete stored[key];
+  }
+  const tmp = SETTINGS_FILE + ".tmp";
+  writeFileSync(tmp, JSON.stringify(stored, null, 2));
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, SETTINGS_FILE);
+  applySettings();
+}
+
+applySettings();
+
+function vastComfyHost() {
+  const url = process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188";
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+function settingsView() {
+  const key = process.env.VAST_API_KEY;
+  return {
+    vastApiKey: {
+      set: Boolean(key),
+      hint: key ? "••••" + key.slice(-4) : null,
+      source: settingSource.VAST_API_KEY,
+    },
+    hi3dApiUrl: { value: process.env.HI3D_API_URL || null, source: settingSource.HI3D_API_URL },
+    vastComfyUrl: { value: process.env.MODEFY_VAST_COMFY_URL || null, source: settingSource.MODEFY_VAST_COMFY_URL },
+    vastImage: { value: process.env.HI3D_VAST_IMAGE || null, source: settingSource.HI3D_VAST_IMAGE },
+    hi3dOnDemand: { imageSet: Boolean(process.env.HI3D_VAST_IMAGE) },
+  };
+}
 
 const db = new Database(join(DATA, "modefy.db"), { create: true });
 db.run(`CREATE TABLE IF NOT EXISTS jobs (
@@ -380,6 +471,19 @@ function parseOptions(form: FormData) {
       const v = String(form.get("engine") || "triposr");
       return v === "hunyuan" ? "hunyuan" : v === "hi3d" ? "hi3d" : "triposr";
     })(),
+    // Hi3D-only tuning. Kept on every job so the review panel can adjust them;
+    // the run_job.py Hi3D branch is the only reader.
+    hi3dSteps: num(form.get("hi3dSteps"), 25, 1, 80),
+    hi3dSeed: (() => {
+      const raw = form.get("hi3dSeed");
+      if (raw === null || raw === "") return null;
+      const n = Number(raw);
+      return Number.isInteger(n) ? n : null;
+    })(),
+    hi3dCoarseSteps: num(form.get("hi3dCoarseSteps"), 30, 1, 80),
+    hi3dCoarseOctree: num(form.get("hi3dCoarseOctree"), 256, 64, 512),
+    hi3dRemoveBg: String(form.get("hi3dRemoveBg") || "on") !== "off",
+    hi3dTargetFaces: num(form.get("hi3dTargetFaces"), 0, 0, 5_000_000),
   };
 }
 
@@ -580,7 +684,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=17`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=18`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -616,6 +720,8 @@ const server = Bun.serve({
             apiUrl: process.env.HI3D_API_URL || null,
             vast: {
               configured: Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE),
+              apiKeySet: Boolean(process.env.VAST_API_KEY),
+              imageSet: Boolean(process.env.HI3D_VAST_IMAGE),
               idleSeconds: Math.max(30, Number(process.env.HI3D_VAST_IDLE_SECONDS || "300")),
             },
             licenseNote: 'Hi3D v1.0 is geometry-only; commercial integrations must display "Powered by Hi3D 1.0".',
@@ -626,10 +732,65 @@ const server = Bun.serve({
             servers: [
               { id: "off", label: "Off" },
               { id: "local", label: "Local (127.0.0.1:8188)" },
-              { id: "vast", label: "Vast.ai GPU (82.98.239.122:8188)" },
+              { id: "vast", label: `Vast.ai GPU (${vastComfyHost()})` },
             ],
           },
         });
+      }
+
+      if (path === "/api/settings" && req.method === "GET") return json(settingsView());
+
+      if (path === "/api/settings" && req.method === "PUT") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+        const patch: Partial<Record<SettingKey, string | null>> = {};
+        const readText = (name: string): string | null | undefined => {
+          if (!(name in body)) return undefined;
+          const value = body[name];
+          if (value === null) return null;
+          if (typeof value !== "string") throw new Error(`${name} must be a string or null.`);
+          return value.trim();
+        };
+        const setUrl = (name: string, key: SettingKey) => {
+          const raw = readText(name);
+          if (raw === undefined) return;
+          if (!raw) {
+            patch[key] = null;
+            return;
+          }
+          let parsed: URL;
+          try {
+            parsed = new URL(raw);
+          } catch {
+            throw new Error("Enter a full URL, e.g. https://host:8080.");
+          }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            throw new Error("The URL must start with http:// or https://.");
+          }
+          patch[key] = raw.replace(/\/+$/, "");
+        };
+        try {
+          const apiKey = readText("vastApiKey");
+          if (apiKey !== undefined) {
+            if (apiKey && !/^\S{8,}$/.test(apiKey)) throw new Error("That does not look like a Vast API key.");
+            patch.VAST_API_KEY = apiKey || null;
+          }
+          setUrl("vastComfyUrl", "MODEFY_VAST_COMFY_URL");
+          setUrl("hi3dApiUrl", "HI3D_API_URL");
+          const image = readText("vastImage");
+          if (image !== undefined) {
+            if (!image) patch.HI3D_VAST_IMAGE = null;
+            else if (/\s/.test(image)) throw new Error("An image reference cannot contain spaces.");
+            else if (image.includes("://")) throw new Error("Use an image reference like ghcr.io/you/modefy-hi3d:latest, not a URL.");
+            else if (image.length > 255) throw new Error("That image reference is too long.");
+            else patch.HI3D_VAST_IMAGE = image;
+          }
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+        if (!Object.keys(patch).length) return json({ error: "Nothing to save." }, 400);
+        writeSettings(patch);
+        return json(settingsView());
       }
 
       if (path === "/api/jobs" && req.method === "GET") return json({ jobs: listJobs() });
@@ -756,6 +917,20 @@ const server = Bun.serve({
             const n = Number(body.heightMm);
             if (Number.isFinite(n)) job.options.heightMm = Math.max(20, Math.min(300, n));
           }
+          const clampOption = (key: string, low: number, high: number) => {
+            if (body[key] === undefined) return;
+            const n = Number(body[key]);
+            if (Number.isFinite(n)) job.options[key] = Math.max(low, Math.min(high, n));
+          };
+          clampOption("hi3dSteps", 1, 80);
+          clampOption("hi3dCoarseSteps", 1, 80);
+          clampOption("hi3dCoarseOctree", 64, 512);
+          clampOption("hi3dTargetFaces", 0, 5_000_000);
+          if (body.hi3dSeed !== undefined) {
+            if (body.hi3dSeed === null || body.hi3dSeed === "") job.options.hi3dSeed = null;
+            else if (Number.isInteger(Number(body.hi3dSeed))) job.options.hi3dSeed = Number(body.hi3dSeed);
+          }
+          if (body.hi3dRemoveBg !== undefined) job.options.hi3dRemoveBg = Boolean(body.hi3dRemoveBg);
           writeJob(job);
           return json({ job });
         }
@@ -831,14 +1006,15 @@ const server = Bun.serve({
 });
 
 const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
-if (process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE) {
-  setInterval(() => {
-    Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep"], {
-      cwd: ROOT,
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-  }, hi3dVastSweepMs);
-}
+// Reap idle Vast instances. Checked each tick rather than once at boot so a key
+// saved from Settings takes effect without a restart.
+setInterval(() => {
+  if (!(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE)) return;
+  Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep"], {
+    cwd: ROOT,
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+}, hi3dVastSweepMs);
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);

@@ -36,16 +36,32 @@ HUNYUAN_PRESETS = {
 PORTRAIT_TEXTURE_VIEWS = 8
 PORTRAIT_TEXTURE_RESOLUTION = 1024
 HI3D_PRESETS = {"draft": 512, "balanced": 1024, "fine": 1536, "high": 1536, "portrait": 1024}
+HI3D_FACE_DEFAULT = 0  # 0 = keep Hi3D's own per-resolution face target
+
+
+def _opt_float(opts: dict, key: str, fallback: float, low: float, high: float) -> float:
+    try:
+        value = float(opts.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, value))
 
 
 def hi3d_settings(opts: dict) -> dict:
     quality = str(opts.get("quality", "balanced")).lower()
+    steps = int(_opt_float(opts, "hi3dSteps", float(os.environ.get("HI3D_STEPS", "25") or 25), 1, 80))
     settings = {
         "resolution": HI3D_PRESETS.get(quality, 1024),
-        "num_inference_steps": int(os.environ.get("HI3D_STEPS", "25") or 25),
+        "num_inference_steps": steps,
+        "coarse_steps": int(_opt_float(opts, "hi3dCoarseSteps", 30, 1, 80)),
+        "coarse_octree": int(_opt_float(opts, "hi3dCoarseOctree", 256, 64, 512)),
+        "remove_bg": bool(opts.get("hi3dRemoveBg", True)),
+        "target_faces": int(_opt_float(opts, "hi3dTargetFaces", HI3D_FACE_DEFAULT, 0, 5_000_000)),
     }
-    seed = os.environ.get("HI3D_SEED")
-    if seed:
+    seed = opts.get("hi3dSeed")
+    if seed in (None, ""):
+        seed = os.environ.get("HI3D_SEED")
+    if seed not in (None, ""):
         settings["seed"] = int(seed)
     return settings
 
@@ -865,6 +881,11 @@ def main() -> None:
             mesh = geoms[0] if len(geoms) == 1 else trimesh.util.concatenate(geoms)
         if len(mesh.vertices) == 0:
             fail("Hi3D returned an empty mesh")
+        # The GPU image already simplified toward target_faces; if it could not
+        # (or this GLB came from a workspace without that step), reduce it here so
+        # the shared exporter still honours the requested budget.
+        if settings.get("target_faces") and len(mesh.faces) > settings["target_faces"]:
+            mesh = _cap_faces(mesh, int(settings["target_faces"]))
         if (os.environ.get("HI3D_UP_AXIS") or "z").lower() == "y":
             mesh = mesh.copy()
             mesh.apply_transform(

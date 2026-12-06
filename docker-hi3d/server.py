@@ -40,6 +40,10 @@ class Job:
     resolution: int = 1024
     num_inference_steps: int = 25
     seed: int = 0
+    coarse_steps: int = 30
+    coarse_octree: int = 256
+    remove_bg: bool = REMOVE_BG
+    target_faces: int = 0
     created_at: float = field(default_factory=time.time)
 
 
@@ -143,14 +147,14 @@ def _load_pipeline():
         return _pipeline
 
 
-def _generate_coarse(image, seed: int):
+def _generate_coarse(image, seed: int, steps: int = 30, octree_resolution: int = 256):
     import torch
 
     coarse = _load_coarse()
     return coarse(
         image=image,
-        num_inference_steps=30,
-        octree_resolution=256,
+        num_inference_steps=steps,
+        octree_resolution=octree_resolution,
         generator=torch.manual_seed(seed),
         output_type="trimesh",
     )[0]
@@ -191,12 +195,14 @@ def _process_job(job_id: str) -> None:
 
         _set_job(job_id, status="running", progress=5, error=None)
         image = Image.open(job.input_path).convert("RGBA")
-        if REMOVE_BG:
+        if job.remove_bg:
             from sparc3d.utils.image import remove_background
 
             image = remove_background(image)
         _set_job(job_id, progress=10)
-        coarse_mesh = _generate_coarse(image, job.seed)
+        coarse_mesh = _generate_coarse(
+            image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
+        )
         _set_job(job_id, progress=30)
         try:
             if hasattr(_coarse, "to"):
@@ -204,8 +210,13 @@ def _process_job(job_id: str) -> None:
         except Exception:
             pass
         result = _refine(image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id)
+        mesh = result.mesh
+        if job.target_faces and len(mesh.faces) > job.target_faces:
+            from sparc3d.sparcubes.postprocess import postprocess_mesh
+
+            mesh = postprocess_mesh(mesh, target_face_count=job.target_faces)
         glb_path = _job_dir(job_id) / "refined.glb"
-        result.mesh.export(str(glb_path))
+        mesh.export(str(glb_path))
         _set_job(job_id, status="done", progress=100, glb_path=glb_path, error=None)
     except Exception as exc:
         _set_job(job_id, status="failed", error=f"{type(exc).__name__}: {exc}", progress=min(job.progress, 99))
@@ -327,6 +338,26 @@ class Handler(BaseHTTPRequestHandler):
             seed = int(fields.get("seed", "0"))
         except ValueError:
             seed = 0
+        try:
+            coarse_steps = int(fields.get("coarse_steps", "30"))
+        except ValueError:
+            coarse_steps = 30
+        coarse_steps = max(1, min(80, coarse_steps))
+        try:
+            coarse_octree = int(fields.get("coarse_octree", "256"))
+        except ValueError:
+            coarse_octree = 256
+        coarse_octree = max(64, min(512, coarse_octree))
+        remove_bg = fields.get("remove_bg", "1" if REMOVE_BG else "0").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+        }
+        try:
+            target_faces = int(fields.get("target_faces", "0"))
+        except ValueError:
+            target_faces = 0
+        target_faces = max(0, min(5_000_000, target_faces))
 
         job_id = uuid.uuid4().hex[:12]
         job_dir = _job_dir(job_id)
@@ -342,6 +373,10 @@ class Handler(BaseHTTPRequestHandler):
             resolution=resolution,
             num_inference_steps=steps,
             seed=seed,
+            coarse_steps=coarse_steps,
+            coarse_octree=coarse_octree,
+            remove_bg=remove_bg,
+            target_faces=target_faces,
         )
         with _jobs_lock:
             _jobs[job_id] = job

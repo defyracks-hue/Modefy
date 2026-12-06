@@ -119,6 +119,22 @@ textarea::placeholder { color: var(--dim); }
 .field label { font-size: 12.5px; color: #c9cfd7; }
 .field output { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; }
 .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#hi3d-fields .field-row,
+#hi3d-seed-field .field-row { gap: 8px; }
+#hi3d-seed { flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  border-radius: 9px; padding: 9px 11px; font-size: 12.5px; }
+#hi3d-seed::placeholder { color: var(--dim); }
+.settings-section form { display: flex; flex-direction: column; gap: 12px; }
+.settings-section .field input {
+  width: 100%; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+  border-radius: 9px; padding: 9px 11px; font-size: 12.5px;
+}
+.settings-section input::placeholder { color: var(--dim); }
+.settings-actions { display: flex; align-items: center; gap: 12px; }
+.settings-actions .ghost { padding: 8px 14px; }
+.settings-actions .hint { margin-left: auto; }
+.settings-actions .hint.ok { color: var(--accent); }
+.settings-actions .hint.err { color: var(--danger); }
 select {
   width: 100%; appearance: none; border: 1px solid var(--line); background: var(--panel-2);
   color: var(--text); border-radius: 9px; padding: 9px 11px; font-size: 12.5px;

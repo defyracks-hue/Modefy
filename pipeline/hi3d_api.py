@@ -87,10 +87,22 @@ def _multipart(fields, files):
     return body.getvalue(), "multipart/form-data; boundary=" + boundary
 
 
-def _submit(image, resolution, steps, seed):
-    fields = [("resolution", str(resolution)), ("num_inference_steps", str(steps))]
+def _submit(image, settings):
+    fields = [
+        ("resolution", str(settings["resolution"])),
+        ("num_inference_steps", str(settings["num_inference_steps"])),
+    ]
+    seed = settings.get("seed")
     if seed is not None:
         fields.append(("seed", str(int(seed))))
+    if "coarse_steps" in settings:
+        fields.append(("coarse_steps", str(int(settings["coarse_steps"]))))
+    if "coarse_octree" in settings:
+        fields.append(("coarse_octree", str(int(settings["coarse_octree"]))))
+    if "remove_bg" in settings:
+        fields.append(("remove_bg", "1" if settings["remove_bg"] else "0"))
+    if "target_faces" in settings:
+        fields.append(("target_faces", str(int(settings["target_faces"]))))
     payload, ctype = _multipart(fields, {"image": (image, os.path.basename(image))})
     try:
         with _request(_base() + "/jobs", method="POST", headers={"Content-Type": ctype}, data=payload) as resp:
@@ -125,7 +137,7 @@ def generate(image, job_dir, emit, job_id, settings=None):
     seed = settings.get("seed")
 
     emit(28, "Submitting to Hi3D Kaggle API")
-    job = _submit(image, resolution, steps, seed)
+    job = _submit(image, {**settings, "resolution": resolution, "num_inference_steps": steps})
 
     started = time.time()
     last = -1

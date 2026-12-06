@@ -26,6 +26,25 @@ const detailMap = [
   { label: "High", quality: "high", detail: 1.4 },
 ];
 
+// Output face budget slider steps -> triangle target (0 = Hi3D's own per-resolution target).
+const hi3dFaceMap = [0, 100000, 300000, 600000, 1000000, 1500000, 2000000];
+function hi3dFaceLabel(index) {
+  const faces = hi3dFaceMap[Number(index)] ?? 0;
+  if (!faces) return "Model default";
+  return faces >= 1000000 ? `${faces / 1000000}M` : `${Math.round(faces / 1000)}k`;
+}
+function hi3dFaceIndex(faces) {
+  const value = Number(faces) || 0;
+  let best = 0;
+  hi3dFaceMap.forEach((candidate, index) => {
+    if (Math.abs(candidate - value) < Math.abs(hi3dFaceMap[best] - value)) best = index;
+  });
+  return best;
+}
+function randomSeed() {
+  return Math.floor(Math.random() * 2147483647);
+}
+
 bind();
 const jsStatus = $("js-status");
 if (jsStatus) jsStatus.textContent = "tailnet · JS ready";
@@ -521,6 +540,15 @@ async function generate() {
   fd.append("comfy", $("comfy").value);
   fd.append("path", path);
   fd.append("engine", path === "multiview" ? "hunyuan" : $("engine").value);
+  if (path !== "multiview" && $("engine").value === "hi3d") {
+    fd.append("hi3dSteps", $("hi3d-steps").value);
+    fd.append("hi3dCoarseSteps", $("hi3d-coarse-steps").value);
+    fd.append("hi3dCoarseOctree", $("hi3d-coarse-octree").value);
+    fd.append("hi3dTargetFaces", String(hi3dFaceMap[Number($("hi3d-faces").value)] ?? 0));
+    fd.append("hi3dRemoveBg", $("hi3d-removebg").value);
+    const seed = $("hi3d-seed").value.trim();
+    if (seed !== "") fd.append("hi3dSeed", seed);
+  }
 
   $("generate").disabled = true;
   $("result").hidden = true;
@@ -621,7 +649,7 @@ function showReview(job, scroll = false) {
       return `<figure class="review-tile">${image}<figcaption><span>${escapeHtml(name)}${isSource ? ' <span class="tile-tag">· source</span>' : ""}</span>${regen}</figcaption></figure>`;
     })
     .join("");
-  $("review-controls").hidden = !multi;
+  $("review-controls").hidden = !multi && !isHi3d;
   $("review-prompt-field").hidden = !multi;
   $("review-strength-field").hidden = !multi;
   $("review-regenerate").hidden = !multi;
@@ -629,6 +657,14 @@ function showReview(job, scroll = false) {
   const likeness = job.stats?.likeness;
   $("review-likeness").hidden = !likeness;
   if (likeness) $("review-likeness").textContent = `Likeness ${likeness.best.cosine.toFixed(2)}`;
+  const hi3dField = $("review-hi3d-field");
+  if (hi3dField) hi3dField.hidden = !isHi3d;
+  if (isHi3d) {
+    const steps = Number(job.options?.hi3dSteps ?? 25);
+    $("review-hi3d-steps").value = String(Math.max(10, Math.min(50, steps)));
+    $("review-hi3d-steps-out").textContent = String($("review-hi3d-steps").value);
+    setRangeFill($("review-hi3d-steps"));
+  }
   $("review-switch").textContent = multi ? "Use single image instead" : "Use three FLUX views";
   $("review-prompt").value = String(job.options?.stylePrompt || "");
   $("review-strength").value = String(strength);
@@ -675,12 +711,15 @@ async function saveReview(patch) {
 async function confirmReview() {
   if (!state.job) return;
   const multi = String(state.job.options?.path) === "multiview";
+  const isHi3d = String(state.job.options?.engine) === "hi3d";
   $("review-confirm").disabled = true;
-  await saveReview({
+  const patch = {
     stylePrompt: $("review-prompt").value.trim(),
     changeStrength: Number($("review-strength").value) / 100,
     texture: $("review-texture").value === "on",
-  });
+  };
+  if (isHi3d) patch.hi3dSteps = Number($("review-hi3d-steps").value);
+  await saveReview(patch);
   try {
     const res = await fetch(`${BASE}api/jobs/${state.job.id}/confirm`, { method: "POST" });
     const data = await res.json();
@@ -910,6 +949,32 @@ function bind() {
   $("engine").addEventListener("change", () => {
     updateEngineUI();
   });
+  $("hi3d-steps").addEventListener("input", () => {
+    $("hi3d-steps-out").textContent = $("hi3d-steps").value;
+    setRangeFill($("hi3d-steps"));
+  });
+  $("hi3d-coarse-steps").addEventListener("input", () => {
+    $("hi3d-coarse-steps-out").textContent = $("hi3d-coarse-steps").value;
+    setRangeFill($("hi3d-coarse-steps"));
+  });
+  $("hi3d-coarse-octree").addEventListener("input", () => {
+    $("hi3d-coarse-octree-out").textContent = $("hi3d-coarse-octree").value;
+    setRangeFill($("hi3d-coarse-octree"));
+  });
+  $("hi3d-faces").addEventListener("input", () => {
+    $("hi3d-faces-out").textContent = hi3dFaceLabel($("hi3d-faces").value);
+    setRangeFill($("hi3d-faces"));
+  });
+  $("hi3d-seed-dice").addEventListener("click", () => {
+    $("hi3d-seed").value = String(randomSeed());
+  });
+  $("review-hi3d-steps").addEventListener("input", () => {
+    $("review-hi3d-steps-out").textContent = $("review-hi3d-steps").value;
+    setRangeFill($("review-hi3d-steps"));
+  });
+  $("review-hi3d-steps").addEventListener("change", () =>
+    saveReview({ hi3dSteps: Number($("review-hi3d-steps").value) }),
+  );
   document.querySelectorAll('input[name="path"]').forEach((radio) => radio.addEventListener("change", updatePathUI));
   $("strength").addEventListener("input", () => {
     $("strength-out").textContent = strengthLabel(Number($("strength").value));
@@ -946,6 +1011,12 @@ function bind() {
     const button = event.target.closest("[data-chip]");
     if (button) sendChat(button.dataset.chip);
   });
+  $("vast-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveVastSettings();
+  });
+  $("vast-clear").addEventListener("click", () => saveVastSettings({ vastApiKey: null }));
+  loadVastSettings();
   $("generate").addEventListener("click", generate);
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
@@ -991,9 +1062,15 @@ function bind() {
   }
   updateRange($("height"));
   updateRange($("detail"));
+  for (const id of ["hi3d-steps", "hi3d-coarse-steps", "hi3d-coarse-octree", "hi3d-faces"]) setRangeFill($(id));
+  $("hi3d-steps-out").textContent = $("hi3d-steps").value;
+  $("hi3d-coarse-steps-out").textContent = $("hi3d-coarse-steps").value;
+  $("hi3d-coarse-octree-out").textContent = $("hi3d-coarse-octree").value;
+  $("hi3d-faces-out").textContent = hi3dFaceLabel($("hi3d-faces").value);
   $("strength-out").textContent = strengthLabel(Number($("strength").value));
   setRangeFill($("strength"));
   updatePathUI();
+  updateEngineUI();
 }
 
 function updateEngineUI() {
@@ -1002,6 +1079,10 @@ function updateEngineUI() {
   const isHi3d = !pathMulti && $("engine").value === "hi3d";
   const pill = $("engine-pill");
   if (pill) pill.innerHTML = `<i></i> ${isHi3d ? "Hi3D · Kaggle API" : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
+  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-seed-field", "hi3d-removebg-field"]) {
+    const el = $(id);
+    if (el) el.hidden = !isHi3d;
+  }
   $("texture-note").textContent = isHi3d
     ? "Hi3D v1.0 outputs geometry only — no texture pass is run."
     : hunyuan
@@ -1023,6 +1104,68 @@ function updateEngineUI() {
       choice.quality === "high"
         ? "High: 256-resolution extraction with colour bake. Expect 5–8 min on this CPU after you confirm the review."
         : "About 3 min on this CPU after you confirm the review. Exports are watertight, millimetre-scaled and sit flat on the bed.";
+  }
+}
+
+function vastMessage(text, kind) {
+  const el = $("vast-msg");
+  el.textContent = text || "";
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("err", kind === "err");
+}
+
+function renderVastSettings(data) {
+  const key = data.vastApiKey || {};
+  const comfy = data.vastComfyUrl || {};
+  const hi3d = data.hi3dApiUrl || {};
+  const image = data.vastImage || {};
+  $("vast-key").value = "";
+  $("vast-key").placeholder = key.set
+    ? `Saved ${key.hint || "••••"} — paste a new key to replace`
+    : "Paste your Vast.ai API key";
+  $("vast-key-note").textContent = key.set
+    ? `${key.source === "env" ? "From modefy.env" : "Saved in settings"}. Clearing restores the env value, if any.`
+    : "Used for on-demand Hi3D GPU instances. Stored on this host in the data folder, never in git.";
+  $("vast-clear").hidden = key.source !== "settings";
+  $("vast-comfy-url").value = comfy.value || "";
+  $("vast-hi3d-url").value = hi3d.value || "";
+  $("vast-image").value = image.value || "";
+  const onDemand = key.set && Boolean(image.value);
+  $("vast-status").textContent = onDemand ? "on-demand ready" : key.set ? "image needed" : "key needed";
+}
+
+async function loadVastSettings() {
+  try {
+    const res = await fetch(`${BASE}api/settings`, { cache: "no-store" });
+    if (!res.ok) throw new Error();
+    renderVastSettings(await res.json());
+  } catch {
+    $("vast-status").textContent = "unavailable";
+  }
+}
+
+async function saveVastSettings(override) {
+  let body = override;
+  if (!body) {
+    body = { vastComfyUrl: $("vast-comfy-url").value.trim(), hi3dApiUrl: $("vast-hi3d-url").value.trim(), vastImage: $("vast-image").value.trim() };
+    // An empty key field means "keep the saved key"; only a typed value replaces it.
+    const typedKey = $("vast-key").value.trim();
+    if (typedKey) body.vastApiKey = typedKey;
+  }
+  vastMessage("Saving…");
+  try {
+    const res = await fetch(`${BASE}api/settings`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not save.");
+    renderVastSettings(data);
+    vastMessage("Saved.", "ok");
+    await loadConfig();
+  } catch (err) {
+    vastMessage(err.message || "Could not save.", "err");
   }
 }
 
@@ -1051,6 +1194,11 @@ async function loadConfig() {
       hi3dOption.textContent = state.hi3dReady ? "Hi3D v1.0 · Kaggle API" : "Hi3D v1.0 · not configured";
     }
     if (!state.hi3dReady && $("engine").value === "hi3d") $("engine").value = "triposr";
+    const comfyServer = (data.comfy?.servers || []).find((s) => s.id === "vast");
+    const comfyVastOption = document.querySelector('#comfy option[value="vast"]');
+    if (comfyServer && comfyVastOption) comfyVastOption.textContent = `On · ${comfyServer.label}`;
+    const comfyHost = data.comfy?.vastUrl || "";
+    if (comfyHost) $("comfy-note").textContent = `Runs the ComfyUI post workflow. Vast.ai uses the remote ComfyUI server at ${comfyHost} for generation/post-processing.`;
     const multiRadio = document.querySelector('input[name="path"][value="multiview"]');
     if (multiRadio && (!ready || !state.hunyuanReady)) {
       multiRadio.disabled = true;

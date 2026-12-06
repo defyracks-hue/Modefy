@@ -23,7 +23,17 @@ Only `multipart/form-data` and JSON are used; responses are JSON unless noted.
 ### `POST {base}/jobs` — submit
 
 Body: `image` (file), `resolution` (`512`|`1024`|`1536`, default `1024`),
-`num_inference_steps` (default `25`), optional `seed` (int).
+`num_inference_steps` (default `25`), optional `seed` (int), and these optional
+tuning fields (all default to the values the image ran with before they existed):
+
+| Field | Range | Default | Effect |
+| --- | --- | --- | --- |
+| `coarse_steps` | 1–80 | 30 | Hunyuan3D-2 mini coarse-stage sampler steps. More shapes the silhouette the refinement grows from. |
+| `coarse_octree` | 64–512 | 256 | Coarse-stage octree resolution. Higher keeps more coarse structure for complex shapes; lower is faster. |
+| `remove_bg` | `1`/`0` | container `HI3D_REMOVE_BACKGROUND` | Whether to run background removal on the input before the coarse stage. |
+| `target_faces` | 0–5,000,000 | 0 | Simplify the refined mesh toward this triangle count before export. `0` keeps Hi3D's own per-resolution face target (1M at 512³/1024³, 2M at 1536³). |
+
+Unknown fields are ignored; every field is clamped to its range rather than rejected.
 
 `201`:
 
@@ -73,14 +83,32 @@ All configuration lives in `/etc/modefy/modefy.env` (mode `0600`).
 | --- | --- |
 | `HI3D_API_URL` | base URL of the workspace API (required; enables the engine) |
 | `HI3D_API_TOKEN` | optional Bearer token |
-| `HI3D_STEPS` | `num_inference_steps` sent to the workspace (default 25) |
-| `HI3D_SEED` | optional fixed seed |
+| `HI3D_STEPS` | default `num_inference_steps` when the job does not set the slider (default 25) |
+| `HI3D_SEED` | fallback fixed seed when the job does not set one |
 | `HI3D_UP_AXIS` | `z` (default) or `y` to flip meshes to Z-up |
 | `HI3D_TIMEOUT_SECONDS` | abandon a job after this many seconds (default 5400) |
 | `HI3D_POLL_SECONDS` | status poll interval (default 20) |
 
 With no `HI3D_API_URL` and no Vast on-demand config, `/api/config` reports
 `hi3d.configured=false` and the client shows the engine as "not configured".
+
+## Settings panel
+
+The left panel's **Vast.ai** section writes the common values to
+`$MODEFY_DATA/settings.json` (mode `0600`) instead of `modefy.env`, so they can be changed
+without a root edit or a service restart:
+
+| Field | Variable | Notes |
+| --- | --- | --- |
+| API key | `VAST_API_KEY` | Masked input; only the last 4 characters are ever shown back. |
+| Vast ComfyUI URL | `MODEFY_VAST_COMFY_URL` | Shown in the ComfyUI "Vast.ai GPU" option and note. |
+| Hi3D API URL | `HI3D_API_URL` | Optional; a ready workspace API instead of a rented instance. |
+| Hi3D Docker image | `HI3D_VAST_IMAGE` | GPU image Vast runs; with the key it enables on-demand instances. |
+
+A value saved here overrides the one `modefy.env` set at boot; clearing it falls back to that
+value. Saving takes effect on the next pipeline spawn (and the sweeper checks each tick),
+so no restart is needed. The key is inherited by `pipeline/vast_hi3d.py` through the
+environment, exactly as an env-file value would be.
 
 ## Vast.ai on-demand deployment
 

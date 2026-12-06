@@ -94,6 +94,43 @@
             <input id="detail" type="range" min="0" max="3" step="1" value="1" />
             <div class="scale-labels"><span>Draft</span><span>Balanced</span><span>Fine</span><span>High</span></div>
           </div>
+          <div class="field" id="hi3d-fields" hidden>
+            <div class="field-row"><label for="hi3d-steps">Refinement steps</label><output id="hi3d-steps-out">25</output></div>
+            <input id="hi3d-steps" type="range" min="10" max="50" step="5" value="25" />
+            <p class="tip">Scheduler updates per refinement pass. Runs once per resolution pass, so higher = slower; 25 is the model default.</p>
+          </div>
+          <div class="field" id="hi3d-coarse-steps-field" hidden>
+            <div class="field-row"><label for="hi3d-coarse-steps">Coarse-stage steps</label><output id="hi3d-coarse-steps-out">30</output></div>
+            <input id="hi3d-coarse-steps" type="range" min="10" max="60" step="5" value="30" />
+            <p class="tip">Hunyuan3D-2 mini steps that build the coarse mesh Hi3D refines. More detail in the starting shape; 30 is the default.</p>
+          </div>
+          <div class="field" id="hi3d-coarse-octree-field" hidden>
+            <div class="field-row"><label for="hi3d-coarse-octree">Coarse resolution</label><output id="hi3d-coarse-octree-out">256</output></div>
+            <input id="hi3d-coarse-octree" type="range" min="128" max="384" step="64" value="256" />
+            <div class="scale-labels"><span>128</span><span>192</span><span>256</span><span>320</span><span>384</span></div>
+          </div>
+          <div class="field" id="hi3d-faces-field" hidden>
+            <div class="field-row"><label for="hi3d-faces">Output face budget</label><output id="hi3d-faces-out">Model default</output></div>
+            <input id="hi3d-faces" type="range" min="0" max="6" step="1" value="0" />
+            <div class="scale-labels"><span>Model</span><span>100k</span><span>300k</span><span>600k</span><span>1M</span><span>1.5M</span><span>2M</span></div>
+            <p class="tip">Simplify the refined mesh toward this triangle count before export. “Model” keeps Hi3D's own per-resolution target (1M, or 2M at 1536).</p>
+          </div>
+          <div class="field" id="hi3d-seed-field" hidden>
+            <label for="hi3d-seed">Seed</label>
+            <div class="field-row">
+              <input id="hi3d-seed" type="number" inputmode="numeric" min="0" max="2147483647" step="1" placeholder="0 (default)" />
+              <button class="ghost" type="button" id="hi3d-seed-dice">Randomize</button>
+            </div>
+            <p class="tip">Blank uses seed 0, the model default. Set a seed to reproduce a specific result, or Randomize for a fresh one (GPU ops still vary slightly run to run).</p>
+          </div>
+          <div class="field" id="hi3d-removebg-field" hidden>
+            <label for="hi3d-removebg">Background removal</label>
+            <select id="hi3d-removebg">
+              <option value="on" selected>On · cut the subject out</option>
+              <option value="off">Off · use the whole frame</option>
+            </select>
+            <p class="tip">Cutting the subject out frames it the way Hi3D expects; turn off for images that are already a clean cut-out.</p>
+          </div>
           <div class="field">
             <label for="texture">Output</label>
             <select id="texture">
@@ -137,6 +174,37 @@
             </div>
           </div>
           <p class="tip" id="estimate">Estimate: about 3 min on this CPU. Exports are watertight, millimetre-scaled and sit flat on the bed.</p>
+        </section>
+
+        <section class="section settings-section">
+          <div class="section-head"><h2>Vast.ai</h2><span class="hint" id="vast-status">checking…</span></div>
+          <form id="vast-form" autocomplete="off">
+            <div class="field">
+              <label for="vast-key">API key</label>
+              <input id="vast-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste your Vast.ai API key" />
+              <p class="tip" id="vast-key-note">Used for on-demand Hi3D GPU instances. Stored on this host in the data folder, never in git.</p>
+            </div>
+            <div class="field">
+              <label for="vast-comfy-url">Vast ComfyUI URL</label>
+              <input id="vast-comfy-url" type="url" inputmode="url" spellcheck="false" placeholder="http://82.98.239.122:8188" />
+              <p class="tip">The remote ComfyUI server the “Vast.ai GPU” finish option posts to.</p>
+            </div>
+            <div class="field">
+              <label for="vast-hi3d-url">Hi3D API URL <span class="hint">optional</span></label>
+              <input id="vast-hi3d-url" type="url" inputmode="url" spellcheck="false" placeholder="https://host:8080" />
+              <p class="tip">A ready Hi3D workspace API. Leave blank to use a rented Vast instance instead.</p>
+            </div>
+            <div class="field">
+              <label for="vast-image">Hi3D Docker image <span class="hint">for on-demand</span></label>
+              <input id="vast-image" type="text" spellcheck="false" placeholder="ghcr.io/you/modefy-hi3d:latest" />
+              <p class="tip">The GPU image Vast runs for Hi3D. Needed with the API key to rent an instance on demand.</p>
+            </div>
+            <div class="settings-actions">
+              <button class="ghost" type="submit" id="vast-save">Save</button>
+              <button class="link" type="button" id="vast-clear" hidden>Clear key</button>
+              <span class="hint" id="vast-msg"></span>
+            </div>
+          </form>
         </section>
 
         <button class="primary" id="generate" disabled>
@@ -207,6 +275,10 @@
                 <input id="review-strength" type="range" min="0" max="100" step="5" value="50" />
                 <div class="scale-labels"><span>Faithful</span><span>Balanced</span><span>Bold</span></div>
               </div>
+              <div class="review-field" id="review-hi3d-field" hidden>
+                <div class="field-row"><label for="review-hi3d-steps">Refinement steps</label><output id="review-hi3d-steps-out">25</output></div>
+                <input id="review-hi3d-steps" type="range" min="10" max="50" step="5" value="25" />
+              </div>
             </div>
             <div class="review-actions">
               <label class="review-inline" for="review-texture">Output
@@ -257,6 +329,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v17.js"></script>
+  <script defer src="./dist/app.v19.js"></script>
 </body>
 </html>
