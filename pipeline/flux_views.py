@@ -65,10 +65,14 @@ PORTRAIT_STRENGTH_RANGE = (0.10, 0.35)
 
 
 def configured_providers() -> list[str]:
-    providers = []
-    if os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN") and not _cloudflare_exhausted_today():
+    cf = bool(os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN"))
+    bfl = bool(os.getenv("BFL_API_KEY"))
+    providers: list[str] = []
+    # Cloudflare Workers AI is free — try it first. BFL FLUX is the paid fallback when Cloudflare
+    # is not configured or when a request hits a Cloudflare quota/limit.
+    if cf:
         providers.append("cloudflare")
-    if os.getenv("BFL_API_KEY"):
+    if bfl:
         providers.append("bfl")
     return providers
 

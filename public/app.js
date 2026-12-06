@@ -16,6 +16,7 @@ const state = {
   hunyuanReady: false,
   hi3dReady: false,
   fluxReady: false,
+  flux: null,
   chatOpen: false,
   reviewKey: "",
 };
@@ -658,11 +659,17 @@ function showReview(job, scroll = false) {
     restyle.hidden = multi;
     $("restyle-prompt").value = String(job.options?.restylePrompt || "");
     $("restyle-revert").hidden = !restyled;
+    const cf = state.cloudflare || {};
+    const missingCfAccount = cf.tokenSet && !cf.accountId;
     $("restyle-status").textContent = restyled
       ? `${job.viewProvider || "FLUX"} · restyled image in use`
       : job.restyleError
         ? "Last attempt failed — see the assistant"
-        : state.fluxReady ? "" : "Needs a FLUX provider";
+        : state.fluxReady
+          ? "Cloudflare free tier is tried first; BFL FLUX is the fallback if Cloudflare hits a limit."
+          : missingCfAccount
+            ? "Cloudflare token is saved — add the Account ID in the Cloudflare FLUX section below to enable Generate."
+            : "No FLUX provider configured. Add a free Cloudflare account ID + API token below (BFL is the paid fallback).";
     $("restyle-run").disabled = !state.fluxReady || job.status !== "review";
   }
   $("review-controls").hidden = !multi && !isHi3d;
@@ -1194,6 +1201,7 @@ function renderCloudflareSettings(data) {
   const cf = data.cloudflare || {};
   const account = cf.accountId || {};
   const token = cf.apiToken || {};
+  state.cloudflare = { accountId: Boolean(account.value), tokenSet: Boolean(token.set) };
   $("cf-account").value = account.value || "";
   $("cf-token").value = "";
   $("cf-token").placeholder = token.set
@@ -1203,7 +1211,7 @@ function renderCloudflareSettings(data) {
     ? `${token.source === "env" ? "From modefy.env" : "Saved in settings"}. Needs the Workers AI permission.`
     : "Needs the Workers AI permission. Stored on this host in the data folder, never in git or chat.";
   $("cf-clear").hidden = token.source !== "settings";
-  $("cf-status").textContent = account.value && token.set ? "ready" : token.set ? "account needed" : "token needed";
+  $("cf-status").textContent = account.value && token.set ? "ready (tried first, free)" : token.set ? "account ID needed" : "token needed";
 }
 
 function cfMessage(text, kind) {
@@ -1278,9 +1286,12 @@ async function loadConfig() {
     const data = await res.json();
     const ready = Boolean(data.flux?.configured);
     state.fluxReady = ready;
+    state.flux = data.flux || null;
     const chain = data.flux?.cloudflare && data.flux?.bfl ? "Cloudflare → BFL" : data.flux?.cloudflare ? "Cloudflare" : data.flux?.bfl ? "BFL" : "not configured";
     $("flux-status").textContent = ready ? `FLUX: ${chain}` : "FLUX: not configured";
-    $("flux-status").title = ready ? `FLUX provider chain: ${chain}` : "Add Cloudflare Workers AI or BFL credentials in /etc/modefy/modefy.env";
+    $("flux-status").title = ready
+      ? "Cloudflare (free) is tried first; BFL FLUX is used if Cloudflare hits a limit."
+      : "Add a Cloudflare account ID + API token in Settings (free, tried first), or a BFL key as fallback.";
 
     const hy = data.hunyuan || {};
     state.hunyuanReady = Boolean(hy.configured);

@@ -749,7 +749,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=22`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=23`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1012,8 +1012,13 @@ const server = Bun.serve({
           if (!String(job.options.restylePrompt || "").trim()) {
             return json({ error: "Describe what to change, e.g. remove the background and any text." }, 400);
           }
-          if (!process.env.CLOUDFLARE_ACCOUNT_ID && !process.env.BFL_API_KEY) {
-            return json({ error: "Image restyling needs a FLUX provider. Add a Cloudflare AI or BFL key to enable it." }, 409);
+          const cfReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
+          const bflReady = Boolean(process.env.BFL_API_KEY);
+          if (!cfReady && !bflReady) {
+            const hint = process.env.CLOUDFLARE_API_TOKEN && !process.env.CLOUDFLARE_ACCOUNT_ID
+              ? "Cloudflare API token is saved but the Account ID is missing. Add the Account ID in Settings."
+              : "Image restyling needs a FLUX provider. Add a free Cloudflare account ID + API token in Settings (BFL is the paid fallback).";
+            return json({ error: hint }, 409);
           }
           job.phase = "restyle";
           queueJob(job);
