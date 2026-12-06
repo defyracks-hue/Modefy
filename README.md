@@ -177,6 +177,8 @@ All routes are under `/Modefy`.
 
 ## Deploy
 
+For a fresh host, `install.sh` installs the OS tools, Bun dependencies, the Python 3.9 CPU environment, data/env directories and the `modefy` unit. Run `sudo ./install.sh --check` first, then `sudo ./install.sh`; `./install.sh --help` lists the optional TripoSR, Kaggle, edge and weights-server pieces.
+
 `deploy.sh` moves the tree to `/opt/modefy`, dereferences the weights symlink, installs Bun as `/usr/local/bin/bun-modefy`, refreshes SELinux labels and restarts the units. The app cannot live under `/root`, which is labelled `admin_home_t` for system units.
 
 ```bash
