@@ -838,6 +838,8 @@ def main() -> None:
             from comfy_post import ComfyClient
 
             comfy_url = opts.get("comfyUrl") or ""
+            if opts.get("comfyServer") == "vast" and not comfy_url:
+                fail("The Vast ComfyUI URL is not set. Add it in the Modefy settings panel, or choose a different ComfyUI finish.")
             client = ComfyClient(comfy_url) if comfy_url else ComfyClient()
             post = portrait_run(kaggle["glb"], face_restored, identity, args.dir, client=client)
             stats["likeness"] = post["likeness"]

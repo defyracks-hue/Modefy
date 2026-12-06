@@ -152,9 +152,9 @@
             <select id="comfy">
               <option value="off" selected>Off</option>
               <option value="local">On · Local (127.0.0.1:8188)</option>
-              <option value="vast">On · Vast.ai GPU (82.98.239.122:8188)</option>
+              <option value="vast">On · Vast.ai GPU · not configured</option>
             </select>
-            <p class="tip" id="comfy-note">Runs the ComfyUI post workflow. Vast.ai uses the remote ComfyUI server at 82.98.239.122:8188 for generation/post-processing.</p>
+            <p class="tip" id="comfy-note">Runs the ComfyUI post workflow. Set the “Vast ComfyUI URL” in Vast.ai settings to enable the Vast.ai GPU option.</p>
           </div>
           <div class="field-grid">
             <div class="field">
@@ -186,8 +186,8 @@
             </div>
             <div class="field">
               <label for="vast-comfy-url">Vast ComfyUI URL</label>
-              <input id="vast-comfy-url" type="url" inputmode="url" spellcheck="false" placeholder="http://82.98.239.122:8188" />
-              <p class="tip">The remote ComfyUI server the “Vast.ai GPU” finish option posts to.</p>
+              <input id="vast-comfy-url" type="url" inputmode="url" spellcheck="false" placeholder="http://host:8188" />
+              <p class="tip">The remote ComfyUI server the “Vast.ai GPU” finish option posts to. Leave blank to hide that option.</p>
             </div>
             <div class="field">
               <label for="vast-hi3d-url">Hi3D API URL <span class="hint">optional</span></label>
@@ -329,6 +329,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v19.js"></script>
+  <script defer src="./dist/app.v20.js"></script>
 </body>
 </html>

@@ -1196,9 +1196,15 @@ async function loadConfig() {
     if (!state.hi3dReady && $("engine").value === "hi3d") $("engine").value = "triposr";
     const comfyServer = (data.comfy?.servers || []).find((s) => s.id === "vast");
     const comfyVastOption = document.querySelector('#comfy option[value="vast"]');
-    if (comfyServer && comfyVastOption) comfyVastOption.textContent = `On · ${comfyServer.label}`;
+    if (comfyServer && comfyVastOption) {
+      comfyVastOption.textContent = `On · ${comfyServer.label}`;
+      comfyVastOption.disabled = comfyServer.configured === false;
+      if (comfyVastOption.disabled && $("comfy").value === "vast") $("comfy").value = "off";
+    }
     const comfyHost = data.comfy?.vastUrl || "";
-    if (comfyHost) $("comfy-note").textContent = `Runs the ComfyUI post workflow. Vast.ai uses the remote ComfyUI server at ${comfyHost} for generation/post-processing.`;
+    $("comfy-note").textContent = comfyHost
+      ? `Runs the ComfyUI post workflow. Vast.ai uses the remote ComfyUI server at ${comfyHost} for generation/post-processing.`
+      : "Runs the ComfyUI post workflow. Set the “Vast ComfyUI URL” in Vast.ai settings to enable the Vast.ai GPU option.";
     const multiRadio = document.querySelector('input[name="path"][value="multiview"]');
     if (multiRadio && (!ready || !state.hunyuanReady)) {
       multiRadio.disabled = true;

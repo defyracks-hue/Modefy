@@ -101,7 +101,7 @@ without a root edit or a service restart:
 | Field | Variable | Notes |
 | --- | --- | --- |
 | API key | `VAST_API_KEY` | Masked input; only the last 4 characters are ever shown back. |
-| Vast ComfyUI URL | `MODEFY_VAST_COMFY_URL` | Shown in the ComfyUI "Vast.ai GPU" option and note. |
+| Vast ComfyUI URL | `MODEFY_VAST_COMFY_URL` | The remote ComfyUI server; the "Vast.ai GPU" finish option is hidden until this is set. |
 | Hi3D API URL | `HI3D_API_URL` | Optional; a ready workspace API instead of a rented instance. |
 | Hi3D Docker image | `HI3D_VAST_IMAGE` | GPU image Vast runs; with the key it enables on-demand instances. |
 

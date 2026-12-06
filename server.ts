@@ -82,9 +82,9 @@ function writeSettings(patch: Partial<Record<SettingKey, string | null>>) {
 applySettings();
 
 function vastComfyHost() {
-  const url = process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188";
+  const url = process.env.MODEFY_VAST_COMFY_URL || "";
   try {
-    return new URL(url).host;
+    return url ? new URL(url).host : "";
   } catch {
     return url;
   }
@@ -463,7 +463,11 @@ function parseOptions(form: FormData) {
     portrait: String(form.get("portrait") || "off") === "on",
     comfy: (() => { const v = String(form.get("comfy") || "off"); return v !== "off"; })(),
     comfyServer: (() => { const v = String(form.get("comfy") || "off"); return v === "vast" ? "vast" : v === "local" || v === "on" ? "local" : "off"; })(),
-    comfyUrl: (() => { const v = String(form.get("comfy") || "off"); return v === "vast" ? (process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188") : (process.env.COMFY_URL || ""); })(),
+    // Empty when the Vast URL is unset; the /api/jobs handler refuses that case.
+    comfyUrl: (() => {
+      const v = String(form.get("comfy") || "off");
+      return v === "vast" ? (process.env.MODEFY_VAST_COMFY_URL || "").trim() : (process.env.COMFY_URL || "");
+    })(),
     path: String(form.get("path") || "direct") === "multiview" ? "multiview" : "direct",
     useFlux: String(form.get("path") || "direct") === "multiview",
     detail: num(form.get("detail"), 0.6, 0.2, 2),
@@ -684,7 +688,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=18`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=20`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -728,11 +732,15 @@ const server = Bun.serve({
           },
           comfy: {
             defaultUrl: process.env.COMFY_URL || "http://127.0.0.1:8188",
-            vastUrl: process.env.MODEFY_VAST_COMFY_URL || "http://82.98.239.122:8188",
+            vastUrl: process.env.MODEFY_VAST_COMFY_URL || null,
             servers: [
               { id: "off", label: "Off" },
               { id: "local", label: "Local (127.0.0.1:8188)" },
-              { id: "vast", label: `Vast.ai GPU (${vastComfyHost()})` },
+              {
+                id: "vast",
+                label: vastComfyHost() ? `Vast.ai GPU (${vastComfyHost()})` : "Vast.ai GPU · not configured",
+                configured: Boolean(process.env.MODEFY_VAST_COMFY_URL),
+              },
             ],
           },
         });
@@ -807,6 +815,12 @@ const server = Bun.serve({
           return json({ error: "Use a PNG, JPG, WebP or HEIC image." }, 415);
         }
 
+        // Refuse before touching the disk so a rejected request leaves no job dir behind.
+        const options = parseOptions(form);
+        if (options.comfyServer === "vast" && !options.comfyUrl) {
+          return json({ error: "The Vast ComfyUI URL is not set. Add it in Settings, or choose Off." }, 409);
+        }
+
         const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
         const dir = jobDir(id);
         mkdirSync(dir, { recursive: true });
@@ -832,7 +846,6 @@ const server = Bun.serve({
         const inputRel = "input" + ext;
         await Bun.write(join(dir, inputRel), file);
 
-        const options = parseOptions(form);
         const pathMode = String(options.path);
         if (pathMode === "multiview") options.engine = "hunyuan";
         const job: Job = {
