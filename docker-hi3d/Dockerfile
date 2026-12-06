@@ -1,4 +1,4 @@
-FROM nvcr.io/nvidia/cuda:12.4.1-devel-ubuntu22.04
+﻿FROM nvcr.io/nvidia/cuda:12.4.1-devel-ubuntu22.04
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG PIP_EXTRA_INDEX_URL=
@@ -64,3 +64,7 @@ EXPOSE 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["python3", "/app/server.py"]
+
+# Debug/progress screen
+COPY debug_server.py /app/debug_server.py
+
