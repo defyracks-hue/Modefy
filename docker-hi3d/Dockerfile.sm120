@@ -119,13 +119,13 @@ COPY server.py /app/server.py
 COPY entrypoint.sh /app/entrypoint.sh
 COPY warm_triton.py /app/warm_triton.py
 COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh
-COPY smoke_test.py /app/smoke_test.py
+COPY arm64_smoke_test.py /app/arm64_smoke_test.py
 RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh
 
 # Fail the build (before the push) if the x86_64 Blackwell stack is incomplete or
 # the compatibility layers drift.  The checks are CPU-only; GPU kernels are
 # exercised by the first real job.
-RUN python3 /app/smoke_test.py && python3 /app/bake_weights.py --verify
+RUN python3 /app/arm64_smoke_test.py && python3 /app/bake_weights.py --verify
 
 EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]

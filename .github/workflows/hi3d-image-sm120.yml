@@ -29,7 +29,7 @@ on:
       - "docker-hi3d/Dockerfile.sm120"
       - "docker-hi3d/constraints-sm120.txt"
       - "docker-hi3d/shims/**"
-      - "docker-hi3d/smoke_test.py"
+      - "docker-hi3d/arm64_smoke_test.py"
       - "docker-hi3d/server.py"
       - "docker-hi3d/bake_weights.py"
       - "docker-hi3d/warm_triton.py"
@@ -135,7 +135,7 @@ jobs:
       - name: Smoke test the built image
         run: |
           set -eux
-          docker run --rm "${IMAGE}:sm120" python3 /app/smoke_test.py
+          docker run --rm "${IMAGE}:sm120" python3 /app/arm64_smoke_test.py
 
       - name: Push to GHCR
         id: push
