@@ -29,7 +29,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_REMOVE_BACKGROUND=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        python3 python3-pip python3-dev git ca-certificates \
+        python3 python3-pip python3-dev git ca-certificates openssh-server \
         build-essential ninja-build libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3 /usr/bin/python \
@@ -60,11 +60,12 @@ COPY server.py /app/server.py
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-EXPOSE 8080
+EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["python3", "/app/server.py"]
 
 # Debug/progress screen
 COPY debug_server.py /app/debug_server.py
+
 

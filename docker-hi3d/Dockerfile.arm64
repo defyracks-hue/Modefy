@@ -39,7 +39,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # build-essential provides the C compiler Triton needs to JIT-compile SPARC3D's
 # voxelization kernels at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates build-essential \
+        git ca-certificates build-essential openssh-server \
         libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
         libharfbuzz0b libfreetype6 libfontconfig1 libxcb1 libice6 libcom-err2 libgmp10 libgpg-error0 \
         libopengl0 libglx0 \
@@ -103,11 +103,12 @@ RUN chmod +x /app/entrypoint.sh
 # by the first real job.
 RUN python3 /app/arm64_smoke_test.py
 
-EXPOSE 8080
+EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["python3", "/app/server.py"]
 
 # Debug/progress screen
 COPY debug_server.py /app/debug_server.py
+
 
