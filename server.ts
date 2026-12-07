@@ -150,9 +150,12 @@ for (const rel of new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) {
   try {
     const stale = JSON.parse(readFileSync(file, "utf8")) as Job;
     if (stale.status === "queued" || stale.status === "running") {
+      // Resumable, not dead: the pipeline checkpoints each expensive stage, so
+      // Resume continues from the last finished stage instead of re-renting GPUs.
       stale.status = "failed";
       stale.stage = "Interrupted";
-      stale.error = "The server restarted before this job finished. Try again.";
+      stale.resumable = true;
+      stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
       writeFileSync(file, JSON.stringify(stale, null, 2));
     }
   } catch {}
@@ -181,11 +184,13 @@ type Job = {
   viewProvider?: string;
   restyled?: { image: string; provider: string };
   restyleError?: string;
+  resumable?: boolean;
   chat?: ChatMessage[];
 };
 
 const queue: string[] = [];
 const cancelled = new Set<string>();
+const resuming = new Set<string>();
 let active: { id: string; proc: ReturnType<typeof Bun.spawn> } | null = null;
 
 function jobDir(id: string) {
@@ -198,10 +203,25 @@ function readJob(id: string): Job | null {
   try {
     const job = JSON.parse(readFileSync(file, "utf8")) as Job;
     job.chat = readChat(id);
+    if (job.status !== "done") {
+      const salvaged = artifactsOnDisk(id);
+      if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+    }
     return job;
   } catch {
     return null;
   }
+}
+
+const ARTIFACTS = ["model.stl", "model.obj", "model.glb", "model-rigged.glb", "hi3d_refined.glb"];
+
+function artifactsOnDisk(id: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of ARTIFACTS) {
+    const p = join(jobDir(id), name);
+    if (existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) out[name] = name;
+  }
+  return out;
 }
 
 function chatFile(id: string) {
@@ -340,7 +360,7 @@ function serveFile(path: string, download?: string) {
   return new Response(Bun.file(path), { headers });
 }
 
-async function runJob(job: Job) {
+async function runJob(job: Job, resume = false) {
   active = { id: job.id, proc: null as unknown as ReturnType<typeof Bun.spawn> };
   const dir = jobDir(job.id);
   const phase = job.phase === "views" || job.phase === "restyle" ? job.phase : "render";
@@ -372,6 +392,7 @@ async function runJob(job: Job) {
     phase,
   ];
   if (phase === "views") scriptArgs.push("--views", (job.requestedViews || ["left", "right", "back"]).join(","));
+  if (resume) scriptArgs.push("--resume");
 
   const started = Date.now();
   let proc: ReturnType<typeof Bun.spawn>;
@@ -476,15 +497,18 @@ async function runJob(job: Job) {
         "assistant",
         "Your three angled views are ready. Check the front, left, right and back images, edit the prompt or change strength, regenerate any view that looks wrong, then confirm to run Hunyuan multiview.",
       );
-    } else if (code === 0 && phase === "render" && job.files) {
+    } else if (code === 0 && phase === "render" && job.files && Object.keys(job.files).length) {
       job.status = "done";
       job.progress = 100;
       job.stage = "Ready";
+      job.resumable = undefined;
       appendChat(job, "assistant", "Reconstruction finished. Your STL, OBJ and GLB exports are ready to download.");
     } else if (job.status !== "cancelled") {
       job.status = "failed";
       job.error = job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`;
       job.stage = "Failed";
+      // Keep finished stage artifacts reachable: a failed render can be resumed.
+      job.resumable = phase === "render";
     }
   } catch (err) {
     if (phase === "restyle") {
@@ -515,7 +539,9 @@ function drain() {
   if (!next) return;
   const job = readJob(next);
   if (!job) return drain();
-  runJob(job).catch((e) => console.error(e));
+  const resume = resuming.has(job.id);
+  resuming.delete(job.id);
+  runJob(job, resume).catch((e) => console.error(e));
 }
 
 function parseOptions(form: FormData) {
@@ -575,10 +601,11 @@ function sourceName(job: Job) {
   return job.source || "input.png";
 }
 
-function queueJob(job: Job) {
+function queueJob(job: Job, resume = false) {
   job.status = "queued";
   job.progress = 0;
   queue.push(job.id);
+  if (resume) resuming.add(job.id);
   writeJob(job);
   drain();
 }
@@ -592,6 +619,7 @@ function startViews(job: Job, views: string[], reason = "Queued for FLUX views")
 }
 
 function confirmJob(job: Job) {
+  job.resumable = undefined;
   if (job.options.portrait) {
     job.options.engine = "hunyuan";
     job.options.useFlux = true;
@@ -612,6 +640,14 @@ function confirmJob(job: Job) {
   queueJob(job);
 }
 
+function startResume(job: Job) {
+  job.error = undefined;
+  job.stage = "Queued to resume";
+  job.resumable = undefined;
+  queueJob(job, true);
+  appendChat(job, "assistant", "Resuming from the last finished stage.");
+}
+
 function stageStatus(job: Job) {
   const views = job.views || {};
   const prompt = String(job.options.stylePrompt || "").trim();
@@ -627,7 +663,12 @@ function stageStatus(job: Job) {
   if (job.status === "running" || job.status === "queued") {
     return `The job is ${job.status}: ${job.stage} (${Math.round(job.progress || 0)}%). I can change the plan once it pauses for review.`;
   }
-  if (job.status === "failed") return `This job failed: ${(job.error || "unknown error").slice(0, 500)}. Start a new job after adjusting the prompt or source.`;
+  if (job.status === "failed") {
+    const why = (job.error || "unknown error").slice(0, 500);
+    return job.resumable
+      ? `This job stopped: ${why}. Resume it to continue from the last finished stage; the GPU work already done is kept.`
+      : `This job failed: ${why}. Start a new job after adjusting the prompt or source.`;
+  }
   if (job.status === "done") return "This model is finished. Download the STL, OBJ or GLB from the result bar; new jobs start from the upload panel.";
   return `Status: ${job.status} - ${job.stage}.`;
 }
@@ -653,6 +694,16 @@ function handleChat(job: Job, message: string): string {
 
   if (/^(\/help|help|commands|what can you do)/.test(low)) return commandsHelp();
   if (/^(status|what'?s next|what next|where am i|what do i do|next step)\b/.test(low)) return stageStatus(job);
+
+  if (/(\bresume\b|continue (the |this )?job|pick up where|carry on|finish (the |this )?job)/.test(low) && !review) {
+    if (!job.resumable) {
+      return job.status === "done"
+        ? "This model is already finished; its downloads are in the result bar."
+        : "This job cannot be resumed: it failed before any reusable stage finished. Start a new job.";
+    }
+    startResume(job);
+    return "Resuming from the last finished stage. The GPU result is kept, so this skips straight to the export.";
+  }
 
   if (!review) return stageStatus(job);
 
@@ -759,7 +810,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=24`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=25`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1107,6 +1158,16 @@ const server = Bun.serve({
           writeJob(job);
           return json({ job });
         }
+        if (rest === "resume" && req.method === "POST") {
+          if (job.status === "running" || job.status === "queued") {
+            return json({ error: "This job is already running." }, 409);
+          }
+          if (!job.resumable) {
+            return json({ error: "This job has nothing to resume from - start a new job." }, 409);
+          }
+          startResume(job);
+          return json({ job: readJob(id) || job });
+        }
         if (rest === "chat" && req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as { message?: unknown };
           const message = typeof body.message === "string" ? body.message : "";
@@ -1125,6 +1186,9 @@ const server = Bun.serve({
           const name = basename(rest.slice(6));
           const file = job.files?.[name] || name;
           return serveFile(join(jobDir(id), file), file);
+        }
+        if (rest === "artifacts" && req.method === "GET") {
+          return json({ files: artifactsOnDisk(id) });
         }
         return json({ error: "Not found" }, 404);
       }
