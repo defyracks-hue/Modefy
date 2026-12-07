@@ -175,6 +175,7 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
 .job-actions { display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
 .link { border: 0; background: none; padding: 0; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; font-size: 11.5px; }
 .link.danger { color: var(--danger); }
+.link.resume { color: var(--seek, #8fb8ff); font-weight: 600; }
 .error { color: var(--danger); font-size: 11.5px; white-space: pre-wrap; line-height: 1.45; }
 
 .history-section { margin-top: 2px; }

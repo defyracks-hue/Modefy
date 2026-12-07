@@ -322,12 +322,13 @@ function toast(message) {
 }
 
 function setProgress(job) {
-  $("job-card").hidden = false;
+  $("job-card").hidden = Boolean(job.resumable) && job.status === "failed" && !job.files;
   $("job-stage").textContent = job.stage || "Working";
   $("job-pct").textContent = `${Math.round(job.progress || 0)}%`;
   $("job-bar").style.width = `${job.progress || 0}%`;
   $("job-time").textContent = job.status === "done" ? formatDuration(job.durationMs) : job.status === "running" ? (String(job.engine || "").startsWith("Hunyuan") ? "Kaggle GPU · one job at a time" : "Local CPU · one job at a time") : "";
   $("cancel").hidden = job.status !== "running" && job.status !== "queued";
+  $("resume").hidden = !job.resumable || job.status === "running" || job.status === "queued";
   $("job-error").hidden = !job.error;
   $("job-error").textContent = job.error || "";
   $("loading").hidden = job.status !== "running" || Boolean(state.model);
@@ -389,6 +390,7 @@ function downloadsFor(job) {
     ["model-rigged.glb", "Rigged GLB", true],
     ["model.glb", "GLB", false],
     ["model.obj", "OBJ", false],
+    ["hi3d_refined.glb", "Raw refined GLB", false],
   ];
   const icon = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2v8m0 0 3-3m-3 3L5 7M3 13h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   $("downloads").innerHTML = order
@@ -407,7 +409,7 @@ async function showJob(job, scroll = false) {
     return;
   }
   hideReview();
-  $("result").hidden = job.status !== "done";
+  const salvaged = job.status !== "done" && Object.keys(job.files || {}).length > 0;
   if (job.status !== "done") clearModel();
   if (job.status === "done") {
     if (job.files?.["model.glb"] && viewer) {
@@ -420,6 +422,12 @@ async function showJob(job, scroll = false) {
     statsFor(job);
     downloadsFor(job);
     $("result").hidden = false;
+  } else if (salvaged) {
+    $("downloads").innerHTML = `<p class="hint">This job stopped before finishing, but these files were already written and can be downloaded.</p>`;
+    downloadsFor(job);
+    $("result").hidden = false;
+  } else {
+    $("result").hidden = true;
   }
   if (scroll) $("job-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -517,7 +525,9 @@ function pollJob(id) {
         await showJob(job);
         if (job.status === "review") toast("Review the images and prompt, then confirm to send.");
         if (job.status === "done") toast("Model ready — STL, OBJ and rigged GLB exported.");
-        if (job.status === "failed") toast("Generation failed. See the message in the job card.");
+        if (job.status === "failed") {
+          toast(job.resumable ? "Job interrupted — press Resume to continue." : "Generation failed. See the message in the job card.");
+        }
       }
     } catch {}
   }, 1200);
@@ -1087,6 +1097,26 @@ function bind() {
   });
   $("bfl-clear").addEventListener("click", () => saveBflSettings({ bflApiKey: null }));
   $("generate").addEventListener("click", generate);
+  $("resume").addEventListener("click", async () => {
+    if (!state.job) return;
+    const btn = $("resume");
+    btn.disabled = true;
+    try {
+      const res = await fetch(`${BASE}api/jobs/${state.job.id}/resume`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "resume failed");
+      btn.hidden = true;
+      toast("Resuming from the last finished stage…");
+      await refreshJobs();
+      if (data.job) {
+        showJob(data.job);
+        pollJob(data.job.id);
+      }
+    } catch (err) {
+      btn.disabled = false;
+      toast(String(err.message || err));
+    }
+  });
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
     await fetch(`${BASE}api/jobs/${state.job.id}`, { method: "DELETE" });
