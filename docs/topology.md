@@ -136,7 +136,7 @@ Downloads are served by the same server (`/api/jobs/:id/files/:name`), not by th
 | `/etc/modefy/modefy.env` | provider credentials, mode 0600 | not in git |
 | `/etc/modefy/hy3d-weights.token`, `.url` | weights server token and its funnel URL | not in git |
 
-Queue state is memory only. On boot, any job left `queued` or `running` is rewritten to `failed` with stage `Interrupted`; the Python child is killed with the service.
+Queue state is memory only. On boot, any job left `queued` or `running` is rewritten to `failed` with stage `Interrupted` and `resumable: true`; the Python child is killed with the service. Resume re-runs the child with `--resume`, and the pipeline's `checkpoint.json` (a finished Hi3D refine or Hunyuan/Kaggle GLB, keyed by a hash of the source image and settings) lets it skip the paid GPU stage and repeat only the local export.
 
 ## 5. Outbound dependencies
 
@@ -152,7 +152,8 @@ Queue state is memory only. On boot, any job left `queued` or `running` is rewri
 
 - **`modefy` down, edge up** — the edge router returns `503 Modefy is starting. Refresh in a moment.`
 - **`modefy-edge` cannot bind :80** — `tailscale serve --http=80` may own port 80; the unit's `ExecStartPre` turns Serve off on that port first, and is prefixed with `-` so the non-zero exit when it is already off does not fail the unit.
-- **Restart during a job** — the pipeline child is killed (`KillMode=mixed`), the job ends `failed/Interrupted`, and its directory is kept for inspection.
+- **Restart during a job** — the pipeline child is killed (`KillMode=mixed`), the job ends `failed/Interrupted` and `resumable`, and its directory is kept. Press Resume to continue from the last checkpointed stage.
+- **Export runs out of memory** — the host has 7 GB and the refine GLB can carry 2M faces. Voxel repair coarsens its pitch to `MODEFY_VOXEL_CELL_BUDGET` (12M cells) and face capping falls back to `fast_simplification`; the refine GLB is checkpointed first, so an export OOM never strands a finished GPU run.
 - **Stale client** — `server.ts` redirects `/Modefy/` to `?v=N`; the bundle is `public/dist/app.vN.js` and must match. Static files are `no-cache`, the HTML is generated with CSS inlined.
 - **High mode memory** — 256³ extraction reaches ~6.4 GB RSS on a 7.5 GiB host and leans on the 8 GiB swap; concurrent High jobs will thrash.
 
