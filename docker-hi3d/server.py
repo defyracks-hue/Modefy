@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import threading
 import time
 import traceback
@@ -111,6 +112,21 @@ def _get_job(job_id: str) -> Job | None:
         return Job(**job.__dict__)
 
 
+def _job_log(job_id: str, message: str) -> None:
+    """Append a timestamped line to the job's log on the data volume.
+
+    Container stdout disappears with the container, so a job killed by host
+    eviction, the OOM killer or a GPU fault leaves nothing to diagnose. This
+    file lives on ``/data`` beside ``refined.glb``, so it outlives the instance.
+    """
+    try:
+        path = _job_dir(job_id) / "job.log"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {message}\n")
+    except OSError:
+        pass
+
+
 def _public_base(handler: BaseHTTPRequestHandler) -> str:
     forwarded_proto = handler.headers.get("X-Forwarded-Proto")
     forwarded_host = handler.headers.get("X-Forwarded-Host")
@@ -160,6 +176,57 @@ def _load_coarse():
         return _coarse
 
 
+def _harden_hf_snapshot(model_id: str) -> None:
+    """Replace HuggingFace cache symlinks with hardlinks inside the snapshot.
+
+    ``huggingface_hub`` builds a cached repo as ``blobs/<sha>`` files plus
+    ``snapshots/<rev>/<path>`` symlinks into them. SPARC3D's loader treats any
+    symlink it did not expect as tampering and refuses to load the model
+    (``ValueError: model repository has an unexpected symlink``, raised by
+    ``sparc3d/pipelines/loader.py::_validate_repository``). The cache layout is
+    not negotiable through the Hub API, so each link becomes a hardlink to the
+    same blob: identical bytes, no duplicated disk, no symlink to reject.
+    """
+    hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+    snapshots = hub / f"models--{model_id.replace('/', '--')}" / "snapshots"
+    if not snapshots.is_dir():
+        return
+    replaced = 0
+    for link in snapshots.rglob("*"):
+        if not link.is_symlink():
+            continue
+        target = link.resolve()
+        if not target.is_file():
+            continue
+        link.unlink()
+        try:
+            os.link(target, link)
+        except OSError:
+            shutil.copy2(target, link)
+        replaced += 1
+    if replaced:
+        _log(f"hardened {replaced} cached model symlinks for {model_id}")
+
+
+def _prepare_model_cache() -> None:
+    """Make the cached weights loadable before SPARC3D validates the repository.
+
+    SPARC3D downloads with ``snapshot_download`` and then validates the resolved
+    directory, rejecting unexpected symlinks. HuggingFace always builds a snapshot
+    from symlinks into ``blobs/``, so a fresh instance would fail on its first job
+    while a warm cache passed. Fetching the snapshot here first and hardening the
+    links before handing over keeps both cases working.
+    """
+    _harden_hf_snapshot(MODEL_ID)
+    try:
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(MODEL_ID, local_files_only=LOCAL_FILES_ONLY)
+    except Exception as exc:
+        _log(f"model prefetch skipped: {exc}")
+    _harden_hf_snapshot(MODEL_ID)
+
+
 def _load_pipeline():
     global _pipeline
     if _pipeline is not None:
@@ -169,6 +236,7 @@ def _load_pipeline():
             return _pipeline
         from sparc3d import Sparc3DPipeline
 
+        _prepare_model_cache()
         _pipeline = Sparc3DPipeline.from_pretrained(
             MODEL_ID,
             local_files_only=LOCAL_FILES_ONLY,
@@ -186,6 +254,7 @@ def _generate_coarse(image, seed: int, steps: int = 30, octree_resolution: int =
     import torch
 
     coarse = _load_coarse()
+    _coarse_to(DEVICE)
     return coarse(
         image=image,
         num_inference_steps=steps,
@@ -193,6 +262,26 @@ def _generate_coarse(image, seed: int, steps: int = 30, octree_resolution: int =
         generator=torch.manual_seed(seed),
         output_type="trimesh",
     )[0]
+
+
+def _coarse_to(device: str) -> None:
+    """Move the coarse model onto ``device``; a no-op once it is already there.
+
+    The coarse model is parked on the CPU while refinement owns the GPU, so it has
+    to come back before the next coarse stage. Without the move-back that stage
+    runs on the CPU instead: correct output, ~40x slower, GPU idle, which reads as
+    a hung job.
+    """
+    if _coarse is None or not hasattr(_coarse, "to"):
+        return
+    _coarse.to(device)
+
+
+def _coarse_off_gpu() -> None:
+    """Park the coarse model on the CPU so refinement has the whole GPU."""
+    if _coarse is None or not hasattr(_coarse, "to"):
+        return
+    _coarse.to("cpu")
 
 
 def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: str):
@@ -247,6 +336,9 @@ def _process_job(job_id: str) -> None:
             image = remove_background(image)
             _log(f"matte done job={job_id} in {time.time() - t0:.1f}s")
         _set_job(job_id, progress=10)
+        _job_log(job_id, f"start resolution={job.resolution} steps={job.num_inference_steps} "
+                          f"coarse_steps={job.coarse_steps} coarse_octree={job.coarse_octree} "
+                          f"remove_bg={job.remove_bg} target_faces={job.target_faces} seed={job.seed}")
         t0 = time.time()
         coarse_mesh = _generate_coarse(
             image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
@@ -255,13 +347,19 @@ def _process_job(job_id: str) -> None:
             f"coarse done job={job_id} in {time.time() - t0:.1f}s "
             f"faces={len(getattr(coarse_mesh, 'faces', []))}"
         )
+        _job_log(job_id, f"coarse: done faces={len(getattr(coarse_mesh, 'faces', []))} in {time.time() - t0:.1f}s")
         _set_job(job_id, progress=30)
+        # Refinement needs the whole GPU, so park the coarse model first and always
+        # move it back afterwards; otherwise every later job decodes on the CPU.
         try:
-            if hasattr(_coarse, "to"):
-                _coarse.to("cpu")
-        except Exception:
-            pass
-        result = _refine(image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id)
+            _coarse_off_gpu()
+            result = _refine(image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id)
+            _job_log(job_id, "refine: done")
+        finally:
+            try:
+                _coarse_to(DEVICE)
+            except Exception as exc:
+                _log(f"could not restore coarse model to {DEVICE}: {exc}")
         mesh = result.mesh
         if job.target_faces and len(mesh.faces) > job.target_faces:
             from sparc3d.sparcubes.postprocess import postprocess_mesh
@@ -275,8 +373,10 @@ def _process_job(job_id: str) -> None:
             f"bytes={glb_path.stat().st_size if glb_path.exists() else 0}"
         )
         _set_job(job_id, status="done", progress=100, glb_path=glb_path, error=None)
+        _job_log(job_id, f"done glb={glb_path.name} bytes={glb_path.stat().st_size} faces={len(mesh.faces)}")
     except Exception as exc:
         _set_job(job_id, status="failed", error=f"{type(exc).__name__}: {exc}", progress=min(job.progress, 99))
+        _job_log(job_id, f"failed {type(exc).__name__}: {exc}")
         traceback.print_exc()
 
 
