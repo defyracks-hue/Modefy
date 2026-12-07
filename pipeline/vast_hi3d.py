@@ -44,30 +44,6 @@ def vast_image() -> str:
     return _env("HI3D_VAST_IMAGE", "")
 
 
-def vast_volume_id() -> int | None:
-    raw = _env("HI3D_VAST_VOLUME_ID", "").strip()
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
-def vast_volume_machine() -> int | None:
-    raw = _env("HI3D_VAST_VOLUME_MACHINE", "").strip()
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
-def vast_volume_path() -> str:
-    return _env("HI3D_VAST_VOLUME_PATH", "/root/.cache/huggingface")
-
-
 def idle_seconds() -> int:
     return max(30, _int_env("HI3D_VAST_IDLE_SECONDS", 300))
 
@@ -326,7 +302,6 @@ class VastRestClient:
         label: str | None = None,
         onstart_cmd: str | None = None,
         runtype: str | None = None,
-        volume_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if id is None:
             raise ValueError("Vast offer id is required")
@@ -351,8 +326,6 @@ class VastRestClient:
         }
         if runtype:
             payload["runtype"] = runtype
-        if volume_info:
-            payload["volume_info"] = volume_info
         result = self._request("PUT", f"/asks/{id}/", json_data=payload)
         if not isinstance(result, dict):
             raise RuntimeError("Vast.ai create instance returned a non-object response")
@@ -413,16 +386,7 @@ def _gb10_offers(client: Any, query: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _search_offer_details(
-    client: Any, emit: Emit | None
-) -> tuple[int | str, int | None]:
-    """Pick the cheapest GB10 offer and report the machine it lives on.
-
-    A Vast.ai volume is bound to one machine, so when ``HI3D_VAST_VOLUME_ID``
-    is configured the search is pinned to ``HI3D_VAST_VOLUME_MACHINE``.  If
-    that machine has no free GB10 slot, fall back to any machine (the caller
-    then skips the volume instead of failing the job).
-    """
+def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, int | None]:
     extra_query = _env("HI3D_VAST_GPU_QUERY", "").strip()
     detail = extra_query or "gpu_name=GB10 num_gpus=1 cheapest"
     _emit(emit, "step", "Searching Vast.ai offers", detail)
@@ -443,20 +407,7 @@ def _search_offer_details(
     base["num_gpus"] = {"eq": 1}
     base["order"] = [["dph_total", "asc"]]
     base["type"] = "on-demand"
-    volume_machine = vast_volume_machine()
-    if volume_machine is not None:
-        base["machine_id"] = {"eq": volume_machine}
-        _emit(emit, "step", "Pinning GB10 offer to HF-cache volume machine", str(volume_machine))
     gb10_offers = _gb10_offers(client, base)
-    if not gb10_offers and volume_machine is not None:
-        _emit(
-            emit,
-            "warn",
-            "No GB10 offer on the HF-cache volume machine; falling back without the volume",
-            f"machine={volume_machine}",
-        )
-        base.pop("machine_id", None)
-        gb10_offers = _gb10_offers(client, base)
     if not gb10_offers:
         raise RuntimeError("No Vast.ai GB10 offers matched the required constraints")
     selected = min(gb10_offers, key=_offer_dph_total)
@@ -518,20 +469,22 @@ def _instance_public_url(instance: dict[str, Any]) -> str | None:
     return None
 
 
-def _find_instance(client: Any, instance_id: str | int) -> dict[str, Any] | None:
+def _list_instances(client: Any) -> list[dict[str, Any]] | None:
+    """The account's instances, or None when the listing itself failed."""
     try:
         instances = client.show_instances()
     except Exception:
         return None
     if isinstance(instances, dict):
-        instances = instances.get("instances", instances.get("results", []))
+        instances = instances.get("instances", instances.get("results"))
     if not isinstance(instances, list):
         return None
-    for item in instances:
-        if not isinstance(item, dict):
-            continue
-        iid = item.get("id", item.get("instance_id"))
-        if str(iid) == str(instance_id):
+    return [item for item in instances if isinstance(item, dict)]
+
+
+def _find_instance(client: Any, instance_id: str | int) -> dict[str, Any] | None:
+    for item in _list_instances(client) or []:
+        if str(item.get("id", item.get("instance_id"))) == str(instance_id):
             return item
     return None
 
@@ -580,7 +533,7 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
     image = vast_image()
     if not image:
         raise RuntimeError("HI3D_VAST_IMAGE is not set")
-    offer_id, machine_id = _search_offer_details(client, emit)
+    offer_id, _machine_id = _search_offer_details(client, emit)
     disk = float(_int_env("HI3D_VAST_DISK_GB", 80))
     port = _int_env("HI3D_VAST_PORT", 8080)
     ssh_port = _int_env("HI3D_VAST_SSH_PORT", 2222)
@@ -596,27 +549,6 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
         "onstart_cmd": onstart,
         "runtype": "args",
     }
-    volume_id = vast_volume_id()
-    volume_machine = vast_volume_machine()
-    if volume_id is not None and (volume_machine is None or machine_id == volume_machine):
-        args["volume_info"] = {
-            "create_new": False,
-            "volume_id": volume_id,
-            "mount_path": vast_volume_path(),
-        }
-        _emit(
-            emit,
-            "step",
-            "Attaching persistent HF cache volume",
-            f"volume={volume_id} machine={machine_id} path={vast_volume_path()}",
-        )
-    elif volume_id is not None:
-        _emit(
-            emit,
-            "warn",
-            "Skipping HF cache volume: instance is on another machine",
-            f"volume_machine={volume_machine} instance_machine={machine_id}",
-        )
     _emit(emit, "step", "Creating Vast.ai instance", f"offer={offer_id} image={image}")
     created = client.create_instance(**args)
     if isinstance(created, dict):
@@ -673,8 +605,18 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
     now = time.time()
 
     if state.instance_id is not None:
-        inst = _find_instance(client, state.instance_id)
-        if inst:
+        stale_id = state.instance_id
+        rows = _list_instances(client)
+        inst = next(
+            (row for row in rows or [] if str(row.get("id", row.get("instance_id"))) == str(stale_id)),
+            None,
+        )
+        if rows is not None and inst is None:
+            # The instance is gone but our state file still names it. Rent a fresh
+            # one instead of reusing a URL that will never answer again.
+            _emit(emit, "warn", "Releasing Vast state for an instance that no longer exists", str(stale_id))
+            state = clear_state()
+        elif inst is not None:
             status = str(inst.get("actual_status") or inst.get("status") or "")
             url = state.public_url or _instance_public_url(inst)
             if url and status.lower() not in {"exited", "destroyed", "stopped"} and _http_reachable(url):
@@ -693,7 +635,7 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
                     return _wait_for_url(client, state, emit, min(timeout_s, 300))
                 except Exception:
                     pass
-        _emit(emit, "warn", "Existing Vast Hi3D instance unusable, creating a new one", str(state.instance_id))
+            _emit(emit, "warn", "Existing Vast Hi3D instance unusable, creating a new one", str(stale_id))
 
     state = _create_instance(client, emit)
     url = _wait_for_url(client, state, emit, timeout_s)
@@ -733,6 +675,10 @@ def destroy_current(emit: Emit | None = None) -> VastState:
     try:
         client.destroy_instance(id=state.instance_id)
     except Exception as exc:
+        # An instance that Vast already forgot is not an error: drop the state.
+        if "no_such_instance" in str(exc) or "not found" in str(exc).lower():
+            _emit(emit, "warn", "Vast instance already gone; clearing state", str(state.instance_id))
+            return clear_state()
         state.last_error = str(exc)
         save_state(state)
         raise

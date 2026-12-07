@@ -130,6 +130,9 @@ Set in `/etc/modefy/modefy.env`:
 | `HI3D_VAST_PORT` | container API port (default 8080) |
 | `HI3D_VAST_SWEEP_MS` | server sweeper interval ms (default 60000) |
 
+Modefy rents no Vast volume and never sends one on the create request; instance disk is
+ephemeral and destroyed with the instance.
+
 Lifecycle commands:
 
 ```bash
@@ -139,7 +142,7 @@ Lifecycle commands:
 .venv/bin/python pipeline/vast_hi3d.py --destroy
 ```
 
-`vastai` Python SDK is required on the Modefy host: `pip install -r pipeline/requirements-hi3d-vast.txt`.
+`pipeline/vast_hi3d.py` talks to the Vast.ai REST API with the Python standard library, so no third-party `vastai` package is installed on the Modefy host.
 
 ## Docker image
 

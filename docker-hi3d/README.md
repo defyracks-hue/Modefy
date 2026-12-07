@@ -206,7 +206,6 @@ run the arm64 image. To keep an amd64 pool apart from GB10 machines, add
 `compute_cap<=900` to the amd64 query.
 
 Vast bills disk for as long as an instance exists, **including stopped instances**.
-Modefy destroys idle instances, so no instance disk or snapshot is left behind. Every model
-is baked into this image, so a Hugging Face cache volume buys nothing here; leave the
-`HI3D_VAST_VOLUME_*` settings unset. They are optional and a deleted volume no longer breaks
-the rental (Modefy rents without it), but there is nothing left to cache.
+Modefy destroys idle instances, so no instance disk or snapshot is left behind. Modefy
+rents no volume at all: every model is baked into this image, so there is nothing to keep
+the cache for.

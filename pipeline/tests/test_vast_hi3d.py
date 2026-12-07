@@ -368,3 +368,120 @@ def test_ensure_ready_reuses_reachable_instance(monkeypatch):
     assert url == "http://203.0.113.9:18080"
     assert fake.created == []
     assert vast_hi3d.load_state().in_use is True
+
+
+def _enable_vast(monkeypatch, fake):
+    monkeypatch.setenv("VAST_API_KEY", "k")
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "repo/hi3d:latest")
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+
+
+def _ready(fake):
+    fake.instances.append({
+        "id": 100,
+        "actual_status": "running",
+        "public_ipaddr": "203.0.113.10",
+        "ports": {"8080/tcp": [{"HostPort": "18080"}]},
+    })
+
+
+def test_create_instance_never_sends_volume_info(monkeypatch):
+    """No volume is rented or attached, even if the env still names one."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_VOLUME_ID", "64601745")
+    monkeypatch.setenv("HI3D_VAST_VOLUME_MACHINE", "153485")
+
+    vast_hi3d._create_instance(fake, emit=None)
+
+    created = fake.created[0]
+    assert "volume_info" not in created
+    assert "machine_id" not in fake.searches[0]
+
+
+def test_create_instance_does_not_retry_unrelated_failures(monkeypatch):
+    fake = FakeVast()
+    calls = []
+
+    def reject(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("Vast.ai API PUT /asks/55/ failed (400): invalid image")
+
+    fake.create_instance = reject
+    _enable_vast(monkeypatch, fake)
+
+    with pytest.raises(RuntimeError, match="invalid image"):
+        vast_hi3d._create_instance(fake, emit=None)
+    assert len(calls) == 1
+
+
+def test_ensure_ready_clears_state_for_instance_that_vanished(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    _ready(fake)
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(
+        instance_id=64605703,
+        public_url="http://174.21.176.198:21736",
+        created_at=now - 4000,
+        last_activity=now - 4000,
+        in_use=True,
+    ))
+
+    url = vast_hi3d.ensure_ready()
+
+    assert url == "http://203.0.113.10:18080"
+    assert len(fake.created) == 1
+    assert vast_hi3d.load_state().instance_id == 100
+
+
+def test_list_instances_reports_failure_as_none(monkeypatch):
+    """A failed listing must be distinguishable from "no instances".
+
+    ensure_ready treats a loaded list that lacks the state's instance as gone and
+    rents a fresh one; a failed listing must not be mistaken for that.
+    """
+    fake = FakeVast()
+
+    def boom():
+        raise RuntimeError("Vast.ai API GET /instances failed")
+
+    fake.show_instances = boom
+
+    assert vast_hi3d._list_instances(fake) is None
+    assert vast_hi3d._list_instances(FakeVast()) == []
+    assert vast_hi3d._find_instance(fake, 64605703) is None
+
+
+def test_destroy_current_clears_state_when_instance_already_gone(monkeypatch):
+    fake = FakeVast()
+
+    def gone(id=None):
+        raise RuntimeError('Vast.ai API DELETE /instances/64605703/ failed (404): {"success": false, "error": "no_such_instance", "msg": "Instance 64605703 not found."}')
+
+    fake.destroy_instance = gone
+    _enable_vast(monkeypatch, fake)
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=64605703, created_at=now - 5000, last_activity=now - 5000, in_use=False))
+
+    state = vast_hi3d.destroy_current()
+
+    assert state.instance_id is None
+    assert vast_hi3d.load_state().instance_id is None
+
+
+def test_sweep_still_raises_for_real_destroy_failures(monkeypatch):
+    fake = FakeVast()
+
+    def denied(id=None):
+        raise RuntimeError("Vast.ai API DELETE /instances/5/ failed (403): forbidden")
+
+    fake.destroy_instance = denied
+    _enable_vast(monkeypatch, fake)
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=5, created_at=now - 5000, last_activity=now - 5000, in_use=False))
+
+    with pytest.raises(RuntimeError, match="forbidden"):
+        vast_hi3d.sweep()
+    assert vast_hi3d.load_state().last_error and "forbidden" in vast_hi3d.load_state().last_error

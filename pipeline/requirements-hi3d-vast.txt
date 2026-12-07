@@ -1,1 +1,4 @@
-vastai>=0.3.0
+# Intentionally empty: pipeline/vast_hi3d.py talks to the Vast.ai REST API with the
+# Python standard library (VastRestClient). The third-party `vastai` package is not
+# used: its 1.x releases need Python >= 3.10 and do not import on this host's
+# Python 3.9, and its 0.x releases ship no `VastAI` class.
