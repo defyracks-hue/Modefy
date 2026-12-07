@@ -120,3 +120,163 @@ def test_missing_image_rejected(api_server):
     req = Request(f"{api_server}/jobs", data=body, headers={"Content-Type": content_type}, method="POST")
     with pytest.raises(Exception):
         urlopen(req, timeout=10)
+
+
+class _FakeModel:
+    """Stands in for a torch model: records every ``to()`` and is callable."""
+
+    def __init__(self):
+        self.devices: list[str] = []
+        self.calls = 0
+
+    def to(self, device):
+        self.devices.append(device)
+        return self
+
+    def __call__(self, *args, **kwargs):
+        self.calls += 1
+        return [_MeshStub()]
+
+
+class _MeshStub:
+    faces = [0, 0, 0]
+
+    def export(self, path):
+        Path(path).write_bytes(b"glTF")
+
+
+@pytest.fixture()
+def fake_torch(monkeypatch):
+    """The server imports torch lazily; the test venv has no CUDA build."""
+    import types
+
+    mod = types.ModuleType("torch")
+    mod.cuda = types.SimpleNamespace(
+        is_available=lambda: False, empty_cache=lambda: None
+    )
+
+    def manual_seed(seed):
+        return seed
+
+    mod.manual_seed = manual_seed
+    monkeypatch.setitem(sys.modules, "torch", mod)
+    return mod
+
+
+def _job(job_id: str = "job1", input_path: Path | None = None, remove_bg: bool = False) -> str:
+    with server._jobs_lock:
+        server._jobs[job_id] = server.Job(
+            id=job_id,
+            status="running",
+            input_path=input_path or Path("in.png"),
+            remove_bg=remove_bg,
+        )
+    return job_id
+
+
+def _write_png(path: Path) -> Path:
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(path)
+    return path
+
+
+def test_process_job_returns_coarse_model_to_gpu(monkeypatch, tmp_path, fake_torch):
+    """Regression: job 2+ must not decode on the CPU.
+
+    ``_process_job`` parks the coarse model on the CPU so refinement has the GPU,
+    and used to leave it there. Every later job then ran the coarse stage on the
+    CPU (~40x slower, GPU idle) which presented as a hung job. The model must be
+    back on the GPU before the next job's coarse stage runs.
+    """
+    job_id = _job(input_path=_write_png(tmp_path / "in.png"))
+    coarse = _FakeModel()
+    monkeypatch.setattr(server, "_coarse", coarse)
+    monkeypatch.setattr(server, "_load_coarse", lambda: coarse)
+    monkeypatch.setattr(server, "DEVICE", "cuda")
+    monkeypatch.setattr(server, "_load_pipeline", lambda: _FakeModel())
+    monkeypatch.setattr(server, "REMOVE_BG", False)
+
+    calls: list[str] = []
+
+    class _Mesh:
+        faces = [0, 0, 0]
+
+        def export(self, path):
+            Path(path).write_bytes(b"glTF")
+
+    class _Result:
+        mesh = _Mesh()
+
+    class _Result:
+        mesh = _MeshStub()
+
+    def fake_pipeline(*args, **kwargs):
+        calls.append("refine")
+        return _Result()
+
+    monkeypatch.setattr(server, "_pipeline", fake_pipeline)
+    monkeypatch.setattr(server, "_load_pipeline", lambda: fake_pipeline)
+    monkeypatch.setattr(server, "_get_job", lambda jid: server._jobs[jid])
+    monkeypatch.setattr(server, "_job_dir", lambda jid: tmp_path / jid)
+    (tmp_path / job_id).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(server, "_generate_coarse", lambda *a, **k: _MeshStub())
+
+    server._process_job(job_id)
+
+    # The coarse model must end up back on the GPU, not stranded on the CPU.
+    assert coarse.devices[-1] == "cuda"
+    assert "cpu" in coarse.devices
+    assert calls == ["refine"]
+    assert server._jobs[job_id].status == "done"
+
+
+def test_generate_coarse_moves_model_to_device(monkeypatch, fake_torch):
+    coarse = _FakeModel()
+    monkeypatch.setattr(server, "_coarse", coarse)
+    monkeypatch.setattr(server, "DEVICE", "cuda")
+    monkeypatch.setattr(server, "_load_coarse", lambda: coarse)
+    server._generate_coarse(image=None, seed=0)
+    assert coarse.devices == ["cuda"]
+
+
+def test_harden_hf_snapshot_replaces_symlinks(tmp_path, monkeypatch):
+    """SPARC3D refuses to load a repo containing symlinks, so the cache is hardened."""
+    hub = tmp_path / "hub"
+    repo = hub / "models--org--model"
+    (repo / "blobs").mkdir(parents=True)
+    snap = repo / "snapshots" / "rev1" / "vae"
+    snap.mkdir(parents=True)
+    blob = repo / "blobs" / "abc123"
+    blob.write_text("config")
+    link = snap / "config.json"
+    link.symlink_to(blob)
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    server._harden_hf_snapshot("org/model")
+
+    assert not link.is_symlink()
+    assert link.read_text() == "config"
+    # Same inode as the blob: no duplicated disk.
+    assert link.stat().st_ino == blob.stat().st_ino
+
+
+def test_process_job_writes_job_log(monkeypatch, tmp_path, fake_torch):
+    """A job that dies must leave a trace on the volume, not only on stdout."""
+    job_id = _job(input_path=_write_png(tmp_path / "in.png"))
+    monkeypatch.setattr(server, "_get_job", lambda jid: server._jobs[jid])
+    monkeypatch.setattr(server, "_job_dir", lambda jid: tmp_path / jid)
+    (tmp_path / job_id).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(server, "_coarse", None)
+    monkeypatch.setattr(server, "REMOVE_BG", False)
+
+    def boom(*a, **k):
+        raise RuntimeError("simulated GPU fault")
+
+    monkeypatch.setattr(server, "_generate_coarse", boom)
+    server._process_job(job_id)
+
+    log = (tmp_path / job_id / "job.log").read_text()
+    assert "simulated GPU fault" in log
+    assert server._jobs[job_id].status == "failed"
