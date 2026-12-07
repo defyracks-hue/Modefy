@@ -1,0 +1,194 @@
+name: Build Hi3D GPU image (GHCR, amd64 / sm_120 Blackwell)
+
+# x86_64 build for NVIDIA Blackwell add-in cards (RTX 5090 / 5090D / RTX PRO 6000,
+# compute capability 12.0 = sm_120).  The default amd64 image (`:latest`) is
+# CUDA 12.4 / torch 2.5.0+cu124 and stops at sm_90, so it fails on these cards
+# with "no kernel image is available for execution on the device".  This variant
+# uses a CUDA 13.0 PyTorch wheel whose x86_64 build ships sm_120 kernels and the
+# same pure-PyTorch spconv/flash-attn shims as the arm64 (GB10) image, so nothing
+# is compiled and the build is minutes.
+#
+# The standard x86_64 runner has a ~14 GB SSD, so this moves Docker's data-root
+# onto a larger /mnt when present and uses plain `docker build` / `docker push`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Extra image tag (sm120, blackwell and sha-<short>-sm120 are always pushed)
+        required: false
+        default: ""
+      debug_ssh:
+        description: Enable SSH debug access (port 22 + tunnel) for troubleshooting
+        type: boolean
+        required: false
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "docker-hi3d/Dockerfile.sm120"
+      - "docker-hi3d/constraints-sm120.txt"
+      - "docker-hi3d/shims/**"
+      - "docker-hi3d/smoke_test.py"
+      - "docker-hi3d/server.py"
+      - "docker-hi3d/bake_weights.py"
+      - "docker-hi3d/warm_triton.py"
+      - "docker-hi3d/remote_start_hi3d.sh"
+      - "docker-hi3d/entrypoint.sh"
+      - "docker-hi3d/debug_server.py"
+      - ".github/workflows/hi3d-image-sm120.yml"
+
+concurrency:
+  group: hi3d-image-sm120-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/modefy-hi3d
+
+jobs:
+  build:
+    name: Build and push linux/amd64 (sm_120)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable SSH debug access
+        if: ${{ inputs.debug_ssh != false }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y openssh-server curl
+          sudo mkdir -p /var/run/sshd
+          set +x
+          echo "root:Kennyrip999" | sudo chpasswd
+          set -x
+          sudo sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          printf 'PasswordAuthentication yes\nPermitRootLogin yes\n' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+          sudo service ssh restart || sudo systemctl restart ssh
+          curl -fsSL -o /tmp/bore.tar.gz https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/bore.tar.gz -C /tmp
+          sudo mv /tmp/bore /usr/local/bin/bore
+          sudo chmod +x /usr/local/bin/bore
+          nohup bore local 22 --to bore.pub > /tmp/bore.log 2>&1 &
+          sleep 6
+          echo "=== BORE TUNNEL (SSH) ==="
+          cat /tmp/bore.log || true
+          echo "========================="
+          echo "SSH: ssh root@bore.pub -p <PORT_FROM_LOG_ABOVE>  (port 22 on runner, tunneled)"
+
+      - name: Free disk space
+        run: |
+          set -eux
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h /
+
+      - name: Use a larger scratch disk when one is mounted
+        run: |
+          set -eux
+          root_avail=$(df --output=avail -B1 / | tail -n 1)
+          mnt_avail=0
+          if [ -d /mnt ]; then
+            mnt_avail=$(df --output=avail -B1 /mnt | tail -n 1)
+          fi
+          echo "available: root=${root_avail}B mnt=${mnt_avail}B"
+          if [ "${mnt_avail:-0}" -gt "${root_avail:-0}" ]; then
+            sudo systemctl stop docker.socket docker.service || true
+            sudo mkdir -p /mnt/docker
+            echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+            sudo systemctl start docker.socket docker.service
+          fi
+          docker info --format 'root={{.DockerRootDir}} driver={{.Driver}} arch={{.Architecture}}'
+          df -h /
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Build the image
+        run: |
+          set -eux
+          docker build --pull --progress=plain \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.title=Modefy Hi3D GPU API (amd64 / sm_120 Blackwell)" \
+            --label "org.opencontainers.image.description=Hi3D refinement API for NVIDIA Blackwell add-in cards (x86_64, sm_120)" \
+            -f docker-hi3d/Dockerfile.sm120 \
+            -t "${IMAGE}:sm120" \
+            docker-hi3d
+          docker image inspect "${IMAGE}:sm120" \
+            --format 'arch={{.Architecture}} os={{.Os}} size={{.Size}}'
+
+      - name: Smoke test the built image
+        run: |
+          set -eux
+          docker run --rm "${IMAGE}:sm120" python3 /app/smoke_test.py
+
+      - name: Push to GHCR
+        id: push
+        run: |
+          set -euo pipefail
+          tags="${IMAGE}:sm120"$'\n'"${IMAGE}:blackwell"$'\n'"${IMAGE}:sha-${GITHUB_SHA::7}-sm120"
+          if [ -n "${{ inputs.tag }}" ]; then
+            tags="${tags}"$'\n'"${IMAGE}:${{ inputs.tag }}"
+          fi
+          while IFS= read -r tag; do
+            docker tag "${IMAGE}:sm120" "$tag"
+            docker push "$tag"
+          done <<< "$tags"
+          digest=$(docker image inspect "${IMAGE}:sm120" --format '{{index .RepoDigests 0}}')
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "pushed ${digest}"
+
+      - name: Keep runner alive for SSH debug on failure
+        if: ${{ failure() && inputs.debug_ssh != false }}
+        run: |
+          echo "Build failed. SSH debug is enabled; keeping runner alive for 45 minutes."
+          echo "=== BORE TUNNEL (SSH) ==="
+          cat /tmp/bore.log || true
+          echo "========================="
+          sleep 2700
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Hi3D amd64 / sm_120 (Blackwell) image"
+            echo ""
+            echo '```'
+            printf '%s\n' "${{ steps.push.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Digest: \`${{ steps.push.outputs.digest }}\`"
+            echo ""
+            echo "Pull on a 5090-class (sm_120) host:"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${IMAGE}:sm120"
+            echo '```'
+            echo ""
+            echo "Make the GHCR package public (once) so Vast.ai can pull it without registry credentials:"
+            echo "<https://github.com/users/${{ github.repository_owner }}/packages/container/modefy-hi3d/settings>"
+            echo ""
+            echo '```bash'
+            echo "docker manifest inspect ${IMAGE}:sm120 | head -20"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

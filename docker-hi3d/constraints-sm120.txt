@@ -1,0 +1,36 @@
+# amd64 / sm_120 (Blackwell: RTX 5090 / 5090D / RTX PRO 6000) stack.
+#
+# Identical to constraints-arm64.txt: a CUDA 13.0 torch wheel whose x86_64 build
+# ships sm_120 kernels, with Triton 3.8 JITting SPARC3D's voxelization kernels for
+# the device at first use.  The default amd64 image pins torch 2.5.0+cu124, which
+# stops at sm_90 and fails on Blackwell with "no kernel image is available".
+torch==2.14.1
+torchvision==0.29.1
+triton==3.8.0
+
+# Hi3D's verified Python stack.
+transformers==4.46.3
+huggingface-hub==0.36.2
+diffusers==0.31.0
+tokenizers==0.20.3
+safetensors==0.4.5
+accelerate==1.2.1
+numpy==1.26.4
+
+# Runtime dependencies.
+pillow==10.4.0
+trimesh==4.6.8
+pyfqmr==0.5.0
+scikit-image==0.24.0
+scipy==1.14.1
+opencv-python-headless==4.10.0.84
+pymeshlab==2025.7
+onnxruntime==1.23.0
+rembg==2.0.69
+numba==0.60.0
+llvmlite==0.43.0
+einops==0.8.0
+omegaconf==2.3.0
+pygltflib==1.16.5
+tqdm==4.67.1
+pyyaml==6.0.2

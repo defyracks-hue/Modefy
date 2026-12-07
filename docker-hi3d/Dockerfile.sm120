@@ -1,0 +1,136 @@
+# amd64 / sm_120 (Blackwell: RTX 5090, 5090D, RTX PRO 6000, B40/50...) Hi3D image.
+#
+# The default amd64 image (`:latest`) is built on CUDA 12.4 / torch 2.5.0+cu124,
+# whose kernels stop at sm_90, so it fails on a 5090 with
+#   RuntimeError: CUDA error: no kernel image is available for execution on the device
+# even though torch.cuda.is_available() reports True.  This variant uses a CUDA 13
+# PyTorch wheel whose kernels include sm_120, on the same Python 3.10 stack and the
+# same pure-PyTorch spconv/flash-attn shims as the arm64 (GB10) image.  Nothing is
+# compiled, so the build is minutes, not the hours the flash-attn source build takes.
+#
+# It is deliberately the arm64 recipe retargeted to x86_64: the two Blackwell
+# targets (sm_120 dGPU, sm_121 GB10) then share one dependency set and one set of
+# compatibility layers.
+FROM python:3.10-slim-bookworm
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG HI3D_REPO=https://github.com/hi3d-official/Hi3Dv1.0.git
+ARG HI3D_REF=main
+ARG HUNYUAN_REPO=https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git
+ARG HUNYUAN_REF=main
+# Kept for parity with the arm64 build; the shipped wheels already carry sm_120,
+# so nothing here is compiled against TORCH_CUDA_ARCH_LIST.
+ARG TORCH_CUDA_ARCH_LIST=12.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_CONFIG_FILE=/dev/null \
+    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    HF_HOME=/root/.cache/huggingface \
+    HI3D_HOST=0.0.0.0 \
+    HI3D_PORT=8080 \
+    HI3D_DATA_DIR=/data/hi3d-jobs \
+    HI3D_COARSE_MODEL=tencent/Hunyuan3D-2mini \
+    HI3D_COARSE_SUBFOLDER=hunyuan3d-dit-v2-mini-turbo \
+    HI3D_DEVICE=cuda \
+    HI3D_REMOVE_BACKGROUND=1 \
+    HY3DGEN_MODELS=/root/.cache/hy3dgen \
+    U2NET_HOME=/opt/u2net-models \
+    TRITON_CACHE_DIR=/data/hi3d-jobs/triton-cache \
+    HI3D_MODEL=/opt/hi3d-models/Hi3Dv1.0 \
+    HI3D_DINO_MODEL=/root/.cache/hy3dgen/local/facebook/dinov2-large \
+    HI3D_CLIP_MODEL=/root/.cache/hy3dgen/local/openai/clip-vit-large-patch14
+
+# GL/X libs for pymeshlab's Qt plugins (its wheel bundles Qt and the mesh
+# libraries but not harfbuzz/freetype/fontconfig/OpenGL, so the meshing and io
+# plugins fail to load without the system copies).
+# build-essential provides the C compiler Triton needs to JIT-compile SPARC3D's
+# voxelization kernels at runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates build-essential openssh-server \
+        libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
+        libharfbuzz0b libfreetype6 libfontconfig1 libxcb1 libice6 libcom-err2 libgmp10 libgpg-error0 \
+        libopengl0 libglx0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt
+RUN git clone --depth 1 --branch "${HI3D_REF}" "${HI3D_REPO}" /opt/sparc3d \
+    && git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2
+
+COPY constraints-sm120.txt /etc/sparc3d-constraints.txt
+ENV PIP_CONSTRAINT=/etc/sparc3d-constraints.txt
+
+# CUDA 13.0 x86_64 torch + matching Triton (both pinned in the constraints file,
+# which governs every later pip call).  The x86_64 wheel ships sm_120 kernels.
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install \
+        "torch==2.14.1" \
+        "torchvision==0.29.1" \
+        "triton==3.8.0"
+
+# Pure-PyTorch replacements for spconv and flash-attn, identical to the arm64
+# image.  On sm_120 they are the reliable choice: spconv/flash-attn source builds
+# predate Blackwell and the pip wheels are compiled for older archs.
+COPY shims /opt/shims
+ENV PYTHONPATH=/opt/shims
+
+RUN pip install --no-deps -e /opt/sparc3d \
+    && pip install --no-deps -e /opt/Hunyuan3D-2
+
+RUN pip install \
+        transformers==4.46.3 \
+        huggingface-hub==0.36.2 \
+        diffusers==0.31.0 \
+        tokenizers==0.20.3 \
+        safetensors==0.4.5 \
+        accelerate==1.2.1 \
+        numpy==1.26.4 \
+        pillow==10.4.0 \
+        trimesh==4.6.8 \
+        pyfqmr==0.5.0 \
+        scikit-image==0.24.0 \
+        scipy==1.14.1 \
+        opencv-python-headless==4.10.0.84 \
+        pymeshlab==2025.7 \
+        onnxruntime==1.23.0 \
+        rembg==2.0.69 \
+        numba==0.60.0 \
+        llvmlite==0.43.0 \
+        einops==0.8.0 \
+        omegaconf==2.3.0 \
+        pygltflib==1.16.5 \
+        tqdm==4.67.1 \
+        pyyaml==6.0.2
+
+# Every model the server loads is baked here so a rented instance is not idle
+# downloading ~15 GB on its first job: SPARC3D refinement, the coarse DiT, the
+# DINOv2/CLIP conditioners and rembg's u2net. The ENV above points the server at
+# the baked local paths.
+COPY bake_weights.py /app/bake_weights.py
+RUN python3 /app/bake_weights.py
+
+WORKDIR /app
+COPY server.py /app/server.py
+COPY entrypoint.sh /app/entrypoint.sh
+COPY warm_triton.py /app/warm_triton.py
+COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh
+COPY smoke_test.py /app/smoke_test.py
+RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh
+
+# Fail the build (before the push) if the x86_64 Blackwell stack is incomplete or
+# the compatibility layers drift.  The checks are CPU-only; GPU kernels are
+# exercised by the first real job.
+RUN python3 /app/smoke_test.py && python3 /app/bake_weights.py --verify
+
+EXPOSE 22 8080
+VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
+ENTRYPOINT ["/app/entrypoint.sh"]
+CMD ["python3", "/app/server.py"]
+
+# Debug/progress screen
+COPY debug_server.py /app/debug_server.py
