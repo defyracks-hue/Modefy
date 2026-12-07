@@ -580,10 +580,11 @@ HF_HOME=$DATA_DIR/.cache/huggingface
 # HY3D_WEIGHTS_DIR=$INSTALL_DIR/weights-hunyuan
 
 # FLUX image generation (optional)
+# BFL_API_KEY=
+# BFL_FLUX_MODEL=flux-3.1-image
 # CLOUDFLARE_ACCOUNT_ID=
 # CLOUDFLARE_API_TOKEN=
 # CF_FLUX_MODEL=@cf/black-forest-labs/flux-2-klein-9b
-# BFL_API_KEY=
 # FLUX_PROVIDER=auto
 
 # Hunyuan3D 2.1 on Kaggle (optional)

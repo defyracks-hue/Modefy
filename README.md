@@ -28,7 +28,7 @@ photo ──► background removal ──► reconstruction ──► repair ─
 | Reconstruction | TripoSR (CPU, local weights) and Hunyuan3D 2.1 via Kaggle |
 | Imaging | rembg `u2netp`, Pillow, pillow-heif |
 | Mesh | trimesh 4.12, manifold3d, PyMCubes (torchmcubes shim) |
-| Imaging models | Cloudflare Workers AI FLUX 2 Klein, Black Forest Labs fallback |
+| Imaging models | Black Forest Labs FLUX 3.1, Cloudflare Workers AI FLUX 2 Klein fallback |
 | Ingress | Tailscale Serve (HTTPS) and a small Bun edge router for the custom host |
 
 Deployment topology, ports, units and data flow are in **[docs/topology.md](docs/topology.md)**.
@@ -65,14 +65,16 @@ Static assets are served `no-cache`, and the HTML is rendered with `styles.css` 
 All runtime configuration is read by the systemd unit from `/etc/modefy/modefy.env` (mode `0600`).
 
 ```bash
-# FLUX image generation: Cloudflare Workers AI first, BFL fallback
-CLOUDFLARE_ACCOUNT_ID=...
+# FLUX image generation: Black Forest Labs FLUX 3.1 first, Cloudflare Workers AI fallback
+BFL_API_KEY=...
+BFL_FLUX_MODEL=flux-3.1-image # any /v1/<model> on api.bfl.ai; flux-2-* keeps the old request shape
+BFL_FLUX_RESOLUTION=2MP    # 1MP | 2MP | 4MP | ... (FLUX 3.1 only)
+BFL_FLUX_MODE=quality      # quality | fast
+CLOUDFLARE_ACCOUNT_ID=...  # optional free fallback
 CLOUDFLARE_API_TOKEN=...
 CF_FLUX_MODEL=@cf/black-forest-labs/flux-2-klein-9b
-BFL_API_KEY=...
-BFL_FLUX_MODEL=flux-2-klein-9b
-FLUX_PROVIDER=auto          # auto | cloudflare | bfl
-FLUX_SEED=...               # optional reproducibility
+FLUX_PROVIDER=auto         # auto | bfl | cloudflare
+FLUX_SEED=...              # FLUX.2 only; FLUX 3.1 has no seed input
 
 # Hunyuan3D 2.1 engine on Kaggle GPUs
 KAGGLE_USERNAME=...
@@ -131,7 +133,7 @@ Hi3D requires an NVIDIA GPU with compute capability 8.0+ (Kaggle's free T4/P100 
 
 ### Portrait likeness mode
 
-Turn on **Portrait likeness** to make the result match the face in the photo instead of a generic figurine. The chain is:
+Turn on **Portrait likeness** to make the result match the face in the photo instead of genericising it. The chain is:
 
 1. `pipeline/face_prep.py` detects the largest face (insightface buffalo_l), crops it square with a 25% margin, restores and upscales it to 1024 px (RealESRGAN via spandrel, CodeFormer/GFPGAN when installed), and writes an ArcFace embedding (`identity.npy`).
 2. `pipeline/flux_views.py` switches to an identity-preserving profile: change strength 0.20 (clamped to 0.10–0.35) and a prompt that forbids restyling the face.
@@ -145,12 +147,14 @@ Kaggle still generates every mesh; ComfyUI only post-processes. The face wheels 
 
 Multiview mode generates three angled views (left, right, back) and keeps the uploaded photo as the front reference. The review screen shows all four images, the prompt and the change strength; regenerate any view, edit the prompt or strength, or switch back to the single-image path before confirming.
 
-- **Cloudflare Workers AI** — multipart call with `prompt` and `input_image_0`.
-- **Black Forest Labs** — async `/v1/<model>` with `polling_url` polling.
+- **Black Forest Labs** — async `POST /v1/flux-3.1-image` with `images` and `polling_url` polling, tried first.
+- **Cloudflare Workers AI** — multipart call with `prompt` and `input_image_0`, the free fallback. Cloudflare has no FLUX 3.1, only FLUX.2.
 
-FLUX.2 has no numeric denoise/strength input, so **change from original** (0–1) is expressed through prompt directives: `≤0.2` keeps the photo almost unchanged, `0.5` is a light restyle, `≥0.75` takes creative freedom. The prompt and strength only affect the FLUX views — Hunyuan reconstructs from the images.
+**Nothing asks the model to build a figure.** The earlier prompt ended with "Full body, centered, neutral standing pose, feet visible" and defaulted the style to "clean stylized 3D-printable figurine"; on a cropped photo or an object those words make FLUX invent legs and feet to fill the frame. The prompt now keeps the photo's own subject, scale and crop, and forbids adding limbs or completing hidden parts. Both providers also keep the photo's aspect ratio instead of forcing a 1024 square (`BFL_FLUX_RESOLUTION` with `aspect_ratio: match_first_image`; Cloudflare gets a multiple-of-16 size at the photo's ratio).
 
-After confirmation, the three views plus the source are staged as a private Kaggle input dataset with `multiview=True`, and the notebook loads the Hunyuan3D-2mv checkpoint (falling back to single-view on any MV failure). The single-image path skips all of this and sends the photo directly. A cloudflare 429/quota/neuron error marks the day exhausted in `/var/lib/modefy/flux-quota.json` and later jobs go straight to BFL.
+FLUX has no numeric denoise/strength input, so **change from original** (0–1) is expressed through prompt directives: `≤0.2` keeps the photo almost unchanged, `0.5` is a light restyle, `≥0.75` takes creative freedom. The prompt and strength only affect the FLUX views — Hunyuan reconstructs from the images.
+
+After confirmation, the three views plus the source are staged as a private Kaggle input dataset with `multiview=True`, and the notebook loads the Hunyuan3D-2mv checkpoint (falling back to single-view on any MV failure). The single-image path skips all of this and sends the photo directly. A Cloudflare 429/quota/neuron error marks the day exhausted in `/var/lib/modefy/flux-quota.json`, and requests then skip Cloudflare until BFL also fails.
 
 ## API
 

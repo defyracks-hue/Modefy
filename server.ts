@@ -25,6 +25,7 @@ const SETTING_KEYS = [
   "HI3D_VAST_IMAGE",
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_API_TOKEN",
+  "BFL_API_KEY",
 ] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 type SettingSource = "settings" | "env" | null;
@@ -36,6 +37,7 @@ const bootEnv: Record<SettingKey, string | undefined> = {
   HI3D_VAST_IMAGE: process.env.HI3D_VAST_IMAGE,
   CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
   CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
+  BFL_API_KEY: process.env.BFL_API_KEY,
 };
 const settingSource: Record<SettingKey, SettingSource> = {
   VAST_API_KEY: null,
@@ -44,6 +46,7 @@ const settingSource: Record<SettingKey, SettingSource> = {
   HI3D_VAST_IMAGE: null,
   CLOUDFLARE_ACCOUNT_ID: null,
   CLOUDFLARE_API_TOKEN: null,
+  BFL_API_KEY: null,
 };
 
 function readSettings(): Partial<Record<SettingKey, string>> {
@@ -119,6 +122,13 @@ function settingsView() {
         set: Boolean(process.env.CLOUDFLARE_API_TOKEN),
         hint: process.env.CLOUDFLARE_API_TOKEN ? "••••" + process.env.CLOUDFLARE_API_TOKEN.slice(-4) : null,
         source: settingSource.CLOUDFLARE_API_TOKEN,
+      },
+    },
+    bfl: {
+      apiKey: {
+        set: Boolean(process.env.BFL_API_KEY),
+        hint: process.env.BFL_API_KEY ? "••••" + process.env.BFL_API_KEY.slice(-4) : null,
+        source: settingSource.BFL_API_KEY,
       },
     },
   };
@@ -610,7 +620,7 @@ function stageStatus(job: Job) {
   if (job.status === "review") {
     if (String(job.options.path) === "multiview") {
       const names = VIEW_NAMES.filter((n) => views[n]).join(", ");
-      return `You are reviewing the FLUX views (${names || "none yet"}).\nPrompt: ${prompt || "(none - FLUX uses its default clean-figurine style)"}\nChange strength: ${strength.toFixed(2)}. Output: ${output}.\nAsk me to regenerate a view, change the prompt or strength, switch to geometry only, or say "send it" to run Hunyuan multiview.`;
+      return `You are reviewing the FLUX views (${names || "none yet"}).\nPrompt: ${prompt || "(none - the photo's own look is kept)"}\nChange strength: ${strength.toFixed(2)}. Output: ${output}.\nAsk me to regenerate a view, change the prompt or strength, switch to geometry only, or say "send it" to run Hunyuan multiview.`;
     }
     return `The uploaded photo is ready for the single-image path (no FLUX). Engine: ${job.engine}. Output: ${output}.\nSay "send it" to start Kaggle, or ask me to switch to the three-view multiview path.`;
   }
@@ -626,7 +636,7 @@ function commandsHelp() {
   return [
     "I can drive the creation stages. Try:",
     "- \"what's next\" / \"status\"",
-    "- \"make it a matte vinyl figurine\" (sets the style prompt)",
+    "- \"make the surface matte black\" (sets the style prompt)",
     "- \"more stylized\" / \"closer to the photo\" / \"strength 0.7\"",
     "- \"regenerate the back view\" / \"regenerate all views\"",
     "- \"use the single image instead\" / \"use multiview\"",
@@ -749,7 +759,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=23`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=24`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -771,7 +781,13 @@ const server = Bun.serve({
             configured: cf || bfl,
             cloudflare: cf,
             bfl,
-            preferred: cf ? "cloudflare" : bfl ? "bfl" : null,
+            // FLUX 3.1 (BFL) is tried first; Cloudflare FLUX.2 is the free fallback.
+            preferred: bfl ? "bfl" : cf ? "cloudflare" : null,
+            model: bfl
+              ? process.env.BFL_FLUX_MODEL || "flux-3.1-image"
+              : cf
+                ? process.env.CF_FLUX_MODEL || "@cf/black-forest-labs/flux-2-klein-9b"
+                : null,
           },
           hunyuan: {
             configured: kaggle,
@@ -858,6 +874,13 @@ const server = Bun.serve({
             else if (/\s/.test(cfToken)) throw new Error("A Cloudflare API token has no spaces.");
             else if (cfToken.length < 20) throw new Error("That does not look like a Cloudflare API token.");
             else patch.CLOUDFLARE_API_TOKEN = cfToken;
+          }
+          const bflKey = readText("bflApiKey");
+          if (bflKey !== undefined) {
+            if (!bflKey) patch.BFL_API_KEY = null;
+            else if (/\s/.test(bflKey)) throw new Error("A BFL API key has no spaces.");
+            else if (bflKey.length < 16) throw new Error("That does not look like a BFL API key.");
+            else patch.BFL_API_KEY = bflKey;
           }
           const image = readText("vastImage");
           if (image !== undefined) {
@@ -1017,7 +1040,7 @@ const server = Bun.serve({
           if (!cfReady && !bflReady) {
             const hint = process.env.CLOUDFLARE_API_TOKEN && !process.env.CLOUDFLARE_ACCOUNT_ID
               ? "Cloudflare API token is saved but the Account ID is missing. Add the Account ID in Settings."
-              : "Image restyling needs a FLUX provider. Add a free Cloudflare account ID + API token in Settings (BFL is the paid fallback).";
+              : "Image restyling needs a FLUX provider. Add a BFL key (FLUX 3.1) in Settings, or a free Cloudflare account ID + API token.";
             return json({ error: hint }, 409);
           }
           job.phase = "restyle";

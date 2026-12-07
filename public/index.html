@@ -64,7 +64,7 @@
             </label>
           </div>
           <div class="flux-options" id="flux-options" hidden>
-            <textarea id="style-prompt" maxlength="800" rows="3" placeholder="Describe the final mesh — e.g. smooth matte vinyl figurine, simplified clothing, neutral pose, clean surfaces"></textarea>
+            <textarea id="style-prompt" maxlength="800" rows="3" placeholder="Optional style direction — e.g. matte black surface, smooth simplified details. Leave blank to keep the photo as it is."></textarea>
             <div class="field">
               <div class="field-row"><label for="strength">Change from original</label><output id="strength-out">Balanced</output></div>
               <input id="strength" type="range" min="0" max="100" step="5" value="50" />
@@ -208,6 +208,22 @@
         </section>
 
         <section class="section settings-section">
+          <div class="section-head"><h2>FLUX 3.1</h2><span class="hint" id="bfl-status">checking…</span></div>
+          <form id="bfl-form" autocomplete="off">
+            <div class="field">
+              <label for="bfl-key">Black Forest Labs API key</label>
+              <input id="bfl-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste a BFL API key" />
+              <p class="tip" id="bfl-key-note">Runs FLUX 3.1 on api.bfl.ai and is tried first. Stored on this host in the data folder, never in git or chat.</p>
+            </div>
+            <div class="settings-actions">
+              <button class="ghost" type="submit" id="bfl-save">Save</button>
+              <button class="link" type="button" id="bfl-clear" hidden>Clear key</button>
+              <span class="hint" id="bfl-msg"></span>
+            </div>
+          </form>
+        </section>
+
+        <section class="section settings-section">
           <div class="section-head"><h2>Cloudflare FLUX</h2><span class="hint" id="cf-status">checking…</span></div>
           <form id="cf-form" autocomplete="off">
             <div class="field">
@@ -319,7 +335,7 @@
                 <label for="restyle-prompt">Restyle the image before sending</label>
                 <span class="hint" id="restyle-status"></span>
               </div>
-              <textarea id="restyle-prompt" rows="2" maxlength="800" placeholder="e.g. remove the background and any text, make it a clean studio shot, smooth the surface into a vinyl figurine"></textarea>
+              <textarea id="restyle-prompt" rows="2" maxlength="800" placeholder="e.g. remove the background and any text, make it a clean studio shot with a matte black surface"></textarea>
               <div class="restyle-foot">
                 <span class="hint">Generates a new image with FLUX and sends that to the engine instead of the photo.</span>
                 <button class="ghost" type="button" id="restyle-run">Generate</button>
@@ -362,6 +378,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v23.js"></script>
+  <script defer src="./dist/app.v24.js"></script>
 </body>
 </html>

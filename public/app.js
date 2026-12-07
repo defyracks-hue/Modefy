@@ -665,11 +665,13 @@ function showReview(job, scroll = false) {
       ? `${job.viewProvider || "FLUX"} · restyled image in use`
       : job.restyleError
         ? "Last attempt failed — see the assistant"
-        : state.fluxReady
-          ? "Cloudflare free tier is tried first; BFL FLUX is the fallback if Cloudflare hits a limit."
-          : missingCfAccount
-            ? "Cloudflare token is saved — add the Account ID in the Cloudflare FLUX section below to enable Generate."
-            : "No FLUX provider configured. Add a free Cloudflare account ID + API token below (BFL is the paid fallback).";
+        : state.flux?.bfl
+          ? "FLUX 3.1 via Black Forest Labs."
+          : state.fluxReady
+            ? "Cloudflare FLUX.2 (free fallback) — add a BFL key in Settings for FLUX 3.1."
+            : missingCfAccount
+              ? "Cloudflare token is saved — add the Account ID in the Cloudflare FLUX section below."
+              : "No FLUX provider configured. Add a BFL key for FLUX 3.1, or a free Cloudflare account as fallback.";
     $("restyle-run").disabled = !state.fluxReady || job.status !== "review";
   }
   $("review-controls").hidden = !multi && !isHi3d;
@@ -1079,6 +1081,11 @@ function bind() {
     saveCloudflareSettings();
   });
   $("cf-clear").addEventListener("click", () => saveCloudflareSettings({ cloudflareApiToken: null }));
+  $("bfl-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveBflSettings();
+  });
+  $("bfl-clear").addEventListener("click", () => saveBflSettings({ bflApiKey: null }));
   $("generate").addEventListener("click", generate);
   $("cancel").addEventListener("click", async () => {
     if (!state.job) return;
@@ -1194,7 +1201,54 @@ function renderVastSettings(data) {
   $("vast-image").value = image.value || "";
   const onDemand = key.set && Boolean(image.value);
   $("vast-status").textContent = onDemand ? "on-demand ready" : key.set ? "image needed" : "key needed";
+  renderBflSettings(data);
   renderCloudflareSettings(data);
+}
+
+function renderBflSettings(data) {
+  const bfl = data.bfl || {};
+  const key = bfl.apiKey || {};
+  $("bfl-key").value = "";
+  $("bfl-key").placeholder = key.set
+    ? `Saved ${key.hint || "••••"} — paste a new key to replace`
+    : "Paste a BFL API key";
+  $("bfl-key-note").textContent = key.set
+    ? `${key.source === "env" ? "From modefy.env" : "Saved in settings"}. Runs FLUX 3.1 on api.bfl.ai and is tried first.`
+    : "Runs FLUX 3.1 on api.bfl.ai and is tried first. Stored on this host in the data folder, never in git or chat.";
+  $("bfl-clear").hidden = key.source !== "settings";
+  $("bfl-status").textContent = key.set ? "ready (tried first)" : "key needed";
+}
+
+function bflMessage(text, kind) {
+  const el = $("bfl-msg");
+  el.textContent = text || "";
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("err", kind === "err");
+}
+
+async function saveBflSettings(override) {
+  let body = override;
+  if (!body) {
+    const typed = $("bfl-key").value.trim();
+    // An empty field means "keep the saved key"; only a typed value replaces it.
+    if (!typed) return bflMessage("Paste a key first, or Clear to remove the saved one.", "err");
+    body = { bflApiKey: typed };
+  }
+  bflMessage("Saving…");
+  try {
+    const res = await fetch(`${BASE}api/settings`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not save.");
+    renderVastSettings(data);
+    bflMessage("Saved.", "ok");
+    await loadConfig();
+  } catch (err) {
+    bflMessage(err.message || "Could not save.", "err");
+  }
 }
 
 function renderCloudflareSettings(data) {
@@ -1211,7 +1265,7 @@ function renderCloudflareSettings(data) {
     ? `${token.source === "env" ? "From modefy.env" : "Saved in settings"}. Needs the Workers AI permission.`
     : "Needs the Workers AI permission. Stored on this host in the data folder, never in git or chat.";
   $("cf-clear").hidden = token.source !== "settings";
-  $("cf-status").textContent = account.value && token.set ? "ready (tried first, free)" : token.set ? "account ID needed" : "token needed";
+  $("cf-status").textContent = account.value && token.set ? "ready (fallback, free)" : token.set ? "account ID needed" : "token needed";
 }
 
 function cfMessage(text, kind) {
@@ -1287,11 +1341,11 @@ async function loadConfig() {
     const ready = Boolean(data.flux?.configured);
     state.fluxReady = ready;
     state.flux = data.flux || null;
-    const chain = data.flux?.cloudflare && data.flux?.bfl ? "Cloudflare → BFL" : data.flux?.cloudflare ? "Cloudflare" : data.flux?.bfl ? "BFL" : "not configured";
+    const chain = data.flux?.bfl && data.flux?.cloudflare ? "BFL 3.1 → Cloudflare" : data.flux?.bfl ? `${data.flux.model || "BFL 3.1"}` : data.flux?.cloudflare ? "Cloudflare (free)" : "not configured";
     $("flux-status").textContent = ready ? `FLUX: ${chain}` : "FLUX: not configured";
     $("flux-status").title = ready
-      ? "Cloudflare (free) is tried first; BFL FLUX is used if Cloudflare hits a limit."
-      : "Add a Cloudflare account ID + API token in Settings (free, tried first), or a BFL key as fallback.";
+      ? "Black Forest Labs FLUX 3.1 is tried first; Cloudflare FLUX.2 is the free fallback if it fails."
+      : "Add a BFL key in Settings to run FLUX 3.1, or a free Cloudflare account ID + API token as fallback.";
 
     const hy = data.hunyuan || {};
     state.hunyuanReady = Boolean(hy.configured);

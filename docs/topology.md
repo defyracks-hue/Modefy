@@ -98,8 +98,8 @@ Inside `run_job.py`:
 ```
 input.(png|jpg|webp|heic|heif|avif|gif|bmp|tiff)
    │  Pillow: flatten, downscale to 1400 px -> source.png
-   ├─ (optional) FLUX views ─────────────► Cloudflare Workers AI  ─┐
-   │                                        BFL fallback           │ front/left/right/back.png
+   ├─ (optional) FLUX views ─────────────► BFL FLUX 3.1  ──────────┐
+   │                                        Cloudflare fallback     │ front/left/right/back.png
    │                                                               ▼
    ├─ engine=triposr                                    engine=hunyuan
    │   rembg u2netp                                       Kaggle API
@@ -142,8 +142,8 @@ Queue state is memory only. On boot, any job left `queued` or `running` is rewri
 
 | Dependency | Used by | Failure behaviour |
 | --- | --- | --- |
-| Cloudflare Workers AI FLUX 2 Klein | `flux_views.py` | 429/quota -> mark exhausted for the day, use BFL |
-| Black Forest Labs API | `flux_views.py` | both providers down -> job continues without views, reason in stats |
+| Black Forest Labs FLUX 3.1 (`flux-3.1-image`) | `flux_views.py` | tried first; on error the job falls back to Cloudflare |
+| Cloudflare Workers AI FLUX 2 Klein | `flux_views.py` | 429/quota -> mark exhausted for the day; both providers down -> job continues without views, reason in stats |
 | Kaggle API | `hunyuan_kaggle.py` | job fails with the Kaggle error in `pipeline.log` |
 | Tailscale | ingress, weights URL | edge router dies without the tailnet address |
 | Local CPU/GPU | TripoSR, hull, exports | one job at a time; High mode swaps |
