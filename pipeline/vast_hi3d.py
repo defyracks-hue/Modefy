@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +42,30 @@ def vast_api_key() -> str:
 
 def vast_image() -> str:
     return _env("HI3D_VAST_IMAGE", "")
+
+
+def vast_volume_id() -> int | None:
+    raw = _env("HI3D_VAST_VOLUME_ID", "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def vast_volume_machine() -> int | None:
+    raw = _env("HI3D_VAST_VOLUME_MACHINE", "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def vast_volume_path() -> str:
+    return _env("HI3D_VAST_VOLUME_PATH", "/root/.cache/huggingface")
 
 
 def idle_seconds() -> int:
@@ -122,35 +148,339 @@ def _http_reachable(url: str, timeout_s: float = 5.0) -> bool:
             return False
 
 
-def _vast_client():
-    try:
-        from vastai import VastAI  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "vastai python package is required for Vast lifecycle management. Install with: pip install vastai"
-        ) from exc
+_VAST_QUERY_PATTERN = re.compile(
+    r"([a-zA-Z0-9_]+)( *[=><!]+| +(?:[lg]te?|nin|neq|eq|not ?eq|not ?in|in) )?( *)(\[[^\]]+\]|\"[^\"]+\"|[^ ]+)?( *)"
+)
+_VAST_QUERY_OPS = {
+    ">=": "gte",
+    ">": "gt",
+    "gt": "gt",
+    "gte": "gte",
+    "<=": "lte",
+    "<": "lt",
+    "lt": "lt",
+    "lte": "lte",
+    "!=": "neq",
+    "==": "eq",
+    "=": "eq",
+    "eq": "eq",
+    "neq": "neq",
+    "not eq": "neq",
+    "notin": "notin",
+    "not in": "notin",
+    "nin": "notin",
+    "in": "in",
+}
+_VAST_QUERY_ALIASES = {
+    "cuda_vers": "cuda_max_good",
+    "display_active": "gpu_display_active",
+    "dlperf_usd": "dlperf_per_dphtotal",
+    "dph": "dph_total",
+    "flops_usd": "flops_per_dphtotal",
+}
+_VAST_QUERY_MULTIPLIERS = {
+    "cpu_ram": 1000,
+    "gpu_ram": 1000,
+    "gpu_total_ram": 1000,
+    "duration": 24.0 * 60.0 * 60.0,
+}
+
+
+def _parse_offer_query(query: str, initial: dict[str, Any] | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {field: dict(ops) for field, ops in (initial or {}).items()}
+    text = (query or "").strip()
+    if not text:
+        return result
+    matches = _VAST_QUERY_PATTERN.findall(text)
+    if "".join("".join(match) for match in matches) != text:
+        raise ValueError(f"Could not parse Vast offer query: {query!r}")
+    for field, op, _space_before, value, _space_after in matches:
+        if value is None:
+            raise ValueError(f"Vast offer query clause is missing a value: {query!r}")
+        value = value.strip(",[]")
+        op_name = _VAST_QUERY_OPS.get(op.strip())
+        if not op_name:
+            raise ValueError(f"Unknown operator in Vast offer query: {op!r}")
+        if field in _VAST_QUERY_ALIASES:
+            alias = _VAST_QUERY_ALIASES[field]
+            if field in result:
+                result[alias] = result.pop(field)
+            field = alias
+        if value in {"?", "*", "any"}:
+            if op_name != "eq":
+                raise ValueError("Wildcard only makes sense with equals in a Vast offer query")
+            result.pop(field, None)
+            continue
+        if op_name in {"in", "notin"}:
+            parsed_value: Any = [item.strip().replace("_", " ").strip('"') for item in value.split(",") if item.strip()]
+        else:
+            parsed_value = value.replace("_", " ").strip('"')
+            if field in _VAST_QUERY_MULTIPLIERS:
+                parsed_value = float(parsed_value) * _VAST_QUERY_MULTIPLIERS[field]
+            elif parsed_value in {"true", "True"}:
+                parsed_value = True
+            elif parsed_value in {"false", "False"}:
+                parsed_value = False
+            elif parsed_value in {"None", "null"}:
+                parsed_value = None
+        result.setdefault(field, {})[op_name] = parsed_value
+    return result
+
+
+class VastRestClient:
+    """Minimal stdlib client for the Vast.ai REST endpoints Modefy uses.
+
+    This deliberately avoids the third-party ``vastai`` package: its 0.2.x
+    SDK wrapper is broken, and its 1.0.x package does not import on this
+    host's Python 3.9 interpreter.
+    """
+
+    def __init__(self, api_key: str, base_url: str | None = None, timeout_s: float = 120.0):
+        raw_base = (base_url or _env("VAST_URL", "https://console.vast.ai")).rstrip("/")
+        self.base_url = raw_base if re.search(r"/api/v\d+$", raw_base) else f"{raw_base}/api/v0"
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        query_args: dict[str, Any] | None = None,
+        json_data: Any = None,
+        api_version: str | None = None,
+    ) -> Any:
+        params = dict(query_args or {})
+        params["api_key"] = self.api_key
+        query = "&".join(
+            f"{urllib.parse.quote_plus(str(key))}="
+            f"{urllib.parse.quote_plus(value if isinstance(value, str) else json.dumps(value))}"
+            for key, value in params.items()
+        )
+        base = self.base_url
+        if api_version:
+            base = re.sub(r"/api/v\d+$", f"/api/{api_version}", self.base_url)
+        url = f"{base}{path}?{query}"
+        data = json.dumps(json_data).encode("utf-8") if json_data is not None else None
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        delay = 0.15
+        for attempt in range(3):
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                    raw = response.read()  # type: ignore[attr-defined]
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                if exc.code in {429, 502, 503, 504} and attempt < 2:
+                    time.sleep(delay)
+                    delay *= 1.5
+                    continue
+                detail = f": {body[:500]}" if body else ""
+                raise RuntimeError(f"Vast.ai API {method} {path} failed ({exc.code}){detail}") from exc
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                if attempt == 2:
+                    raise RuntimeError(f"Vast.ai API {method} {path} failed: {exc}") from exc
+                time.sleep(delay)
+                delay *= 1.5
+                continue
+            if not raw:
+                return {}
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Vast.ai API {method} {path} returned invalid JSON") from exc
+        raise RuntimeError(f"Vast.ai API {method} {path} failed after retries")
+
+    def search_offers(self, query: Any = None) -> list[dict[str, Any]]:
+        defaults = {
+            "verified": {"eq": True},
+            "external": {"eq": False},
+            "rentable": {"eq": True},
+            "rented": {"eq": False},
+        }
+        if isinstance(query, dict):
+            payload: dict[str, Any] = {field: dict(ops) for field, ops in defaults.items()}
+            payload.update(query)
+        else:
+            payload = _parse_offer_query(query or "", defaults)
+        payload.setdefault("order", [["score", "desc"]])
+        payload.setdefault("type", "on-demand")
+        payload.setdefault("allocated_storage", 5.0)
+        result = self._request("POST", "/bundles/", json_data=payload)
+        offers = result.get("offers") if isinstance(result, dict) else None
+        if not isinstance(offers, list):
+            raise RuntimeError("Vast.ai offer search returned no offers list")
+        return [offer for offer in offers if isinstance(offer, dict)]
+
+    def create_instance(
+        self,
+        id: str | int | None = None,
+        image: str | None = None,
+        disk: float = 10,
+        env: dict[str, str] | None = None,
+        label: str | None = None,
+        onstart_cmd: str | None = None,
+        runtype: str | None = None,
+        volume_info: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if id is None:
+            raise ValueError("Vast offer id is required")
+        payload: dict[str, Any] = {
+            "client_id": "me",
+            "image": image,
+            "env": env or {},
+            "price": None,
+            "disk": disk,
+            "label": label,
+            "extra": None,
+            "onstart": onstart_cmd,
+            "image_login": None,
+            "python_utf8": False,
+            "lang_utf8": False,
+            "use_jupyter_lab": False,
+            "jupyter_dir": None,
+            "force": False,
+            "cancel_unavail": False,
+            "template_hash_id": None,
+            "user": None,
+        }
+        if runtype:
+            payload["runtype"] = runtype
+        if volume_info:
+            payload["volume_info"] = volume_info
+        result = self._request("PUT", f"/asks/{id}/", json_data=payload)
+        if not isinstance(result, dict):
+            raise RuntimeError("Vast.ai create instance returned a non-object response")
+        return result
+
+    def show_instances(self) -> list[dict[str, Any]]:
+        # Vast deprecated GET /api/v0/instances in favor of /api/v1/instances.
+        result = self._request("GET", "/instances", query_args={"owner": "me"}, api_version="v1")
+        rows = result.get("instances") if isinstance(result, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("Vast.ai instances response contained no instances list")
+        instances: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            extra_env = item.get("extra_env")
+            if isinstance(extra_env, list):
+                converted: dict[str, Any] = {}
+                for pair in extra_env:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        converted[str(pair[0])] = pair[1]
+                item["extra_env"] = converted
+            instances.append(item)
+        return instances
+
+    def destroy_instance(self, id: str | int | None = None) -> dict[str, Any]:
+        if id is None:
+            raise ValueError("Vast instance id is required")
+        result = self._request("DELETE", f"/instances/{id}/", json_data={})
+        return result if isinstance(result, dict) else {"result": result}
+
+
+def _vast_client() -> VastRestClient:
     key = vast_api_key()
     if not key:
         raise RuntimeError("VAST_API_KEY is not set")
-    return VastAI(api_key=key)
+    return VastRestClient(api_key=key)
 
 
-def _search_offer(client: Any, emit: Emit | None) -> int | str:
-    query = _env("HI3D_VAST_GPU_QUERY", "gpu_ram>=24 num_gpus=1 rentable=true verified=true")
-    _emit(emit, "step", "Searching Vast.ai offers", query)
+def _offer_dph_total(offer: Any) -> float:
+    value = offer.get("dph_total") if isinstance(offer, dict) else getattr(offer, "dph_total", None)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _gb10_offers(client: Any, query: dict[str, Any]) -> list[dict[str, Any]]:
     offers = client.search_offers(query=query)
     if isinstance(offers, dict):
         offers = offers.get("offers", offers.get("results", []))
-    if not isinstance(offers, list) or not offers:
-        raise RuntimeError(f"No Vast.ai offers matched query: {query}")
-    first = offers[0]
-    if isinstance(first, dict):
-        offer_id = first.get("id", first.get("offer_id"))
-    else:
-        offer_id = getattr(first, "id", None)
+    if not isinstance(offers, list):
+        raise RuntimeError("Vast.ai offer search returned no offers list")
+    return [
+        offer for offer in offers
+        if isinstance(offer, dict) and str(offer.get("gpu_name") or "").upper() == "GB10"
+    ]
+
+
+def _search_offer_details(
+    client: Any, emit: Emit | None
+) -> tuple[int | str, int | None]:
+    """Pick the cheapest GB10 offer and report the machine it lives on.
+
+    A Vast.ai volume is bound to one machine, so when ``HI3D_VAST_VOLUME_ID``
+    is configured the search is pinned to ``HI3D_VAST_VOLUME_MACHINE``.  If
+    that machine has no free GB10 slot, fall back to any machine (the caller
+    then skips the volume instead of failing the job).
+    """
+    extra_query = _env("HI3D_VAST_GPU_QUERY", "").strip()
+    detail = extra_query or "gpu_name=GB10 num_gpus=1 cheapest"
+    _emit(emit, "step", "Searching Vast.ai offers", detail)
+    base: dict[str, Any] = {
+        "verified": {"eq": True},
+        "external": {"eq": False},
+        "rentable": {"eq": True},
+        "rented": {"eq": False},
+    }
+    if extra_query:
+        try:
+            base = _parse_offer_query(extra_query, base)
+        except Exception:
+            # Ignore malformed operator query; hard GB10/cheapest constraints below still apply.
+            pass
+    # Hard constraint: only GB10, single-GPU, cheapest by total $/hr.
+    base["gpu_name"] = {"eq": "GB10"}
+    base["num_gpus"] = {"eq": 1}
+    base["order"] = [["dph_total", "asc"]]
+    base["type"] = "on-demand"
+    volume_machine = vast_volume_machine()
+    if volume_machine is not None:
+        base["machine_id"] = {"eq": volume_machine}
+        _emit(emit, "step", "Pinning GB10 offer to HF-cache volume machine", str(volume_machine))
+    gb10_offers = _gb10_offers(client, base)
+    if not gb10_offers and volume_machine is not None:
+        _emit(
+            emit,
+            "warn",
+            "No GB10 offer on the HF-cache volume machine; falling back without the volume",
+            f"machine={volume_machine}",
+        )
+        base.pop("machine_id", None)
+        gb10_offers = _gb10_offers(client, base)
+    if not gb10_offers:
+        raise RuntimeError("No Vast.ai GB10 offers matched the required constraints")
+    selected = min(gb10_offers, key=_offer_dph_total)
+    offer_id = selected.get("id", selected.get("offer_id"))
     if offer_id is None:
-        raise RuntimeError("Vast.ai offer missing id")
-    return offer_id
+        raise RuntimeError("Vast.ai GB10 offer missing id")
+    machine_id = selected.get("machine_id")
+    try:
+        machine_id = int(machine_id) if machine_id is not None else None
+    except (TypeError, ValueError):
+        machine_id = None
+    dph = selected.get("dph_total")
+    _emit(
+        emit,
+        "step",
+        "Selected Vast.ai GB10 offer",
+        f"id={offer_id} machine={machine_id} dph_total={dph}",
+    )
+    return offer_id, machine_id
+
+
+def _search_offer(client: Any, emit: Emit | None) -> int | str:
+    return _search_offer_details(client, emit)[0]
+
 
 
 def _instance_public_url(instance: dict[str, Any]) -> str | None:
@@ -206,32 +536,89 @@ def _find_instance(client: Any, instance_id: str | int) -> dict[str, Any] | None
     return None
 
 
+def _vast_env(env: str, port: int, ssh_port: int = 2222) -> dict[str, str]:
+    # The Vast REST API takes env as a dict: KEY=VALUE pairs plus port
+    # mappings whose key is the docker "-p HOST:CONTAINER" string. Operator
+    # HI3D_VAST_ENV still uses the docker CLI form ("-e K=V -p 80:80").
+    result: dict[str, str] = {}
+    tokens = env.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "-p" and i + 1 < len(tokens):
+            result[f"-p {tokens[i + 1]}"] = "1"
+            i += 2
+            continue
+        if token == "-e" and i + 1 < len(tokens):
+            key, _, value = tokens[i + 1].partition("=")
+            if key:
+                result[key] = value
+            i += 2
+            continue
+        i += 1
+    result.setdefault(f"-p {port}:{port}", "1")
+    if ssh_port:
+        # Expose SSH on the requested container port for direct access.
+        result.setdefault(f"-p {ssh_port}:{ssh_port}", "1")
+        # Also map container 22 to the same external port when possible via Vast's ssh flow;
+        # the explicit mapping above ensures the port is requested.
+        result.setdefault(f"-p 22:22", "1")
+    # Reduce fragmentation during post-diffusion decode/export on GPU workers.
+    result.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    return result
+
+
+def _default_onstart_cmd(ssh_port: int) -> str:
+    # Default: no onstart command. Custom onstart strings are passed through as-is via
+    # HI3D_VAST_ONSTART_CMD; Vast's args-runtype executes onstart as an executable
+    # token, so shell-script strings break container startup.
+    _ = ssh_port
+    return ""
+
+
 def _create_instance(client: Any, emit: Emit | None) -> VastState:
     image = vast_image()
     if not image:
         raise RuntimeError("HI3D_VAST_IMAGE is not set")
-    offer_id = _search_offer(client, emit)
+    offer_id, machine_id = _search_offer_details(client, emit)
     disk = float(_int_env("HI3D_VAST_DISK_GB", 80))
     port = _int_env("HI3D_VAST_PORT", 8080)
+    ssh_port = _int_env("HI3D_VAST_SSH_PORT", 2222)
     env = _env("HI3D_VAST_ENV", "")
-    onstart = _env("HI3D_VAST_ONSTART_CMD", "")
+    onstart = _env("HI3D_VAST_ONSTART_CMD", "") or _default_onstart_cmd(ssh_port)
     label = _env("HI3D_VAST_LABEL", "modefy-hi3d")
     args: dict[str, Any] = {
         "id": offer_id,
         "image": image,
         "disk": disk,
         "label": label,
-        "env": env,
+        "env": _vast_env(env, port, ssh_port=ssh_port),
         "onstart_cmd": onstart,
-        "docker_create_options": f"-p {port}:{port}",
+        "runtype": "args",
     }
+    volume_id = vast_volume_id()
+    volume_machine = vast_volume_machine()
+    if volume_id is not None and (volume_machine is None or machine_id == volume_machine):
+        args["volume_info"] = {
+            "create_new": False,
+            "volume_id": volume_id,
+            "mount_path": vast_volume_path(),
+        }
+        _emit(
+            emit,
+            "step",
+            "Attaching persistent HF cache volume",
+            f"volume={volume_id} machine={machine_id} path={vast_volume_path()}",
+        )
+    elif volume_id is not None:
+        _emit(
+            emit,
+            "warn",
+            "Skipping HF cache volume: instance is on another machine",
+            f"volume_machine={volume_machine} instance_machine={machine_id}",
+        )
     _emit(emit, "step", "Creating Vast.ai instance", f"offer={offer_id} image={image}")
-    created = None
-    try:
-        created = client.create_instance(**args)
-    except TypeError:
-        # SDK signature varies across versions; retry with minimal args.
-        created = client.create_instance(id=offer_id, image=image, disk=disk)
+    created = client.create_instance(**args)
     if isinstance(created, dict):
         instance_id = created.get("new_contract", created.get("id", created.get("instance_id")))
     else:

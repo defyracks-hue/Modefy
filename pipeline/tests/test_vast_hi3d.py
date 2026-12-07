@@ -18,10 +18,13 @@ class FakeVast:
         self.instances = []
         self.created = []
         self.destroyed = []
+        self.searches = []
         self._next_id = 100
+        self.offers = [{"id": 55, "gpu_name": "GB10", "dph_total": 0.31}]
 
     def search_offers(self, query=None):
-        return [{"id": 55, "gpu_name": "A100"}]
+        self.searches.append(query)
+        return list(self.offers)
 
     def create_instance(self, **kwargs):
         self.created.append(kwargs)
@@ -127,9 +130,229 @@ def test_ensure_ready_creates_instance(monkeypatch):
     url = vast_hi3d.ensure_ready()
     assert url == "http://203.0.113.10:18080"
     assert len(fake.created) == 1
+    created = fake.created[0]
+    assert created["env"]["-p 8080:8080"] == "1"
+    assert created["env"]["-p 2222:2222"] == "1"
+    assert created["env"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert "HI3D_SEQUENTIAL_CPU_OFFLOAD" not in created["env"]
+    assert created["runtype"] == "args"
+    assert "docker_create_options" not in created
+    # Default onstart is empty: Vast args-runtype execs onstart as an executable token,
+    # so shell-script strings break container startup.
+    assert created.get("onstart_cmd") == ""
     state = vast_hi3d.load_state()
     assert state.in_use is True
     assert state.instance_id == 100
+    # Hard constraint: must rent cheapest GB10 only.
+    query = fake.searches[0]
+    assert query["gpu_name"] == {"eq": "GB10"}
+    assert query["num_gpus"] == {"eq": 1}
+    assert query["order"] == [["dph_total", "asc"]]
+    assert query["type"] == "on-demand"
+
+
+def test_vast_env_parses_operator_docker_form():
+    env = vast_hi3d._vast_env("-e FOO=bar -p 9000:9000", 8080)
+    assert env["FOO"] == "bar"
+    assert env["-p 9000:9000"] == "1"
+    assert env["-p 8080:8080"] == "1"
+    assert env["-p 2222:2222"] == "1"
+    assert env["-p 22:22"] == "1"
+
+
+def test_vast_env_allows_custom_ssh_port():
+    env = vast_hi3d._vast_env("", 8080, ssh_port=2222)
+    assert env["-p 2222:2222"] == "1"
+
+
+def test_parse_offer_query_applies_defaults_aliases_and_multipliers():
+    parsed = vast_hi3d._parse_offer_query(
+        "gpu_ram>=24 num_gpus=1 rentable=true verified=true dph<2.5",
+        {
+            "verified": {"eq": True},
+            "external": {"eq": False},
+            "rentable": {"eq": True},
+            "rented": {"eq": False},
+        },
+    )
+    assert parsed == {
+        "verified": {"eq": True},
+        "external": {"eq": False},
+        "rentable": {"eq": True},
+        "rented": {"eq": False},
+        "gpu_ram": {"gte": 24000.0},
+        "num_gpus": {"eq": "1"},
+        "dph_total": {"lt": "2.5"},
+    }
+
+
+def test_vast_rest_client_constructs_without_network(monkeypatch):
+    monkeypatch.setenv("VAST_API_KEY", "test-key")
+    client = vast_hi3d._vast_client()
+    assert isinstance(client, vast_hi3d.VastRestClient)
+    assert client.base_url.endswith("/api/v0")
+    assert callable(client.search_offers)
+    assert callable(client.create_instance)
+    assert callable(client.show_instances)
+    assert callable(client.destroy_instance)
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._raw
+
+
+def test_vast_rest_client_uses_expected_endpoints_and_payloads(monkeypatch):
+    requests_seen = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        requests_seen.append((request.method, request.full_url, request.headers, body, timeout))
+        if request.method == "POST" and "/bundles/" in request.full_url:
+            payload = {"offers": [{"id": 55}, {"id": 56}]}
+        elif request.method == "PUT" and "/asks/55/" in request.full_url:
+            payload = {"success": True, "new_contract": 100}
+        elif request.method == "GET" and "/instances?" in request.full_url:
+            payload = {
+                "instances": [
+                    {
+                        "id": 100,
+                        "actual_status": "running",
+                        "extra_env": [["TOKEN", "x"]],
+                    }
+                ]
+            }
+        elif request.method == "DELETE" and "/instances/100/" in request.full_url:
+            payload = {"success": True}
+        else:
+            raise AssertionError(f"unexpected request {request.method} {request.full_url}")
+        return _FakeHttpResponse(payload)
+
+    monkeypatch.setattr(vast_hi3d.urllib.request, "urlopen", fake_urlopen)
+    client = vast_hi3d.VastRestClient(api_key="secret-test-key")
+
+    offers = client.search_offers(query="gpu_ram>=24 num_gpus=1 rentable=true verified=true")
+    created = client.create_instance(
+        id=55,
+        image="repo/hi3d:latest",
+        disk=80.0,
+        label="modefy-hi3d",
+        env={"-p 8080:8080": "1"},
+        onstart_cmd="",
+        runtype="args",
+    )
+    instances = client.show_instances()
+    destroyed = client.destroy_instance(id=100)
+
+    assert offers == [{"id": 55}, {"id": 56}]
+    assert created == {"success": True, "new_contract": 100}
+    assert instances == [
+        {
+            "id": 100,
+            "actual_status": "running",
+            "extra_env": {"TOKEN": "x"},
+        }
+    ]
+    assert destroyed == {"success": True}
+
+    search_method, search_url, search_headers, search_body, _timeout = requests_seen[0]
+    assert search_method == "POST"
+    assert search_url.startswith("https://console.vast.ai/api/v0/bundles/?")
+    assert search_headers["Authorization"] == "Bearer secret-test-key"
+    assert search_body["gpu_ram"] == {"gte": 24000.0}
+    assert search_body["num_gpus"] == {"eq": "1"}
+    assert search_body["verified"] == {"eq": True}
+    assert search_body["external"] == {"eq": False}
+    assert search_body["rentable"] == {"eq": True}
+    assert search_body["rented"] == {"eq": False}
+    assert search_body["type"] == "on-demand"
+    assert search_body["allocated_storage"] == 5.0
+    assert search_body["order"] == [["score", "desc"]]
+
+    create_method, create_url, _headers, create_body, _timeout = requests_seen[1]
+    assert create_method == "PUT"
+    assert "/api/v0/asks/55/?" in create_url
+    assert create_body["client_id"] == "me"
+    assert create_body["image"] == "repo/hi3d:latest"
+    assert create_body["disk"] == 80.0
+    assert create_body["label"] == "modefy-hi3d"
+    assert create_body["env"] == {"-p 8080:8080": "1"}
+    assert create_body["onstart"] == ""
+    assert create_body["runtype"] == "args"
+
+    list_method, list_url, _headers, _body, _timeout = requests_seen[2]
+    assert list_method == "GET"
+    assert "/api/v1/instances?" in list_url
+    assert "owner=me" in list_url
+
+    destroy_method, destroy_url, _headers, destroy_body, _timeout = requests_seen[3]
+    assert destroy_method == "DELETE"
+    assert "/api/v0/instances/100/?" in destroy_url
+    assert destroy_body == {}
+
+
+def test_search_offers_picks_cheapest_gb10(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 3, "gpu_name": "GB10", "dph_total": 0.40},
+        {"id": 2, "gpu_name": "GB10", "dph_total": 0.31},
+        {"id": 9, "gpu_name": "A100", "dph_total": 0.10},
+        {"id": 1, "gpu_name": "GB10", "dph_total": 0.35},
+    ]
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    offer_id = vast_hi3d._search_offer(fake, emit=None)
+    assert offer_id == 2
+    query = fake.searches[0]
+    assert query["gpu_name"] == {"eq": "GB10"}
+    assert query["num_gpus"] == {"eq": 1}
+    assert query["order"] == [["dph_total", "asc"]]
+
+
+def test_search_offers_rejects_non_gb10_results(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [{"id": 9, "gpu_name": "A100", "dph_total": 0.10}]
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    with pytest.raises(RuntimeError, match="No Vast.ai GB10 offers matched"):
+        vast_hi3d._search_offer(fake, emit=None)
+
+
+def test_search_offers_keeps_extra_query_constraints_but_forces_gb10(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [{"id": 7, "gpu_name": "GB10", "dph_total": 0.29}]
+    monkeypatch.setenv("HI3D_VAST_GPU_QUERY", "geolocation in [US,CA] gpu_name=RTX_4090 num_gpus=4")
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    offer_id = vast_hi3d._search_offer(fake, emit=None)
+    assert offer_id == 7
+    query = fake.searches[0]
+    assert query["gpu_name"] == {"eq": "GB10"}
+    assert query["num_gpus"] == {"eq": 1}
+    assert query["order"] == [["dph_total", "asc"]]
+    assert query["geolocation"] == {"in": ["US", "CA"]}
+
+
+def test_search_offers_allows_explicit_order_override_in_payload(monkeypatch):
+    requests_seen = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        requests_seen.append((request.method, request.full_url, body))
+        return _FakeHttpResponse({"offers": []})
+
+    monkeypatch.setattr(vast_hi3d.urllib.request, "urlopen", fake_urlopen)
+    client = vast_hi3d.VastRestClient(api_key="secret-test-key")
+    client.search_offers({"gpu_name": {"eq": "GB10"}, "order": [["dph_total", "asc"]]})
+    _method, _url, body = requests_seen[0]
+    assert body["order"] == [["dph_total", "asc"]]
+    assert body["gpu_name"] == {"eq": "GB10"}
 
 
 def test_ensure_ready_reuses_reachable_instance(monkeypatch):
