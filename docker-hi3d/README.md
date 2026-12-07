@@ -8,6 +8,47 @@ Docker image that runs Hi3D refinement on a CUDA GPU and exposes the Modefy Hi3D
 - Hunyuan3D-2 mini turbo coarse stage for image -> coarse mesh -> refined GLB
 - HTTP API on `HI3D_PORT` (default `8080`)
 
+## Baked models
+
+`bake_weights.py` fetches every model the server loads at build time, so a newly
+rented instance starts working on its first job instead of downloading ~15 GB with
+the GPU idle. Nothing is fetched from Hugging Face at runtime.
+
+| Source | Path in image | Size | Loaded by |
+| --- | --- | --- | --- |
+| `hi3d-official/Hi3Dv1.0` (8 allowlisted files) | `/opt/hi3d-models/Hi3Dv1.0` | 7.7 GB | `HI3D_MODEL`, a local dir |
+| `tencent/Hunyuan3D-2mini` `hunyuan3d-dit-v2-mini-turbo` | `/root/.cache/hy3dgen/tencent/Hunyuan3D-2mini/hunyuan3d-dit-v2-mini-turbo` | 3.8 GB | `hy3dgen` `smart_load_model` (`$HY3DGEN_MODELS`) |
+| `facebook/dinov2-large` | `/root/.cache/hy3dgen/local/facebook/dinov2-large` | 1.2 GB | `HI3D_DINO_MODEL` |
+| `openai/clip-vit-large-patch14` | `/root/.cache/hy3dgen/local/openai/clip-vit-large-patch14` | 1.7 GB | `HI3D_CLIP_MODEL` |
+| rembg `u2net.onnx` | `/opt/u2net-models/u2net.onnx` | 0.2 GB | `U2NET_HOME` |
+
+Two constraints shape the layout. SPARC3D's loader rejects any file it does not
+allowlist and any symlink under its root, so `Hi3Dv1.0` is stored flat outside the
+Hugging Face cache. And `/root/.cache/huggingface` is a `VOLUME` that Vast mounts
+a volume over, so every baked file is written to its final path directly (never a
+symlink into the cache) and kept outside `HF_HOME`. `bake_weights.py` records the
+commit and sha256 of each file in `bake-manifest.json`, so the bake can be
+re-checked with no network access:
+
+```bash
+docker run --rm <image> python3 /app/bake_weights.py --verify
+```
+
+## Triton cache
+
+The GB10 (sm_121) JIT-compiles SPARC3D's Triton voxelizer on first use; a cold or
+broken compile made jobs log "coarse done" and never start refinement. Now:
+
+- `entrypoint.sh` sets `TRITON_CACHE_DIR` under the data volume
+  (default `/data/hi3d-jobs/triton-cache`), symlinks `/root/.triton/cache` to it,
+  and runs `warm_triton.py` once at startup so the kernels are compiled before any
+  job (`HI3D_WARM_TRITON=0` skips it). The cache survives the container, so later
+  instances on the same disk reuse it.
+- `server.py` sets the same default defensively, so the cache is persisted even
+  when the server is started without the entrypoint.
+- `remote_start_hi3d.sh` does the same for Vast ai-dock/supervisor deployments
+  (`/workspace/.triton_cache`), which start `server.py` directly.
+
 ## Prebuilt images (GHCR)
 
 Two workflows build this directory and push to `ghcr.io/defyracks-hue/modefy-hi3d`:
@@ -17,8 +58,9 @@ Two workflows build this directory and push to `ghcr.io/defyracks-hue/modefy-hi3
 | `.github/workflows/hi3d-image.yml` | `linux/amd64` | `latest`, `cu124`, `sha-<short>` | Ampere (8.0) and newer, CUDA 12.4 |
 | `.github/workflows/hi3d-image-arm64.yml` | `linux/arm64` | `arm64`, `gb10`, `sha-<short>-arm64` | NVIDIA GB10 (sm_121), CUDA 13 |
 
-The amd64 image is ~15 GB. The arm64 image is smaller because it compiles no CUDA
-extensions and uses the PyPI CUDA 13 aarch64 PyTorch wheel.
+The amd64 image is ~15 GB plus ~15 GB of baked models. The arm64 image is smaller
+because it compiles no CUDA extensions and uses the PyPI CUDA 13 aarch64 PyTorch
+wheel.
 
 Trigger either from **Actions â†’ Run workflow**, or from a notebook with a `repo` +
 `workflow` token:
@@ -106,7 +148,9 @@ docker run --gpus all -p 8080:8080 \
   modefy-hi3d:latest
 ```
 
-The first request downloads model weights from Hugging Face unless they are already present in the mounted HF cache.
+Every model is in the image; the first request downloads nothing from Hugging
+Face. Mount a volume at `/data/hi3d-jobs` if you want the Triton cache and job
+logs to outlive the container.
 
 ## API
 
@@ -119,19 +163,24 @@ Implements the contract in `../docs/hi3d-api.md`:
 
 ## Environment
 
-- `HI3D_MODEL` default `hi3d-official/Hi3Dv1.0`
+- `HI3D_MODEL` default `/opt/hi3d-models/Hi3Dv1.0` (baked local directory)
+- `HI3D_DINO_MODEL` / `HI3D_CLIP_MODEL` baked encoder directories (empty = download from the Hub)
 - `HI3D_COARSE_MODEL` default `tencent/Hunyuan3D-2mini`
 - `HI3D_COARSE_SUBFOLDER` default `hunyuan3d-dit-v2-mini-turbo`
 - `HI3D_DEVICE` default `cuda`
 - `HI3D_PORT` default `8080`
 - `HI3D_DATA_DIR` default `/data/hi3d-jobs`
 - `HI3D_REMOVE_BACKGROUND=1` removes image background before generation
+- `HY3DGEN_MODELS` default `/root/.cache/hy3dgen` (baked coarse weights live here)
+- `U2NET_HOME` default `/opt/u2net-models` (baked rembg model)
+- `TRITON_CACHE_DIR` default `/data/hi3d-jobs/triton-cache` (persisted JIT cache)
+- `HI3D_WARM_TRITON=0` skips the startup voxelizer warmup
 - `HI3D_LOCAL_FILES_ONLY=1` disables HF network fetches
 - `HI3D_SEQUENTIAL_CPU_OFFLOAD=1` reduces VRAM at cost of speed
 
 ## Vast.ai
 
-Run this image as a Vast.ai on-demand instance. Modefy's `pipeline/vast_hi3d.py` can create/reuse/destroy instances through the `vastai` Python SDK. Configure:
+Run this image as a Vast.ai on-demand instance. Modefy's `pipeline/vast_hi3d.py` can create/reuse/destroy instances through the Vast.ai REST API (stdlib client; no `vastai` package needed). Configure:
 
 - `VAST_API_KEY`
 - `HI3D_VAST_IMAGE` (this image, pushed to a registry reachable by Vast)
@@ -157,7 +206,7 @@ run the arm64 image. To keep an amd64 pool apart from GB10 machines, add
 `compute_cap<=900` to the amd64 query.
 
 Vast bills disk for as long as an instance exists, **including stopped instances**.
-Modefy destroys idle instances, so no volume or snapshot is left behind; do not add
-`HI3D_VAST_*` volume settings for this image. The Hugging Face cache volume in the
-`docker run` line only helps while one instance is alive (the first job downloads
-several GB of Hi3D and Hunyuan3D-2 mini weights).
+Modefy destroys idle instances, so no instance disk or snapshot is left behind. Every model
+is baked into this image, so a Hugging Face cache volume buys nothing here; leave the
+`HI3D_VAST_VOLUME_*` settings unset. They are optional and a deleted volume no longer breaks
+the rental (Modefy rents without it), but there is nothing left to cache.

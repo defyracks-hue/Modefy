@@ -27,11 +27,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_HOST=0.0.0.0 \
     HI3D_PORT=8080 \
     HI3D_DATA_DIR=/data/hi3d-jobs \
-    HI3D_MODEL=hi3d-official/Hi3Dv1.0 \
     HI3D_COARSE_MODEL=tencent/Hunyuan3D-2mini \
     HI3D_COARSE_SUBFOLDER=hunyuan3d-dit-v2-mini-turbo \
     HI3D_DEVICE=cuda \
-    HI3D_REMOVE_BACKGROUND=1
+    HI3D_REMOVE_BACKGROUND=1 \
+    HY3DGEN_MODELS=/root/.cache/hy3dgen \
+    U2NET_HOME=/opt/u2net-models \
+    TRITON_CACHE_DIR=/data/hi3d-jobs/triton-cache \
+    HI3D_MODEL=/opt/hi3d-models/Hi3Dv1.0 \
+    HI3D_DINO_MODEL=/root/.cache/hy3dgen/local/facebook/dinov2-large \
+    HI3D_CLIP_MODEL=/root/.cache/hy3dgen/local/openai/clip-vit-large-patch14
 
 # GL/X libs for pymeshlab's Qt plugins.  Its aarch64 wheel bundles Qt and the
 # mesh libraries but not harfbuzz/freetype/fontconfig/OpenGL, so the meshing and
@@ -92,16 +97,25 @@ RUN pip install \
         tqdm==4.67.1 \
         pyyaml==6.0.2
 
+# Every model the server loads is baked here so a rented instance is not idle
+# downloading ~15 GB on its first job: SPARC3D refinement, the coarse DiT, the
+# DINOv2/CLIP conditioners and rembg's u2net. The ENV above points the server at
+# the baked local paths.
+COPY bake_weights.py /app/bake_weights.py
+RUN python3 /app/bake_weights.py
+
 WORKDIR /app
 COPY server.py /app/server.py
 COPY entrypoint.sh /app/entrypoint.sh
+COPY warm_triton.py /app/warm_triton.py
+COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh
 COPY arm64_smoke_test.py /app/arm64_smoke_test.py
-RUN chmod +x /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh
 
 # Fail the build (before the push) if the aarch64 stack is incomplete or the
 # compatibility layers drift.  The checks are CPU-only; GPU kernels are exercised
 # by the first real job.
-RUN python3 /app/arm64_smoke_test.py
+RUN python3 /app/arm64_smoke_test.py && python3 /app/bake_weights.py --verify
 
 EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
