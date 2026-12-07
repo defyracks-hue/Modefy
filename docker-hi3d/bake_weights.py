@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Bake every model the Hi3D container loads at runtime into the image.
+
+Without this the first job on a freshly rented GPU instance spends several
+minutes downloading ~13 GB with the GPU idle. Four separate sources are fetched
+by three different libraries:
+
+* ``hi3d-official/Hi3Dv1.0`` - SPARC3D refinement, via ``sparc3d``'s loader,
+  which accepts a local directory and rejects any symlink it did not expect.
+* ``tencent/Hunyuan3D-2mini`` subfolder ``hunyuan3d-dit-v2-mini-turbo`` - the
+  coarse DiT, via ``hy3dgen``'s ``smart_load_model``, which joins
+  ``$HY3DGEN_MODELS/<repo>/<subfolder>``.
+* ``facebook/dinov2-large`` and ``openai/clip-vit-large-patch14`` - the image
+  conditioner, a separate download ``sparc3d`` does itself.
+* ``u2net.onnx`` - background removal, via ``rembg``/``pooch`` into
+  ``$U2NET_HOME``.
+
+Files are streamed straight to their destination and checked against the sha256
+Hugging Face publishes, never through ``hf_hub_download``: its ``local_dir``
+mode writes a symlink into ``~/.cache/huggingface/hub``, and that directory is
+a VOLUME in the Dockerfiles, so a mounted volume would hide the blobs and leave
+a dangling link. The commit and digests are recorded in ``bake-manifest.json``
+so ``--verify`` runs with no network access.
+
+Usage::
+
+    python3 bake_weights.py            # download and verify (build time)
+    python3 bake_weights.py --verify   # verify an existing bake only
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SPARC3D_ID = os.environ.get("BAKE_SPARC3D_MODEL", "hi3d-official/Hi3Dv1.0")
+COARSE_ID = os.environ.get("BAKE_COARSE_MODEL", "tencent/Hunyuan3D-2mini")
+COARSE_SUBFOLDER = os.environ.get("BAKE_COARSE_SUBFOLDER", "hunyuan3d-dit-v2-mini-turbo")
+DINO_ID = os.environ.get("BAKE_DINO_MODEL", "facebook/dinov2-large")
+CLIP_ID = os.environ.get("BAKE_CLIP_MODEL", "openai/clip-vit-large-patch14")
+HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+
+ROOT = Path(
+    os.environ.get("BAKE_ROOT") or os.environ.get("HY3DGEN_MODELS") or "/root/.cache/hy3dgen"
+)
+SPARC3D_DIR = Path(os.environ.get("BAKE_SPARC3D_DIR", "/opt/hi3d-models/Hi3Dv1.0"))
+U2NET_HOME = Path(os.environ.get("U2NET_HOME", "/opt/u2net-models"))
+
+# The exact allowlist sparc3d.pipelines.loader._REQUIRED_FILES validates; it also
+# rejects any other file and every symlink under the root.
+SPARC3D_FILES = (
+    "model_index.json",
+    "scheduler/scheduler_config.json",
+    "vae/config.json",
+    "vae/model.safetensors",
+    "transformer_512/config.json",
+    "transformer_512/model.safetensors",
+    "transformer_1024/config.json",
+    "transformer_1024/model.safetensors",
+)
+# transformers builds these three from config.json alone; rembg needs only u2net.onnx.
+ENCODER_FILES = ("config.json", "model.safetensors", "preprocessor_config.json")
+U2NET_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"
+# The .ckpt is never opened: from_pretrained defaults to use_safetensors=True,
+# variant="fp16".
+COARSE_FILES = ("config.yaml", "model.fp16.safetensors")
+MANIFEST = "bake-manifest.json"
+
+
+def coarse_dir() -> Path:
+    return ROOT / COARSE_ID / COARSE_SUBFOLDER
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _release(repo_id: str) -> tuple[dict[str, tuple[int, str | None]], str]:
+    from huggingface_hub import HfApi
+
+    info = HfApi(endpoint=HF_ENDPOINT).model_info(repo_id, files_metadata=True)
+    published: dict[str, tuple[int, str | None]] = {}
+    for entry in info.siblings or []:
+        lfs = entry.lfs or {}
+        digest = lfs.get("sha256") if isinstance(lfs, dict) else None
+        published[entry.rfilename] = (int(lfs.get("size") or entry.size or 0), digest)
+    return published, info.sha
+
+
+def _fetch(url: str, target: Path, size: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".partial")
+    print(f"fetching {url} ({'?' if size is None else f'{size / 1e9:.2f} GB'})", flush=True)
+    request = urllib.request.Request(url, headers={"User-Agent": "modefy-hi3d-bake"})
+    with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as handle:
+        shutil.copyfileobj(response, handle, 8 << 20)
+    if size is not None and partial.stat().st_size != size:
+        raise SystemExit(f"{partial} is {partial.stat().st_size} bytes, expected {size}")
+    partial.replace(target)
+
+
+def _bake_hf_repo(
+    repo_id: str,
+    base: Path,
+    wanted: tuple[str, ...],
+    recorded: dict[str, Any],
+) -> str:
+    published, revision = _release(repo_id)
+    entry: dict[str, Any] = {"repo": repo_id, "revision": revision, "files": {}}
+    for name in wanted:
+        if name not in published:
+            raise SystemExit(f"{repo_id} no longer ships {name}")
+        size, digest = published[name]
+        target = base / name
+        url = f"{HF_ENDPOINT}/{repo_id}/resolve/{revision}/{name}"
+        _fetch(url, target, size)
+        actual = _sha256(target)
+        if digest is not None and actual != digest:
+            raise SystemExit(f"{target} does not match the sha256 published for {repo_id}/{name}")
+        entry["files"][name] = [size, digest or actual]
+    recorded[repo_id] = entry
+    return revision
+
+
+def _bake_sparc3d(recorded: dict[str, Any]) -> None:
+    published, revision = _release(SPARC3D_ID)
+    entry: dict[str, Any] = {"repo": SPARC3D_ID, "revision": revision, "files": {}}
+    for name in SPARC3D_FILES:
+        if name not in published:
+            raise SystemExit(f"{SPARC3D_ID} no longer ships {name}")
+        size, digest = published[name]
+        target = SPARC3D_DIR / name
+        _fetch(f"{HF_ENDPOINT}/{SPARC3D_ID}/resolve/{revision}/{name}", target, size)
+        actual = _sha256(target)
+        if digest is not None and actual != digest:
+            raise SystemExit(f"{target} does not match the sha256 published for {name}")
+        entry["files"][name] = [size, digest or actual]
+    recorded[SPARC3D_ID] = entry
+
+
+def _bake_u2net(recorded: dict[str, Any]) -> None:
+    target = U2NET_HOME / "u2net.onnx"
+    _fetch(U2NET_URL, target)
+    recorded["rembg/u2net.onnx"] = {
+        "url": U2NET_URL,
+        "files": {"u2net.onnx": [target.stat().st_size, _sha256(target)]},
+    }
+
+
+def download() -> None:
+    recorded: dict[str, Any] = {}
+    _bake_sparc3d(recorded)
+    _bake_hf_repo(COARSE_ID, coarse_dir().parent, tuple(f"{COARSE_SUBFOLDER}/{n}" for n in COARSE_FILES), recorded)
+    _bake_hf_repo(DINO_ID, ROOT / "local" / DINO_ID, ENCODER_FILES, recorded)
+    _bake_hf_repo(CLIP_ID, ROOT / "local" / CLIP_ID, ENCODER_FILES, recorded)
+    _bake_u2net(recorded)
+    (ROOT / MANIFEST).write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
+
+
+def verify() -> None:
+    manifest_path = ROOT / MANIFEST
+    if not manifest_path.is_file():
+        raise SystemExit(f"no {manifest_path}; run the bake first")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    roots = {
+        SPARC3D_ID: SPARC3D_DIR,
+        COARSE_ID: coarse_dir().parent,
+        DINO_ID: ROOT / "local" / DINO_ID,
+        CLIP_ID: ROOT / "local" / CLIP_ID,
+        "rembg/u2net.onnx": U2NET_HOME,
+    }
+    total = 0
+    for repo, entry in manifest.items():
+        base = roots.get(repo)
+        if base is None:
+            raise SystemExit(f"manifest names an unknown source {repo!r}")
+        for name, (size, digest) in entry["files"].items():
+            path = base / name
+            if path.is_symlink():
+                raise SystemExit(f"{path} is a symlink; the bake must store real files")
+            if not path.is_file():
+                raise SystemExit(f"baked file missing: {path}")
+            if path.stat().st_size != size:
+                raise SystemExit(f"{path} is {path.stat().st_size} bytes, expected {size}")
+            if _sha256(path) != digest:
+                raise SystemExit(f"{path} does not match the sha256 recorded for {repo}")
+            total += size
+        print(f"  {repo}@{entry.get('revision', 'pinned')[:7]} {len(entry['files'])} files ok")
+
+    index = json.loads((SPARC3D_DIR / "model_index.json").read_text(encoding="utf-8"))
+    if index.get("_class_name") != "Sparc3DPipeline":
+        raise SystemExit(f"{SPARC3D_DIR}/model_index.json is not a Sparc3DPipeline")
+    for stale in SPARC3D_DIR.rglob("*"):
+        if stale.is_symlink() or (stale.is_file() and stale.suffix == ".ckpt"):
+            raise SystemExit(f"sparc3d rejects {stale}: unexpected symlink or unsafe checkpoint")
+    print(f"baked {total / 1e9:.2f} GB -> {SPARC3D_DIR}, {ROOT}, {U2NET_HOME}")
+
+
+def main() -> None:
+    if "--verify" not in sys.argv[1:]:
+        download()
+    verify()
+
+
+if __name__ == "__main__":
+    main()

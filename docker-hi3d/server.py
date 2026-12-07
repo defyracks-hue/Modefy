@@ -18,10 +18,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+DATA_DIR = Path(os.environ.get("HI3D_DATA_DIR", "/data/hi3d-jobs"))
+# Triton keeps its JIT-compiled kernels here. Defaulting it under the data volume
+# makes the cache outlive the container and keeps the GB10/sm_121 voxelizer from
+# recompiling (or failing to compile) on every fresh instance.
+os.environ.setdefault("TRITON_CACHE_DIR", str(DATA_DIR / "triton-cache"))
+
 HOST = os.environ.get("HI3D_HOST", "0.0.0.0")
 PORT = int(os.environ.get("HI3D_PORT", "8080"))
-DATA_DIR = Path(os.environ.get("HI3D_DATA_DIR", "/data/hi3d-jobs"))
 MODEL_ID = os.environ.get("HI3D_MODEL", "hi3d-official/Hi3Dv1.0")
+DINO_MODEL_ID = os.environ.get("HI3D_DINO_MODEL", "")
+CLIP_MODEL_ID = os.environ.get("HI3D_CLIP_MODEL", "")
 COARSE_MODEL = os.environ.get("HI3D_COARSE_MODEL", "tencent/Hunyuan3D-2mini")
 COARSE_SUBFOLDER = os.environ.get("HI3D_COARSE_SUBFOLDER", "hunyuan3d-dit-v2-mini-turbo")
 DEVICE = os.environ.get("HI3D_DEVICE", "cuda")
@@ -217,6 +224,8 @@ def _prepare_model_cache() -> None:
     while a warm cache passed. Fetching the snapshot here first and hardening the
     links before handing over keeps both cases working.
     """
+    if Path(MODEL_ID).is_dir():
+        return
     _harden_hf_snapshot(MODEL_ID)
     try:
         from huggingface_hub import snapshot_download
@@ -237,10 +246,14 @@ def _load_pipeline():
         from sparc3d import Sparc3DPipeline
 
         _prepare_model_cache()
-        _pipeline = Sparc3DPipeline.from_pretrained(
-            MODEL_ID,
-            local_files_only=LOCAL_FILES_ONLY,
-        )
+        kwargs: dict[str, Any] = {"local_files_only": LOCAL_FILES_ONLY}
+        # A baked local directory makes sparc3d skip the Hub entirely instead of
+        # downloading the same weights on the first job.
+        if DINO_MODEL_ID:
+            kwargs["dino_model_id"] = DINO_MODEL_ID
+        if CLIP_MODEL_ID:
+            kwargs["clip_model_id"] = CLIP_MODEL_ID
+        _pipeline = Sparc3DPipeline.from_pretrained(MODEL_ID, **kwargs)
         if _resolve_offload():
             _log("pipeline: sequential CPU offload ENABLED (slow path: VAE decode runs on CPU)")
             _pipeline.enable_sequential_cpu_offload(DEVICE)

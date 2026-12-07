@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mkdir -p "${HI3D_DATA_DIR:-/data/hi3d-jobs}"
+DATA_DIR="${HI3D_DATA_DIR:-/data/hi3d-jobs}"
+mkdir -p "${DATA_DIR}"
 mkdir -p "${HF_HOME:-/root/.cache/huggingface}"
+
+# Persist the Triton JIT cache on the data volume (when it is one) and expose it
+# at the default location too, so a cache written either way is the same store.
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${DATA_DIR}/triton-cache}"
+mkdir -p "${TRITON_CACHE_DIR}"
+mkdir -p /root/.triton
+if [ ! -L /root/.triton/cache ] && [ ! -e /root/.triton/cache ]; then
+  ln -s "${TRITON_CACHE_DIR}" /root/.triton/cache
+fi
+if [ -w "${TRITON_CACHE_DIR}" ]; then
+  echo "[entrypoint] TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+else
+  echo "[entrypoint] WARN: ${TRITON_CACHE_DIR} is not writable; Triton will recompile per container"
+fi
 
 # Optional SSH access (useful on Vast.ai). Starts sshd if installed.
 if command -v sshd >/dev/null 2>&1; then
@@ -31,6 +46,10 @@ if command -v sshd >/dev/null 2>&1; then
   ssh-keygen -A >/dev/null 2>&1 || true
   /usr/sbin/sshd || service ssh start || true
   echo "[entrypoint] sshd started (port 22)"
+fi
+
+if [ "${HI3D_WARM_TRITON:-1}" != "0" ] && [ -f /app/warm_triton.py ]; then
+  python3 /app/warm_triton.py || echo "[entrypoint] Triton warmup skipped"
 fi
 
 exec "$@"
