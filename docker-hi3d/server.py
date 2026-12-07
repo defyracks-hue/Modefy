@@ -27,6 +27,39 @@ DEVICE = os.environ.get("HI3D_DEVICE", "cuda")
 REMOVE_BG = os.environ.get("HI3D_REMOVE_BACKGROUND", "1").lower() not in {"0", "false", "no"}
 LOCAL_FILES_ONLY = os.environ.get("HI3D_LOCAL_FILES_ONLY", "0").lower() in {"1", "true", "yes"}
 SEQUENTIAL_OFFLOAD = os.environ.get("HI3D_SEQUENTIAL_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}
+FORCE_OFFLOAD = os.environ.get("HI3D_FORCE_SEQUENTIAL_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}
+
+
+def _log(message: str) -> None:
+    print(f"[hi3d-api] {message}", flush=True)
+
+
+def _resolve_offload() -> bool:
+    """Decide whether to install Accelerate sequential CPU offload.
+
+    ``accelerate.cpu_offload`` hooks ``module.forward`` only; SPARC3D calls
+    ``self.vae.decode(...)`` directly, so with offload enabled the VAE and the
+    pure-PyTorch spconv shim silently run on the CPU (one core, GPU idle).  On a
+    unified-memory GPU such as the NVIDIA GB10 the offload saves no memory at
+    all, so a platform-supplied ``HI3D_SEQUENTIAL_CPU_OFFLOAD=1`` is ignored
+    unless ``HI3D_FORCE_SEQUENTIAL_CPU_OFFLOAD=1`` is set.
+    """
+    if not SEQUENTIAL_OFFLOAD or FORCE_OFFLOAD:
+        return SEQUENTIAL_OFFLOAD
+    try:
+        import torch
+
+        if torch.cuda.is_available() and DEVICE.startswith("cuda"):
+            name = torch.cuda.get_device_name(0)
+            if "GB10" in name or "Grace" in name:
+                _log(
+                    f"ignoring HI3D_SEQUENTIAL_CPU_OFFLOAD=1: {name} has unified "
+                    "memory, so offload only adds CPU work"
+                )
+                return False
+    except Exception as exc:  # diagnostic only, never fatal
+        _log(f"offload check failed ({exc}); keeping HI3D_SEQUENTIAL_CPU_OFFLOAD")
+    return SEQUENTIAL_OFFLOAD
 
 
 @dataclass
@@ -140,9 +173,11 @@ def _load_pipeline():
             MODEL_ID,
             local_files_only=LOCAL_FILES_ONLY,
         )
-        if SEQUENTIAL_OFFLOAD:
+        if _resolve_offload():
+            _log("pipeline: sequential CPU offload ENABLED (slow path: VAE decode runs on CPU)")
             _pipeline.enable_sequential_cpu_offload(DEVICE)
         else:
+            _log(f"pipeline: all components on {DEVICE} (no offload)")
             _pipeline.to(DEVICE)
         return _pipeline
 
@@ -176,13 +211,23 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
         _set_job(job_id, progress=min(95, max(30, pct)))
 
     _set_job(job_id, progress=30)
-    return pipeline(
-        image,
-        coarse_mesh,
-        resolution=resolution,
-        num_inference_steps=steps,
-        seed=seed,
-    )
+    started = time.time()
+    _log(f"refine start job={job_id} resolution={resolution} steps={steps}")
+    # Sparc3DPipeline.__call__ has no progress_callback kwarg; the callback is
+    # stored on the pipeline instance and invoked after every scheduler update.
+    pipeline.progress_callback = progress_cb
+    try:
+        result = pipeline(
+            image,
+            coarse_mesh,
+            resolution=resolution,
+            num_inference_steps=steps,
+            seed=seed,
+        )
+    finally:
+        pipeline.progress_callback = None
+    _log(f"refine done job={job_id} in {time.time() - started:.1f}s")
+    return result
 
 
 def _process_job(job_id: str) -> None:
@@ -198,10 +243,17 @@ def _process_job(job_id: str) -> None:
         if job.remove_bg:
             from sparc3d.utils.image import remove_background
 
+            t0 = time.time()
             image = remove_background(image)
+            _log(f"matte done job={job_id} in {time.time() - t0:.1f}s")
         _set_job(job_id, progress=10)
+        t0 = time.time()
         coarse_mesh = _generate_coarse(
             image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
+        )
+        _log(
+            f"coarse done job={job_id} in {time.time() - t0:.1f}s "
+            f"faces={len(getattr(coarse_mesh, 'faces', []))}"
         )
         _set_job(job_id, progress=30)
         try:
@@ -217,6 +269,11 @@ def _process_job(job_id: str) -> None:
             mesh = postprocess_mesh(mesh, target_face_count=job.target_faces)
         glb_path = _job_dir(job_id) / "refined.glb"
         mesh.export(str(glb_path))
+        _log(
+            f"export done job={job_id} faces={len(getattr(mesh, 'faces', []))} "
+            f"verts={len(getattr(mesh, 'vertices', []))} "
+            f"bytes={glb_path.stat().st_size if glb_path.exists() else 0}"
+        )
         _set_job(job_id, status="done", progress=100, glb_path=glb_path, error=None)
     except Exception as exc:
         _set_job(job_id, status="failed", error=f"{type(exc).__name__}: {exc}", progress=min(job.progress, 99))
@@ -388,8 +445,22 @@ class Handler(BaseHTTPRequestHandler):
 def serve() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ensure_worker_started()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            _log(
+                f"device={props.name} cc={props.major}.{props.minor} "
+                f"torch={torch.__version__} cuda={torch.version.cuda} "
+                f"vram={props.total_memory / 2**30:.1f}GiB"
+            )
+        else:
+            _log("no CUDA device visible")
+    except Exception as exc:
+        _log(f"device probe failed: {exc}")
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"[hi3d-api] listening on http://{HOST}:{PORT} model={MODEL_ID}")
+    _log(f"listening on http://{HOST}:{PORT} model={MODEL_ID} data={DATA_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
