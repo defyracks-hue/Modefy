@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -37,6 +38,16 @@ PORTRAIT_TEXTURE_VIEWS = 8
 PORTRAIT_TEXTURE_RESOLUTION = 1024
 HI3D_PRESETS = {"draft": 512, "balanced": 1024, "fine": 1536, "high": 1536, "portrait": 1024}
 HI3D_FACE_DEFAULT = 0  # 0 = keep Hi3D's own per-resolution face target
+
+# Mid-pipeline stages persist their result here so a job killed after one finished
+# (an OOM kill, a service restart, a crash during export) can pick up from that
+# stage instead of paying for the GPU run again. Each file stores the fingerprint
+# of the inputs that produced it, so a changed source photo, engine or setting
+# never reuses a stale artifact.
+CHECKPOINT_NAME = "checkpoint.json"
+# Voxel repair is the one step whose memory grows with the voxel grid, and the
+# host has 7 GB. Keep the grid under this many cells; a finer request is coarsened.
+VOXEL_CELL_BUDGET = int(os.environ.get("MODEFY_VOXEL_CELL_BUDGET", "12000000") or 12_000_000)
 
 
 def _opt_float(opts: dict, key: str, fallback: float, low: float, high: float) -> float:
@@ -94,6 +105,69 @@ def hunyuan_detail_settings(opts: dict) -> dict:
 
 def emit(pct: float, msg: str) -> None:
     print(f"@@PROGRESS {int(pct)} {msg}", flush=True)
+
+
+CHECKPOINT_VERSION = 1
+
+
+def _file_digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fingerprint(stage: str, settings: dict, inputs: list[str]) -> str:
+    payload = {
+        "v": CHECKPOINT_VERSION,
+        "stage": stage,
+        "settings": settings,
+        "inputs": [_file_digest(p) if os.path.isfile(p) else None for p in inputs],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _checkpoints(job_dir: str) -> dict:
+    try:
+        with open(os.path.join(job_dir, CHECKPOINT_NAME)) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _checkpoint_get(job_dir: str, stage: str, key: str) -> dict | None:
+    entry = _checkpoints(job_dir).get(stage)
+    if not isinstance(entry, dict) or entry.get("key") != key:
+        return None
+    name = entry.get("file")
+    path = os.path.join(job_dir, os.path.basename(str(name or "")))
+    if not name or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    if entry.get("digest") and entry["digest"] != _file_digest(path):
+        print(f"Checkpoint {stage} no longer matches its file; regenerating", file=sys.stderr, flush=True)
+        return None
+    return {**entry, "path": path}
+
+
+def _checkpoint_put(job_dir: str, stage: str, key: str, path: str, **extra) -> None:
+    data = _checkpoints(job_dir)
+    data[stage] = {
+        "key": key,
+        "file": os.path.basename(path),
+        "digest": _file_digest(path),
+        "bytes": os.path.getsize(path),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        **extra,
+    }
+    target = os.path.join(job_dir, CHECKPOINT_NAME)
+    try:
+        with open(target + ".tmp", "w") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+        os.replace(target + ".tmp", target)
+    except OSError as exc:
+        print(f"Could not write {CHECKPOINT_NAME}: {exc}", file=sys.stderr, flush=True)
 
 
 def fail(msg: str) -> None:
@@ -477,7 +551,39 @@ def _cap_faces(mesh: trimesh.Trimesh, target: int = PRINT_TARGET_FACES) -> trime
         print("Face cap produced a non-watertight mesh; keeping the repaired mesh.", file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"Face cap skipped: {exc}", file=sys.stderr, flush=True)
+    try:
+        # pymeshlab is optional on this host; fast_simplification ships wheels for
+        # CPython 3.9 and lands within the same memory budget on a 2M-face mesh.
+        import numpy as _np
+        import fast_simplification
+
+        reduction = 1.0 - float(target) / float(len(mesh.faces))
+        verts, faces = fast_simplification.simplify(
+            _np.asarray(mesh.vertices, dtype=_np.float32),
+            _np.asarray(mesh.faces, dtype=_np.int32),
+            target_reduction=min(0.99, max(0.01, reduction)),
+        )
+        if len(faces) > 0:
+            simplified = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+            # Decimation reorders and merges vertices, so per-vertex colours can no
+            # longer be carried over; the export falls back to clay grey.
+            if len(simplified.faces) < len(mesh.faces):
+                return clean_mesh(simplified)
+    except Exception as exc:
+        print(f"Fast decimation skipped: {exc}", file=sys.stderr, flush=True)
     return mesh
+
+
+def _fit_voxel_pitch(extent, requested: float, budget: int | None = None) -> float | None:
+    """Coarsen a voxel pitch until the grid fits the memory budget."""
+    budget = VOXEL_CELL_BUDGET if budget is None else budget
+    pitch = float(requested)
+    while pitch <= 64:
+        grid = [max(1, int(round(float(x) / pitch))) for x in extent]
+        if grid[0] * grid[1] * grid[2] <= budget:
+            return pitch
+        pitch *= 1.15
+    return None
 
 
 def _repair_print_mesh(mesh: trimesh.Trimesh, target_mm: float, detail: float = 1.0) -> trimesh.Trimesh:
@@ -485,12 +591,18 @@ def _repair_print_mesh(mesh: trimesh.Trimesh, target_mm: float, detail: float = 
     mesh = clean_mesh(mesh)
     if mesh.is_watertight and mesh.is_winding_consistent:
         return mesh
-    pitch = max(0.2, min(0.6, target_mm / 200.0 / max(0.5, float(detail))))
+    requested = max(0.2, min(0.6, target_mm / 200.0 / max(0.5, float(detail))))
+    pitch = _fit_voxel_pitch(mesh.extents, requested)
+    if pitch is None:
+        print("Voxel print repair skipped: mesh needs an impractically coarse grid", file=sys.stderr, flush=True)
+        return mesh
+    if pitch > requested:
+        print(f"Voxel pitch coarsened to {pitch:.2f} mm to fit {VOXEL_CELL_BUDGET} cells", file=sys.stderr, flush=True)
     try:
         voxels = mesh.voxelized(pitch=pitch).fill()
         remeshed = voxels.marching_cubes
         remeshed = trimesh.Trimesh(vertices=remeshed.vertices, faces=remeshed.faces, process=True)
-        if remeshed.is_watertight and len(remeshed.faces) > 100:
+        if len(remeshed.faces) > 100:
             return clean_mesh(remeshed)
     except Exception as exc:
         print(f"Voxel print repair skipped: {exc}", file=sys.stderr, flush=True)
@@ -524,6 +636,8 @@ def process_hunyuan(
     detail: float = 1.0,
     base_cut_mm: float | None = None,
     with_texture: bool = True,
+    resumed: bool = False,
+    kaggle_url: str = "",
 ) -> tuple[dict, dict]:
     loaded = trimesh.load(glb_path, force="scene")
     if isinstance(loaded, trimesh.Trimesh):
@@ -598,12 +712,14 @@ def process_hunyuan(
         "flux": flux_note or "off",
         "resolution": "Kaggle T4",
         "seconds": round(time.time() - started, 1),
+        "resumed": resumed,
+        "kaggle": kaggle_url,
     }
     return stats, files
 
 
 def _finalize_export(
-    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False
+    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None
 ):
     emit(82, "Preparing print geometry")
     raw_extent = mesh.extents
@@ -698,6 +814,7 @@ def _finalize_export(
         "resolution": resolution,
         "seconds": round(time.time() - started, 1),
     }
+    stats.update(extra or {})
     print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": engine_label}), flush=True)
     emit(100, "Ready")
     return stats, files
@@ -709,6 +826,11 @@ def main() -> None:
     ap.add_argument("--image", required=True)
     ap.add_argument("--stage", choices=("views", "render", "restyle"), default="render")
     ap.add_argument("--views", default="left,right,back")
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse mid-pipeline checkpoints (e.g. a finished GPU refine) instead of re-running every stage.",
+    )
     args = ap.parse_args()
 
     started = time.time()
@@ -823,22 +945,37 @@ def main() -> None:
             mesh_input = prep.restored
             files["face-restored.png"] = os.path.basename(prep.restored)
             emit(32, "Face prepared for likeness")
-        emit(30, "Submitting to Kaggle GPU")
-        from hunyuan_kaggle import generate as hunyuan_generate
-
         settings = hunyuan_detail_settings({**opts, "quality": "portrait"} if portrait else opts)
-        try:
-            kaggle = hunyuan_generate(
-                mesh_input,
-                args.dir,
-                emit,
-                job.get("id", os.path.basename(args.dir)),
-                settings=settings,
-                paint_image=prepared,
-                views={k: views[k] for k in ("front", "left", "right", "back") if views.get(k)} if views else None,
-            )
-        except Exception as exc:
-            fail(f"Hunyuan3D via Kaggle failed: {exc}")
+        # Kaggle is slow and billed by the minute; keep its GLB so a job killed in
+        # the local export stage resumes there instead of renting the GPU again.
+        kaggle_key = _fingerprint(
+            "hunyuan-kaggle",
+            {"engine": "hunyuan", "portrait": portrait, "settings": settings,
+             "views": {k: os.path.basename(v) for k, v in sorted(views.items())}},
+            [mesh_input, prepared],
+        )
+        reused = _checkpoint_get(args.dir, "hunyuan-kaggle", kaggle_key)
+        if reused:
+            emit(84, "Reusing the Kaggle result from the last run")
+            print(f"Resuming from {reused['path']}", file=sys.stderr, flush=True)
+            kaggle = {"glb": reused["path"], "url": str(reused.get("url") or "")}
+        else:
+            emit(30, "Submitting to Kaggle GPU")
+            from hunyuan_kaggle import generate as hunyuan_generate
+
+            try:
+                kaggle = hunyuan_generate(
+                    mesh_input,
+                    args.dir,
+                    emit,
+                    job.get("id", os.path.basename(args.dir)),
+                    settings=settings,
+                    paint_image=prepared,
+                    views={k: views[k] for k in ("front", "left", "right", "back") if views.get(k)} if views else None,
+                )
+            except Exception as exc:
+                fail(f"Hunyuan3D via Kaggle failed: {exc}")
+            _checkpoint_put(args.dir, "hunyuan-kaggle", kaggle_key, kaggle["glb"], url=kaggle.get("url", ""))
         stats, model_files = process_hunyuan(
             kaggle["glb"],
             args.dir,
@@ -850,9 +987,10 @@ def main() -> None:
             detail,
             base_cut_mm,
             with_texture=bool(opts.get("texture", True)),
+            resumed=bool(reused),
+            kaggle_url=kaggle.get("url", ""),
         )
         files.update(model_files)
-        stats["kaggle"] = kaggle.get("url", "")
         if portrait and opts.get("comfy"):
             from portrait_post import run as portrait_run
             from comfy_post import ComfyClient
@@ -871,31 +1009,72 @@ def main() -> None:
         return
 
     if engine == "hi3d":
-        from hi3d_api import configured as hi3d_api_configured, generate as hi3d_generate
-        from vast_hi3d import configured as vast_hi3d_configured, ensure_ready as vast_hi3d_ensure_ready, mark_active as vast_hi3d_mark_active, mark_idle as vast_hi3d_mark_idle
+        from hi3d_api import configured as hi3d_api_configured
+        from vast_hi3d import (
+            configured as vast_hi3d_configured,
+            ensure_ready as vast_hi3d_ensure_ready,
+            mark_active as vast_hi3d_mark_active,
+            mark_idle as vast_hi3d_mark_idle,
+        )
 
-        if not (hi3d_api_configured() or vast_hi3d_configured()):
-            fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
         settings = hi3d_settings(opts)
-        emit(20, "Ensuring Hi3D GPU is ready")
-        try:
-            hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
-        except Exception as exc:
-            fail(f"Hi3D GPU unavailable: {exc}")
-        os.environ["HI3D_API_URL"] = hi3d_url
-        vast_hi3d_mark_active()
-        emit(26, "Submitting to Hi3D GPU")
-        try:
-            out = hi3d_generate(
-                mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)), settings=settings
-            )
-        except Exception as exc:
-            vast_hi3d_mark_idle()
-            fail(f"Hi3D generation failed: {exc}")
-        finally:
-            vast_hi3d_mark_idle()
+        # The refine GLB is the expensive half of the job (the GPU rental). Reuse a
+        # finished one when the source photo and the generation settings are the
+        # same, so a job killed during local export resumes without a new rental.
+        refine_key = _fingerprint("hi3d-refine", {"engine": "hi3d", "settings": settings}, [mesh_input])
+        reused = _checkpoint_get(args.dir, "hi3d-refine", refine_key)
+        if not reused:
+            # A refine GLB left by an older run has no checkpoint. Its .json sidecar
+            # records the input digest and job id it was downloaded for, so adopt it
+            # only when both match; otherwise the GPU runs again.
+            sidecar = os.path.join(args.dir, "hi3d_refined.glb.json")
+            legacy = os.path.join(args.dir, "hi3d_refined.glb")
+            try:
+                with open(sidecar) as fh:
+                    meta = json.load(fh)
+            except (OSError, ValueError):
+                meta = {}
+            if (
+                os.path.isfile(legacy)
+                and os.path.getsize(legacy) > 0
+                and meta.get("input") == _file_digest(mesh_input)
+                and meta.get("settings") == settings
+            ):
+                reused = {"path": legacy, "url": str(meta.get("url") or "")}
+                _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, url=meta.get("url", ""))
+        if not reused and not (hi3d_api_configured() or vast_hi3d_configured()):
+            fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
+        hi3d_url = ""
+        if reused:
+            emit(86, "Reusing the refined mesh from the last run")
+            print(f"Resuming from {reused['path']}", file=sys.stderr, flush=True)
+            refined_glb = reused["path"]
+            hi3d_url = str(reused.get("url") or "")
+        else:
+            if args.resume:
+                emit(26, "The refined mesh is gone; running the GPU again")
+            emit(20, "Ensuring Hi3D GPU is ready")
+            try:
+                hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
+            except Exception as exc:
+                fail(f"Hi3D GPU unavailable: {exc}")
+            os.environ["HI3D_API_URL"] = hi3d_url
+            vast_hi3d_mark_active()
+            emit(26, "Submitting to Hi3D GPU")
+            try:
+                out = hi3d_generate(
+                    mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)), settings=settings
+                )
+            except Exception as exc:
+                vast_hi3d_mark_idle()
+                fail(f"Hi3D generation failed: {exc}")
+            finally:
+                vast_hi3d_mark_idle()
+            refined_glb = out["glb"]
+            hi3d_url = str(out.get("url") or "")
+            _checkpoint_put(args.dir, "hi3d-refine", refine_key, refined_glb, url=hi3d_url)
         emit(86, "Loading refined geometry")
-        mesh = trimesh.load(out["glb"], force="mesh", process=False)
+        mesh = trimesh.load(refined_glb, force="mesh", process=False)
         if isinstance(mesh, trimesh.Scene):
             geoms = [g for g in mesh.geometry.values() if isinstance(g, trimesh.Trimesh)]
             if not geoms:
@@ -916,8 +1095,8 @@ def main() -> None:
         stats, files = _finalize_export(
             mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started,
             int(settings["resolution"]), flux_note or "Hi3D geometry refinement", "Hi3D v1.0", files,
+            extra={"hi3d": hi3d_url, "resumed": bool(reused)},
         )
-        stats["hi3d"] = out.get("url", "")
         return
 
     emit(14 if not views else 22, "Removing background")

@@ -21,6 +21,7 @@ import io
 import json
 import mimetypes
 import os
+import sys
 import time
 import uuid
 import urllib.error
@@ -170,4 +171,16 @@ def generate(image, job_dir, emit, job_id, settings=None):
         raise Hi3DError(f"Hi3D download failed ({exc.code})") from exc
     if not os.path.exists(glb) or os.path.getsize(glb) == 0:
         raise Hi3DError("Hi3D returned an empty GLB")
+    try:
+        import hashlib
+
+        digest = hashlib.sha256()
+        with open(image, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        meta = {"input": digest.hexdigest(), "settings": settings, "id": job, "url": _base() + "/jobs/" + job}
+        with open(glb + ".json", "w") as fh:
+            json.dump(meta, fh)
+    except OSError as exc:
+        print(f"Could not write {glb}.json: {exc}", file=sys.stderr, flush=True)
     return {"glb": glb, "id": job, "url": _base() + "/jobs/" + job}

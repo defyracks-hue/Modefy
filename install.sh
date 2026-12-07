@@ -459,6 +459,7 @@ if (( ! SKIP_PYTHON )); then
     "PyMCubes==0.1.6"
     "manifold3d==3.5.5"
     "pygltflib==1.16.5"
+    "fast_simplification==0.1.9"
     "omegaconf==2.3.0"
     "einops==0.8.0"
     "huggingface_hub==0.36.2"
@@ -475,7 +476,7 @@ if (( ! SKIP_PYTHON )); then
     "$VPY" - "$INSTALL_DIR" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1] + "/pipeline/shim")
-import numpy, torch, torchvision, trimesh, rembg, pygltflib, manifold3d, mcubes, omegaconf, einops, imageio
+import numpy, torch, torchvision, trimesh, rembg, pygltflib, manifold3d, mcubes, omegaconf, einops, imageio, fast_simplification
 print("python deps ok: torch %s, numpy %s" % (torch.__version__, numpy.__version__))
 PY
   fi
