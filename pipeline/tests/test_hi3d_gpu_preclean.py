@@ -82,3 +82,50 @@ def test_settings_carry_scheduler_prepare_and_target_mm():
     assert settings["target_mm"] == 225.0
     assert "scheduler" not in run_job.hi3d_settings({"quality": "fine"})
     assert run_job.hi3d_settings({"quality": "fine"})["prepare"] is True
+
+
+def test_in_place_repair_report_skips_host_repair(monkeypatch, tmp_path):
+    """An in-place repair is not watertight, and the host must not re-voxelize it."""
+    job_dir = _job_dir(
+        tmp_path,
+        {"engine": "hi3d", "quality": "fine", "rig": "none", "texture": False,
+         "hi3dPrepare": True, "hi3dScheduler": "euler", "heightMm": 225},
+    )
+    body = trimesh.creation.icosphere(subdivisions=3, radius=0.6)
+    body.apply_transform(np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+    glb = tmp_path / "hi3d_refined.glb"
+    body.export(str(glb))
+
+    def fake_generate(image, job_dir_, emit, job_id, settings=None):
+        return {
+            "glb": str(glb),
+            "id": "gpu2",
+            "url": "http://gpu.local/jobs/gpu2",
+            "prepare": {
+                "watertight": False,
+                "printReady": True,
+                "inPlaceRepair": True,
+                "closure": {"boundaryEdges": 0, "pinchedEdges": 7, "edgeLimit": 1500},
+            },
+        }
+
+    import hi3d_api
+    import vast_hi3d
+
+    monkeypatch.setattr(hi3d_api, "configured", lambda: True)
+    monkeypatch.setattr(vast_hi3d, "configured", lambda: False)
+    monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda emit=None, **k: "http://gpu.local")
+    monkeypatch.setattr(vast_hi3d, "mark_active", lambda: None)
+    monkeypatch.setattr(vast_hi3d, "mark_idle", lambda: None)
+    monkeypatch.setattr(hi3d_api, "generate", fake_generate)
+
+    def boom(*a, **k):
+        raise AssertionError("an in-place repaired surface must not reach the host voxel repair")
+
+    monkeypatch.setattr(run_job, "_repair_print_mesh", boom)
+
+    sys.argv = ["run_job.py", "--dir", job_dir, "--image", os.path.join(job_dir, "input.png"),
+                "--stage", "render"]
+    run_job.main()
+
+    assert (tmp_path / "model.stl").exists()

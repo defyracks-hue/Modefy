@@ -1163,7 +1163,21 @@ def main() -> None:
                 np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
             )
         prepared_report = (out or {}).get("prepare") if not reused else None
-        precleaned = bool(prepared_report and prepared_report.get("watertight"))
+        # The GPU reports printReady when its print prep finished, whatever route it
+        # took; `watertight` alone is False for an in-place repair, which would send
+        # the detail-preserving surface to the host's coarser voxel repair.
+        precleaned = bool(
+            prepared_report
+            and (prepared_report.get("printReady") or prepared_report.get("watertight"))
+        )
+        if prepared_report and not precleaned:
+            print(
+                "GPU print prep did not finish ("
+                f"{prepared_report.get('closure') or prepared_report.get('error') or 'unknown'}); "
+                "the host repairs it at its own budget.",
+                file=sys.stderr,
+                flush=True,
+            )
         if settings.get("target_faces") and len(mesh.faces) > settings["target_faces"]:
             mesh = _cap_faces(mesh, int(settings["target_faces"]))
         stats, files = _finalize_export(

@@ -164,3 +164,62 @@ def test_voxel_repair_rejects_a_collapsed_result(monkeypatch):
     out, info = postprocess.voxel_repair(mesh, 60.0)
     assert out is mesh
     assert info["voxel"] == "discarded: repair collapsed the mesh"
+
+
+def _staircase(sphere: trimesh.Trimesh, pitch: float) -> trimesh.Trimesh:
+    work = sphere.copy()
+    work.apply_scale(60.0 / float(work.extents[2]))
+    return work.voxelized(pitch=pitch).fill().marching_cubes
+
+
+def test_roughness_separates_a_staircase_from_real_detail():
+    detail = trimesh.creation.icosphere(subdivisions=3)
+    staircase = _staircase(detail, 1.0)
+    hidden, natural = postprocess.needs_smoothing(detail)
+    blocky, measured = postprocess.needs_smoothing(staircase)
+    assert hidden is False, natural
+    assert blocky is True, measured
+
+
+def test_a_faceted_part_is_not_smoothed():
+    """A box is axis-aligned but its 90 deg edges are intended, not a staircase."""
+    need, measured = postprocess.needs_smoothing(trimesh.creation.box(extents=[1, 1, 1]))
+    assert need is False, measured
+
+
+def test_smoothing_flattens_a_staircase_without_collapsing_it():
+    staircase = _staircase(trimesh.creation.icosphere(subdivisions=2), 1.0)
+    smoothed, info = postprocess.smooth_surface(staircase.copy())
+    assert isinstance(info["smoothing"], dict), info
+    assert len(smoothed.faces) == len(staircase.faces)
+    before = postprocess.roughness(staircase)["axisAlignedFraction"]
+    after = postprocess.roughness(smoothed)["axisAlignedFraction"]
+    assert after < before, (before, after)
+
+
+def test_prepare_preserves_the_surface_instead_of_voxelizing_it():
+    """The blockiness came from voxelizing a mesh that only had a few bad edges."""
+    mesh = trimesh.creation.icosphere(subdivisions=3)
+    out, report = postprocess.prepare(mesh.copy(), target_faces=0, target_mm=60.0)
+    assert report["inPlaceRepair"] is True, report
+    assert "voxel" not in report, report
+    assert report["printReady"] is True, report
+    assert len(out.faces) == len(mesh.faces)
+
+
+def test_prepare_still_voxelizes_a_mesh_it_cannot_close(monkeypatch):
+    """If closing fails outright, the voxel remesh is still there as last resort."""
+    mesh = _holed_box()
+    monkeypatch.setattr(postprocess, "close_holes", lambda m, *a, **k: m)
+    out, report = postprocess.prepare(mesh, target_faces=0, target_mm=60.0)
+    assert report["inPlaceRepair"] is False, report
+    assert report["voxelFallback"]["fromFaces"] > 0, report
+    assert isinstance(report.get("voxel"), dict), report
+    assert out.is_watertight, report
+
+
+def test_prepare_reports_the_closure_it_measured():
+    out, report = postprocess.prepare(trimesh.creation.icosphere(subdivisions=3), target_faces=0, target_mm=60.0)
+    closure = report["closure"]
+    assert set(closure) == {"boundaryEdges", "pinchedEdges", "edgeLimit"}, closure
+    assert closure["boundaryEdges"] <= closure["edgeLimit"], closure

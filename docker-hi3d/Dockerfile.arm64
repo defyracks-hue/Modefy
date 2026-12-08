@@ -47,13 +47,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates build-essential openssh-server \
         libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libegl1 libxkbcommon0 \
         libharfbuzz0b libfreetype6 libfontconfig1 libxcb1 libice6 libcom-err2 libgmp10 libgpg-error0 \
-        libopengl0 libglx0 \
+        libopengl0 libglx0 libtbb12 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt
 RUN git clone --depth 1 --branch "${HI3D_REF}" "${HI3D_REPO}" /opt/sparc3d \
     && git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2
 
+# numba's TBB threading layer refuses TBB_INTERFACE_VERSION < 12060 and pymeshlab
+# ships its own older libtbb (12050 on aarch64) under the same soname, which then
+# shadows the system library for every CDLL lookup. Install oneTBB 2021.8 from the
+# distro and remove the bundled copy, so exactly one current TBB can be loaded.
 COPY constraints-arm64.txt /etc/sparc3d-constraints.txt
 ENV PIP_CONSTRAINT=/etc/sparc3d-constraints.txt
 
@@ -97,6 +101,14 @@ RUN pip install \
         tqdm==4.67.1 \
         pyyaml==6.0.2 \
         fast-simplification==0.2.0
+
+# pymeshlab bundles an outdated libtbb.so.12 (12050) that shadows the distro's
+# current one for every ctypes lookup, so numba disables its TBB layer at import.
+# Removing the bundled copy leaves the oneTBB from apt as the only candidate.
+RUN LIBDIR=$(python3 -c "import pymeshlab, pathlib; print(pathlib.Path(pymeshlab.__file__).parent / 'lib')") \
+    && rm -f "$LIBDIR"/libtbb.so.12 \
+    && ! test -e "$LIBDIR/libtbb.so.12" \
+    && python3 -c "from ctypes import CDLL, c_int; f=CDLL('libtbb.so.12').TBB_runtime_interface_version; f.restype=c_int; v=f(); print('tbb', v); assert v >= 12060, v"
 
 # Every model the server loads is baked here so a rented instance is not idle
 # downloading ~15 GB on its first job: SPARC3D refinement, the coarse DiT, the

@@ -252,6 +252,14 @@ def check_print_postprocess() -> None:
     assert report["planesRemoved"] >= 1, report
     assert len(out.faces) <= len(mesh.faces)
     assert out.is_watertight, report
+    assert report["inPlaceRepair"] is True, report
+    assert "voxel" not in report, report
+
+    smooth_body = trimesh.creation.icosphere(subdivisions=3)
+    _, smooth_report = postprocess.prepare(smooth_body, target_faces=0, target_mm=100.0)
+    print("print prep (smooth input)", smooth_report)
+    assert smooth_report["inPlaceRepair"] is True, smooth_report
+    assert "voxel" not in smooth_report, smooth_report
 
     dense = trimesh.creation.icosphere(subdivisions=4)
     decimated, method = postprocess.decimate(dense, 500)
@@ -263,8 +271,33 @@ def check_print_postprocess() -> None:
     assert len(decimated.faces) < len(dense.faces)
 
 
+def check_tbb() -> None:
+    """numba's TBB layer needs TBB_INTERFACE_VERSION >= 12060.
+
+    pymeshlab bundles its own outdated libtbb, which numba's CDLL lookup can
+    pick up ahead of the system one, so the image installs libtbb12 and this
+    check fails the build instead of warning once per job.
+    """
+    from ctypes import CDLL, c_int
+
+    for name in ("libtbb.so.12", "libtbb.so.2"):
+        try:
+            lib = CDLL(name)
+        except OSError as exc:
+            print(f"tbb: {name} not loadable ({exc})")
+            continue
+        version = lib.TBB_runtime_interface_version
+        version.restype = c_int
+        value = version()
+        print(f"tbb: {name} TBB_INTERFACE_VERSION={value}")
+        assert value >= 12060, f"{name} is too old for numba ({value} < 12060)"
+        return
+    raise AssertionError("no libtbb.so.12 or libtbb.so.2 found in the image")
+
+
 def main() -> None:
     check_torch()
+    check_tbb()
     check_imports()
     check_pymeshlab()
     check_print_postprocess()

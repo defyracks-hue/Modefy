@@ -15,6 +15,7 @@ import numpy as np
 import trimesh
 
 COMPONENT_FACE_RATIO = 0.005
+DEFECT_RATIO_LIMIT = float(os.environ.get("HI3D_DEFECT_RATIO_LIMIT", "0.001"))
 
 
 def _component_face_sets(mesh: trimesh.Trimesh) -> list[np.ndarray]:
@@ -164,12 +165,158 @@ def _fit_pitch(extent, requested: float) -> float | None:
     return None
 
 
-def voxel_repair(mesh: trimesh.Trimesh, target_mm: float = 225.0) -> tuple[trimesh.Trimesh, dict[str, Any]]:
-    """Voxel-remesh into a watertight solid at full print pitch.
+def _boundary_and_pinches(mesh: trimesh.Trimesh) -> tuple[int, int]:
+    """Count edges with exactly one face (holes) and edges shared by more than two."""
+    _, counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    boundary = int(np.count_nonzero(counts == 1))
+    pinched = int(np.count_nonzero(counts > 2))
+    return boundary, pinched
 
-    The host runs this same repair but must coarsen it to fit 7 GB, which gave a
-    735k-face non-watertight result in 49 s. Here, at 0.56 mm on the rental's
-    ~123 GB, it takes 36 s and comes out watertight at 2.47M faces.
+
+def drop_specks(mesh: trimesh.Trimesh, ratio: float = COMPONENT_FACE_RATIO) -> tuple[trimesh.Trimesh, int]:
+    """Drop disconnected crumbs smaller than ``ratio`` of the model.
+
+    A generator leaves dozens of floating shards that no slicer can use and that
+    keep the mesh from ever closing; the real surface is always one large piece.
+    """
+    if len(mesh.faces) == 0:
+        return mesh, 0
+    labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+    _, counts = np.unique(labels, return_counts=True)
+    keep = np.isin(labels, np.where(counts >= ratio * len(mesh.faces))[0])
+    dropped = int(np.count_nonzero(~keep))
+    if dropped == 0:
+        return mesh, 0
+    kept = mesh.submesh([np.where(keep)[0]], append=True)
+    if len(kept.faces) == 0:
+        return mesh, 0
+    return kept, dropped
+
+
+def repair_surface(mesh: trimesh.Trimesh, max_rounds: int = 3) -> tuple[trimesh.Trimesh, dict[str, Any]]:
+    """Close holes and split pinched edges without touching the surface.
+
+    Voxel remeshing replaced a handful of bad edges with a 0.5 mm staircase, so
+    the defects are cleared in place instead. Hole filling re-creates the pinched
+    edges it just closed, so each round splits them again; this converges to a
+    fixed point well below the threshold that used to trigger the remesh.
+    """
+    info: dict[str, Any] = {}
+    boundary, pinched = _boundary_and_pinches(mesh)
+    info["defectsBefore"] = {"boundaryEdges": boundary, "pinchedEdges": pinched}
+    if boundary == 0 and pinched == 0:
+        return mesh, info
+    work = mesh
+    rounds = 0
+    for rounds in range(1, max_rounds + 1):
+        if boundary:
+            work = close_holes(work)
+        if pinched:
+            try:
+                ms = _pymeshlab(work)
+                ms.apply_filter("meshing_repair_non_manifold_edges", method="Split Vertices")
+                split = _from_pymeshlab(ms)
+                if len(split.faces) > 0:
+                    work = split
+            except Exception:
+                pass
+        work.merge_vertices()
+        boundary, pinched = _boundary_and_pinches(work)
+        if boundary == 0 and pinched == 0:
+            break
+    if boundary:
+        trimesh.repair.fill_holes(work)
+        boundary, pinched = _boundary_and_pinches(work)
+    info["repairRounds"] = rounds
+    info["defectsAfter"] = {"boundaryEdges": boundary, "pinchedEdges": pinched}
+    return work, info
+
+
+def clipped_surface(mesh: trimesh.Trimesh, defect_ratio: float = DEFECT_RATIO_LIMIT) -> tuple[bool, dict[str, Any]]:
+    """Is the surface closed enough to slice, without remeshing it?
+
+    A real Hi3D refinement converges to ~34 open edges out of 1.5M (0.002%); the
+    old gate called that broken and replaced the whole surface with a 0.5 mm
+    staircase. Slicers need a shell, not a mathematically perfect one, so only a
+    genuinely torn mesh (open edges above ``defect_ratio``) is remeshed.
+    """
+    boundary, pinched = _boundary_and_pinches(mesh)
+    total = int(len(mesh.edges_unique))
+    limit = max(8, int(round(defect_ratio * total)))
+    info = {"boundaryEdges": boundary, "pinchedEdges": pinched, "edgeLimit": limit}
+    return boundary <= limit, info
+
+
+def roughness(mesh: trimesh.Trimesh) -> dict[str, Any]:
+    """How faceted the surface is: axis-aligned normals and adjacent-face angles."""
+    if len(mesh.faces) < 2:
+        return {"axisAlignedFraction": 0.0, "medianAdjacentAngleDeg": 0.0}
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    axis_aligned = float(np.mean(np.max(np.abs(normals), axis=1) > 0.999))
+    adjacency = mesh.face_adjacency
+    if len(adjacency) == 0:
+        return {"axisAlignedFraction": axis_aligned, "medianAdjacentAngleDeg": 0.0}
+    first, second = adjacency[:, 0], adjacency[:, 1]
+    cos = np.einsum("ij,ij->i", normals[first], normals[second])
+    angles = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
+    return {
+        "axisAlignedFraction": round(axis_aligned, 4),
+        "medianAdjacentAngleDeg": round(float(np.median(angles)), 2),
+    }
+
+
+SMOOTH_MIN_ADJACENT_ANGLE_DEG = float(os.environ.get("HI3D_SMOOTH_MIN_ANGLE_DEG", "2.0"))
+SMOOTH_AXIS_ALIGNED_LIMIT = float(os.environ.get("HI3D_SMOOTH_MAX_AXIS_ALIGNED", "0.10"))
+SMOOTH_STEPS = int(os.environ.get("HI3D_SMOOTH_STEPS", "3") or 3)
+
+
+def needs_smoothing(mesh: trimesh.Trimesh) -> tuple[bool, dict[str, Any]]:
+    """Smooth only a measurably rough surface, never a clean Hi3D refinement.
+
+    Measured on real output: an untouched refinement has a 7.3 deg median angle
+    between neighbouring faces and 0.5% axis-aligned normals, while a voxel
+    remesh has 0.0 deg and 27-32%. Anything at or above the angle floor is real
+    detail that smoothing would erode.
+    """
+    measured = roughness(mesh)
+    # Both signals must agree: a voxel staircase is axis-aligned *and* has zero
+    # angle between neighbours, while a legitimately faceted solid (a box, a
+    # sheet, a machined part) is also axis-aligned but keeps sharp 90 deg edges
+    # that smoothing would round off.
+    rough = (
+        measured["medianAdjacentAngleDeg"] < SMOOTH_MIN_ADJACENT_ANGLE_DEG
+        and measured["axisAlignedFraction"] > SMOOTH_AXIS_ALIGNED_LIMIT
+    )
+    return rough, measured
+
+
+def smooth_surface(mesh: trimesh.Trimesh, steps: int = SMOOTH_STEPS) -> tuple[trimesh.Trimesh, dict[str, Any]]:
+    """Taubin smoothing: low-pass without the volume shrink of a plain Laplacian."""
+    info: dict[str, Any] = {}
+    if steps <= 0:
+        info["smoothing"] = "disabled"
+        return mesh, info
+    try:
+        ms = _pymeshlab(mesh)
+        ms.apply_filter("apply_coord_taubin_smoothing", stepsmoothnum=int(steps))
+        smoothed = _from_pymeshlab(ms)
+    except Exception as exc:
+        info["smoothing"] = f"skipped: {type(exc).__name__}: {exc}"
+        return mesh, info
+    if len(smoothed.faces) == 0:
+        info["smoothing"] = "skipped: empty result"
+        return mesh, info
+    info["smoothing"] = {"filter": "taubin", "steps": int(steps), "faces": int(len(smoothed.faces))}
+    return smoothed, info
+
+
+def voxel_repair(mesh: trimesh.Trimesh, target_mm: float = 225.0) -> tuple[trimesh.Trimesh, dict[str, Any]]:
+    """Voxel-remesh into a watertight solid. Last resort, never the default.
+
+    This is what made printed models look blocky: it replaces the surface with a
+    marching-cubes staircase at ``max(0.2, min(0.6, target_mm/200))`` mm. It only
+    runs when ``prepare`` still cannot close the mesh after in-place repair, and
+    the report says so.
 
     Hi3D exports in normalized units (~1.6 tall), so the mesh is scaled to
     ``target_mm`` first; a pitch derived from millimetres applied to that unit
@@ -224,16 +371,39 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     faces_before = int(len(mesh.faces))
     report: dict[str, Any] = {"facesBefore": faces_before}
 
-    result, dropped = filter_planes(mesh)
-    report["planesRemoved"] = int(dropped)
+    result, dropped_planes = filter_planes(mesh)
+    report["planesRemoved"] = int(dropped_planes)
+
+    result, specks = drop_specks(result)
+    report["specksRemoved"] = int(specks)
 
     result, applied = clean(result)
     report["filters"] = applied
 
-    result = close_holes(result)
-    if not (result.is_watertight and result.is_winding_consistent):
+    result, repair = repair_surface(result)
+    report.update(repair)
+
+    rough, measured = needs_smoothing(result)
+    report["roughness"] = measured
+    if rough:
+        result, smoothing = smooth_surface(result)
+        report.update(smoothing)
+    else:
+        report["smoothing"] = "skipped: surface already smooth"
+
+    boundary, pinched = _boundary_and_pinches(result)
+    closed_enough, closure = clipped_surface(result)
+    report["closure"] = closure
+    if not closed_enough:
+        repaired = result
         result, info = voxel_repair(result, target_mm)
         report.update(info)
+        report["voxelFallback"] = {
+            "defectsBefore": closure,
+            "fromFaces": int(len(repaired.faces)),
+        }
+    report["inPlaceRepair"] = "voxel" not in report
+
     result, decimator = decimate(result, int(target_faces))
     report["decimator"] = decimator
 
@@ -241,5 +411,6 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     result.remove_unreferenced_vertices()
     report["facesAfter"] = int(len(result.faces))
     report["watertight"] = bool(result.is_watertight and result.is_winding_consistent)
+    report["printReady"] = bool(report["watertight"] or report["inPlaceRepair"])
     report["seconds"] = round(time.time() - started, 2)
     return result, report
