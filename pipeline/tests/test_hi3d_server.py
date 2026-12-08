@@ -115,6 +115,40 @@ def test_post_and_poll_job(api_server):
         assert resp.read() == b"glTF-fake"
 
 
+def test_post_accepts_scheduler_and_prepare_fields(api_server):
+    content_type, body = _multipart(
+        "image",
+        "in.png",
+        b"pngdata",
+        fields={"resolution": "1024", "scheduler": "euler", "prepare": "1", "prepare_faces": "250000"},
+    )
+    req = Request(f"{api_server}/jobs", data=body, headers={"Content-Type": content_type}, method="POST")
+    with urlopen(req, timeout=10) as resp:
+        job_id = json.loads(resp.read().decode("utf-8"))["id"]
+
+    job = server._get_job(job_id)
+    assert job.scheduler == "euler"
+    assert job.prepare is True
+    assert job.prepare_faces == 250000
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, payload = _get_json(f"{api_server}/jobs/{job_id}")
+        if payload["status"] in {"done", "failed"}:
+            break
+        time.sleep(0.05)
+    assert payload["scheduler"] == "euler"
+    assert "prepare" in payload
+
+
+def test_unknown_scheduler_falls_back_to_heun(api_server):
+    content_type, body = _multipart("image", "in.png", b"pngdata", fields={"scheduler": "dopey"})
+    req = Request(f"{api_server}/jobs", data=body, headers={"Content-Type": content_type}, method="POST")
+    with urlopen(req, timeout=10) as resp:
+        job_id = json.loads(resp.read().decode("utf-8"))["id"]
+    assert server._get_job(job_id).scheduler == "heun"
+
+
 def test_missing_image_rejected(api_server):
     content_type, body = _multipart("notimage", "in.png", b"pngdata")
     req = Request(f"{api_server}/jobs", data=body, headers={"Content-Type": content_type}, method="POST")

@@ -69,6 +69,7 @@ RUN python3 /app/bake_weights.py
 
 WORKDIR /app
 COPY server.py /app/server.py
+COPY postprocess.py /app/postprocess.py
 COPY entrypoint.sh /app/entrypoint.sh
 COPY warm_triton.py /app/warm_triton.py
 COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh

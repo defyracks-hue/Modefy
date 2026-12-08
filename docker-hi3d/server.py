@@ -85,6 +85,11 @@ class Job:
     coarse_octree: int = 256
     remove_bg: bool = REMOVE_BG
     target_faces: int = 0
+    scheduler: str = "heun"
+    prepare: bool = True
+    prepare_faces: int = 0
+    target_mm: float = 225.0
+    prepare_report: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
 
 
@@ -297,8 +302,9 @@ def _coarse_off_gpu() -> None:
     _coarse.to("cpu")
 
 
-def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: str):
+def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: str, scheduler: str = "heun"):
     pipeline = _load_pipeline()
+    _select_scheduler(pipeline, scheduler)
 
     def progress_cb(event: Any) -> None:
         try:
@@ -314,7 +320,7 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
 
     _set_job(job_id, progress=30)
     started = time.time()
-    _log(f"refine start job={job_id} resolution={resolution} steps={steps}")
+    _log(f"refine start job={job_id} resolution={resolution} steps={steps} scheduler={scheduler}")
     # Sparc3DPipeline.__call__ has no progress_callback kwarg; the callback is
     # stored on the pipeline instance and invoked after every scheduler update.
     pipeline.progress_callback = progress_cb
@@ -330,6 +336,38 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
         pipeline.progress_callback = None
     _log(f"refine done job={job_id} in {time.time() - started:.1f}s")
     return result
+
+
+def _select_scheduler(pipeline: Any, name: str) -> str:
+    """Swap the pipeline's integrator; Heun (order 2) costs two forward passes a step.
+
+    The scheduler class is fixed by the baked model's scheduler_config.json, so a
+    first-order Euler run is chosen by replacing the instance, keeping the
+    configured schedule parameters. Unknown names keep the configured scheduler.
+    """
+    wanted = (name or "").strip().lower()
+    current = type(getattr(pipeline, "scheduler", None)).__name__
+    if not wanted or wanted in {"heun", "default"}:
+        return current
+    if wanted != "euler":
+        _log(f"unknown scheduler {name!r}; keeping {current}")
+        return current
+    from sparc3d.schedulers.flow_match_euler import FlowMatchEulerScheduler
+
+    if isinstance(pipeline.scheduler, FlowMatchEulerScheduler):
+        return "FlowMatchEulerScheduler"
+    try:
+        euler = FlowMatchEulerScheduler(
+            num_inference_steps=pipeline.scheduler.num_inference_steps,
+            sigma_min=pipeline.scheduler.sigma_min,
+            time_rescale_factor=pipeline.scheduler.time_rescale_factor,
+        )
+        pipeline.scheduler = euler
+        _log(f"scheduler: {type(pipeline.scheduler).__name__} (was {current})")
+        return "FlowMatchEulerScheduler"
+    except Exception as exc:
+        _log(f"scheduler swap to euler failed ({exc}); keeping {current}")
+        return current
 
 
 def _process_job(job_id: str) -> None:
@@ -351,7 +389,8 @@ def _process_job(job_id: str) -> None:
         _set_job(job_id, progress=10)
         _job_log(job_id, f"start resolution={job.resolution} steps={job.num_inference_steps} "
                           f"coarse_steps={job.coarse_steps} coarse_octree={job.coarse_octree} "
-                          f"remove_bg={job.remove_bg} target_faces={job.target_faces} seed={job.seed}")
+                          f"remove_bg={job.remove_bg} target_faces={job.target_faces} seed={job.seed} "
+                          f"scheduler={job.scheduler} prepare={job.prepare}")
         t0 = time.time()
         coarse_mesh = _generate_coarse(
             image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
@@ -366,7 +405,9 @@ def _process_job(job_id: str) -> None:
         # move it back afterwards; otherwise every later job decodes on the CPU.
         try:
             _coarse_off_gpu()
-            result = _refine(image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id)
+            result = _refine(
+                image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id, job.scheduler
+            )
             _job_log(job_id, "refine: done")
         finally:
             try:
@@ -378,6 +419,20 @@ def _process_job(job_id: str) -> None:
             from sparc3d.sparcubes.postprocess import postprocess_mesh
 
             mesh = postprocess_mesh(mesh, target_face_count=job.target_faces)
+        if job.prepare:
+            t0 = time.time()
+            try:
+                import postprocess as print_prep
+
+                mesh, report = print_prep.prepare(mesh, job.prepare_faces or job.target_faces, job.target_mm)
+                _set_job(job_id, prepare_report=report)
+                _job_log(job_id, "prepare: " + json.dumps(report, sort_keys=True))
+                _log(f"prepare done job={job_id} in {time.time() - t0:.1f}s {report}")
+            except Exception as exc:
+                # Print prep is an optimisation; the host still repairs what it gets.
+                _set_job(job_id, prepare_report={"error": f"{type(exc).__name__}: {exc}"})
+                _job_log(job_id, f"prepare skipped: {type(exc).__name__}: {exc}")
+                _log(f"prepare skipped job={job_id}: {exc}")
         glb_path = _job_dir(job_id) / "refined.glb"
         mesh.export(str(glb_path))
         _log(
@@ -468,6 +523,8 @@ class Handler(BaseHTTPRequestHandler):
                 "progress": job.progress,
                 "error": job.error,
                 "glb_url": f"{_public_base(self)}/jobs/{job.id}/output" if job.status == "done" else None,
+                "prepare": job.prepare_report,
+                "scheduler": job.scheduler,
             }
             self._send_json(HTTPStatus.OK, payload)
             return
@@ -528,6 +585,20 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             target_faces = 0
         target_faces = max(0, min(5_000_000, target_faces))
+        scheduler = (fields.get("scheduler", "heun") or "heun").strip().lower()
+        if scheduler not in {"heun", "euler"}:
+            scheduler = "heun"
+        prepare = fields.get("prepare", "1").strip().lower() not in {"0", "false", "no"}
+        try:
+            prepare_faces = int(fields.get("prepare_faces", "0"))
+        except ValueError:
+            prepare_faces = 0
+        prepare_faces = max(0, min(5_000_000, prepare_faces))
+        try:
+            target_mm = float(fields.get("target_mm", "225"))
+        except ValueError:
+            target_mm = 225.0
+        target_mm = max(20.0, min(300.0, target_mm))
 
         job_id = uuid.uuid4().hex[:12]
         job_dir = _job_dir(job_id)
@@ -547,6 +618,10 @@ class Handler(BaseHTTPRequestHandler):
             coarse_octree=coarse_octree,
             remove_bg=remove_bg,
             target_faces=target_faces,
+            scheduler=scheduler,
+            prepare=prepare,
+            prepare_faces=prepare_faces,
+            target_mm=target_mm,
         )
         with _jobs_lock:
             _jobs[job_id] = job

@@ -29,6 +29,7 @@ on:
       - "docker-hi3d/shims/**"
       - "docker-hi3d/arm64_smoke_test.py"
       - "docker-hi3d/server.py"
+      - "docker-hi3d/postprocess.py"
       - "docker-hi3d/bake_weights.py"
       - "docker-hi3d/warm_triton.py"
       - "docker-hi3d/remote_start_hi3d.sh"

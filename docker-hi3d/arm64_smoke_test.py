@@ -38,6 +38,7 @@ def check_imports() -> None:
     import diffusers
     import flash_attn
     import huggingface_hub
+    import fast_simplification  # noqa: F401
     import pymeshlab  # noqa: F401
     import rembg  # noqa: F401
     import spconv
@@ -231,10 +232,33 @@ def check_sparse_tensor() -> None:
     assert error < 1e-5
 
 
+def check_print_postprocess() -> None:
+    """The GPU print-prep path must run on this image, not fall back silently."""
+    import tempfile
+    import sys
+
+    sys.path.insert(0, "/app")
+    import trimesh
+    import postprocess
+
+    body = trimesh.creation.box(extents=[0.4, 0.4, 1.0])
+    body.apply_translation([0, 0, 0.5])
+    plate = trimesh.creation.box(extents=[1.0, 1.0, 0.01])
+    plate.apply_translation([0, 0, 0.005])
+    mesh = trimesh.util.concatenate([body, plate])
+
+    out, report = postprocess.prepare(mesh, target_faces=12)
+    print("print prep", report)
+    assert report["planesRemoved"] >= 1, report
+    assert report["decimator"], report
+    assert len(out.faces) <= len(mesh.faces)
+
+
 def main() -> None:
     check_torch()
     check_imports()
     check_pymeshlab()
+    check_print_postprocess()
     check_spconv()
     check_sparse_tensor()
     check_attention()
