@@ -250,8 +250,17 @@ def check_print_postprocess() -> None:
     out, report = postprocess.prepare(mesh, target_faces=12)
     print("print prep", report)
     assert report["planesRemoved"] >= 1, report
-    assert report["decimator"], report
     assert len(out.faces) <= len(mesh.faces)
+    assert out.is_watertight, report
+
+    dense = trimesh.creation.icosphere(subdivisions=4)
+    decimated, method = postprocess.decimate(dense, 500)
+    print("decimate", method, len(dense.faces), "->", len(decimated.faces))
+    assert method == "fast_simplification", (
+        "fast_simplification must be importable in this image; if it is missing the "
+        "GPU prep silently keeps 2M faces and the host pays for the cap"
+    )
+    assert len(decimated.faces) < len(dense.faces)
 
 
 def main() -> None:
