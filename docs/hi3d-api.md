@@ -32,6 +32,10 @@ tuning fields (all default to the values the image ran with before they existed)
 | `coarse_octree` | 64–512 | 256 | Coarse-stage octree resolution. Higher keeps more coarse structure for complex shapes; lower is faster. |
 | `remove_bg` | `1`/`0` | container `HI3D_REMOVE_BACKGROUND` | Whether to run background removal on the input before the coarse stage. |
 | `target_faces` | 0–5,000,000 | 0 | Simplify the refined mesh toward this triangle count before export. `0` keeps Hi3D's own per-resolution face target (1M at 512³/1024³, 2M at 1536³). |
+| `scheduler` | `heun`/`euler` | `heun` | Integrator for refinement. `euler` is first-order and roughly halves the forward passes (Heun evaluates two slopes per step), at an unmeasured geometry cost. |
+| `prepare` | `1`/`0` | `1` | Run print preparation on the GPU box: drop flat full-footprint components, clean, close holes, then voxel-repair into a watertight solid at full print pitch. The host skips its own (coarsened) voxel repair when the result is watertight. Decimation runs only when the image carries `fast-simplification` (the GPU images pin 0.2.0). |
+| `prepare_faces` | 0–5,000,000 | 0 | Face target for the GPU-side decimation; `0` falls back to `target_faces`. |
+| `target_mm` | 20–300 | 225 | Print height the preparation voxel-repairs toward; Hi3D's GLB is unit-normalized, so the pitch is only meaningful after scaling to this height. |
 
 Unknown fields are ignored; every field is clamped to its range rather than rejected.
 
@@ -51,13 +55,17 @@ Unknown fields are ignored; every field is clamped to its range rather than reje
   "status": "queued | running | done | failed",
   "progress": 42,
   "error": "optional message",
-  "glb_url": "https://.../refined.glb"
+  "glb_url": "https://.../refined.glb",
+  "scheduler": "FlowMatchHeunScheduler",
+  "prepare": {"facesBefore": 2000000, "facesAfter": 2143488, "watertight": true, "voxel": {"pitch": 0.6, "faces": 2143488, "seconds": 39.1}, "seconds": 51.3}
 }
 ```
 
 - `progress` is 0–100.
 - `glb_url` is optional; if present it is the direct download link for the refined GLB
   when `status` is `done`.
+- `prepare` reports what the GPU-side print preparation did; `watertight` there is what
+  lets the host skip its own repair.
 
 ### `GET {base}/jobs/{id}/output` — download
 
@@ -69,11 +77,13 @@ When `status` is `done` and no `glb_url` was given, Modefy fetches the binary
 - The workspace generates its own coarse mesh internally (Hi3D's
   `demo/image_to_mesh.py` paths Hunyuan3D-2 mini coarse, then refinement). Modefy sends
   only the image and the resolution/steps/seed settings.
-- The returned GLB is a single geometry mesh (or a scene of meshes), **Z-up** (height
-  along `+Z`), recentered and unit-normalized. Hi3D's native output is recentered and
+- The returned GLB is a single geometry mesh (or a scene of meshes), recentered and
   normalized to unit maximum radius, so Modefy scales it to the requested millimetre
-  height.
-- Modefy's `HI3D_UP_AXIS=y` env flips a Y-up GLB to Z-up before the print pipeline.
+  height. **Axis note:** measured width profiles of real Hi3D refinements show the
+  legs→waist→shoulders→head layering along **Y** (glTF's up axis), so the default
+  `HI3D_UP_AXIS=z` treats the depth as height and produces a flat, over-wide model.
+  The default is left unchanged for compatibility; set `HI3D_UP_AXIS=y` to correct it.
+- Modefy's `HI3D_UP_AXIS` env (or the `hi3dUpAxis` job option) selects the up axis.
 
 ## Environment
 

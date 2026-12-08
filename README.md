@@ -88,7 +88,8 @@ HY3D_WEIGHTS_DIR=/opt/modefy/weights-hunyuan
 HI3D_API_URL=https://...       # enables the Hi3D engine
 HI3D_API_TOKEN=...             # optional Bearer token
 HI3D_STEPS=25                  # num_inference_steps sent to the workspace
-HI3D_UP_AXIS=z                 # z (default) or y to flip a Y-up GLB to Z-up
+HI3D_SCHEDULER=heun            # heun (default) or euler; euler is ~2x faster on refinement
+HI3D_UP_AXIS=z                 # z (default) or y: Hi3D's GLB measures Y-up (see docs/hi3d-api.md)
 HI3D_TIMEOUT_SECONDS=5400
 HI3D_POLL_SECONDS=20
 ```
