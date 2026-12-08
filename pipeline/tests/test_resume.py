@@ -144,3 +144,21 @@ def test_resume_skips_gpu_when_refine_is_checkpointed(monkeypatch, tmp_path):
         assert os.path.exists(os.path.join(job_dir, name))
     ckpt = json.loads((tmp_path / "checkpoint.json").read_text())
     assert ckpt["hi3d-refine"]["url"] == "http://gpu/jobs/x"
+
+
+def test_refine_checkpoint_carries_the_gpu_prepare_report(tmp_path):
+    """A resumed job must not lose what the GPU already did to the surface.
+
+    Without the report, the host falls back to its own coarse voxel repair and
+    re-creates the blockiness the GPU prep exists to prevent.
+    """
+    job_dir = str(tmp_path)
+    glb = tmp_path / "hi3d_refined.glb"
+    glb.write_bytes(b"glTF-payload")
+    report = {"printReady": True, "inPlaceRepair": True, "closure": {"boundaryEdges": 0, "pinchedEdges": 6, "edgeLimit": 1493}}
+    run_job._checkpoint_put(job_dir, "hi3d-refine", "k1", str(glb), url="http://box/jobs/1", prepare=report)
+
+    found = run_job._checkpoint_get(job_dir, "hi3d-refine", ["k1"])
+    assert found is not None
+    assert found["prepare"] == report
+    assert found["url"] == "http://box/jobs/1"

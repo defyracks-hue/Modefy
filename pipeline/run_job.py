@@ -1143,7 +1143,12 @@ def main() -> None:
                 vast_hi3d_mark_idle()
             refined_glb = out["glb"]
             hi3d_url = str(out.get("url") or "")
-            _checkpoint_put(args.dir, "hi3d-refine", refine_key, refined_glb, url=hi3d_url)
+            _checkpoint_put(
+                args.dir, "hi3d-refine", refine_key, refined_glb, url=hi3d_url,
+                # Resuming must not lose what the GPU already did: without this a
+                # resumed job falls back to the host's coarse voxel repair.
+                prepare=(out or {}).get("prepare"),
+            )
         emit(86, "Loading refined geometry")
         mesh = trimesh.load(refined_glb, force="mesh", process=False)
         if isinstance(mesh, trimesh.Scene):
@@ -1162,7 +1167,9 @@ def main() -> None:
             mesh.apply_transform(
                 np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
             )
-        prepared_report = (out or {}).get("prepare") if not reused else None
+        prepared_report = (out or {}).get("prepare") if not reused else (reused.get("prepare") or None)
+        if reused and not prepared_report:
+            print("No GPU print-prep report in the checkpoint; the host repairs the mesh.", file=sys.stderr, flush=True)
         # The GPU reports printReady when its print prep finished, whatever route it
         # took; `watertight` alone is False for an in-place repair, which would send
         # the detail-preserving surface to the host's coarser voxel repair.
