@@ -286,6 +286,34 @@ function safeId(id: string) {
   return /^[a-z0-9]{6,40}$/i.test(id);
 }
 
+function hasHi3dCheckpoint(job: Job): boolean {
+  for (const name of ["checkpoint.json", "hi3d_refined.glb"]) {
+    const file = join(jobDir(job.id), name);
+    try {
+      if (existsSync(file) && statSync(file).size > 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
+async function cancelRemoteHi3dJob(id: string): Promise<void> {
+  // The GPU box keeps working on a job after Modefy stops listening, and its
+  // worker is a single thread: one orphaned POST blocks every later job until it
+  // finishes. Tell the box to stop it, using the id the box reported back.
+  const box = String((readJob(id)?.stats as Record<string, unknown> | undefined)?.hi3dBoxJob || "").trim();
+  const base = String(process.env.HI3D_API_URL || "").trim().replace(/\/$/, "");
+  if (!box || !base) return;
+  try {
+    const res = await fetch(`${base}/jobs/${box}/cancel`, {
+      method: "POST",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) console.error(`Hi3D cancel for ${box} answered ${res.status}`);
+  } catch (exc) {
+    console.error(`Hi3D cancel for ${box} failed: ${exc}`);
+  }
+}
+
 async function deleteKaggleKernel(id: string) {
   const meta = join(jobDir(id), "kaggle", "kernel", "kernel-metadata.json");
   if (!existsSync(meta)) return;
@@ -1045,8 +1073,12 @@ const server = Bun.serve({
             active?.proc?.kill();
             job.status = "cancelled";
             job.stage = "Cancelled";
+            // What the run already checkpointed stays resumable; otherwise a
+            // cancelled render throws away the GPU work it paid for.
+            job.resumable = job.phase === "render" && hasHi3dCheckpoint(job);
             writeJob(job);
             await deleteKaggleKernel(id);
+            await cancelRemoteHi3dJob(id);
             return json({ job });
           }
           const queuedAt = queue.indexOf(id);

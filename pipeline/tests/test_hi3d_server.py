@@ -314,3 +314,57 @@ def test_process_job_writes_job_log(monkeypatch, tmp_path, fake_torch):
     log = (tmp_path / job_id / "job.log").read_text()
     assert "simulated GPU fault" in log
     assert server._jobs[job_id].status == "failed"
+
+
+def test_cancel_marks_the_job_and_stops_at_the_next_step(api_server):
+    """A cancel must stop a running job, not just record it.
+
+    Modefy kills its own process and walks away, but the box keeps a single
+    worker thread: an orphaned job blocks every later job until it finishes.
+    """
+    content_type, body = _multipart(
+        "image", "in.png", b"pngdata", fields={"resolution": "1024", "num_inference_steps": "20"}
+    )
+    req = Request(f"{api_server}/jobs", data=body, headers={"Content-Type": content_type}, method="POST")
+    with urlopen(req, timeout=10) as resp:
+        job_id = json.loads(resp.read().decode("utf-8"))["id"]
+
+    cancel = Request(f"{api_server}/jobs/{job_id}/cancel", data=b"", method="POST")
+    with urlopen(cancel, timeout=10) as resp:
+        assert resp.status == 200
+        assert json.loads(resp.read().decode("utf-8"))["cancelled"] is True
+
+    assert server._get_job(job_id).cancelled is True
+    with pytest.raises(server._JobCancelled):
+        server._check_cancel(job_id)
+
+
+def test_cancel_unknown_job_is_404(api_server):
+    cancel = Request(f"{api_server}/jobs/nosuchjob01/cancel", data=b"", method="POST")
+    try:
+        urlopen(cancel, timeout=10)
+    except Exception as exc:
+        assert getattr(exc, "code", None) == 404, exc
+    else:
+        raise AssertionError("cancelling an unknown job must 404")
+
+
+def test_cancelled_before_start_never_touches_the_gpu(tmp_path, monkeypatch):
+    """The pre-flight cancel must short-circuit before the coarse model is loaded."""
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path / "jobs2")
+    server.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = server._job_dir("cancelled01")
+    (job_dir / "input.png").write_bytes(b"pngdata")
+    job = server.Job(id="cancelled01", status="queued", input_path=job_dir / "input.png", remove_bg=False)
+    with server._jobs_lock:
+        server._jobs["cancelled01"] = job
+
+    def boom(*a, **k):
+        raise AssertionError("a cancelled job must not run the pipeline")
+
+    monkeypatch.setattr(server, "_generate_coarse", boom)
+    with server._jobs_lock:
+        server._jobs["cancelled01"].cancelled = True
+    server._process_job("cancelled01")
+    assert server._get_job("cancelled01").status == "cancelled"
+    assert "cancelled before start" in (job_dir / "job.log").read_text()

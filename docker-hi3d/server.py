@@ -91,6 +91,18 @@ class Job:
     target_mm: float = 225.0
     prepare_report: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
+    cancelled: bool = False
+
+
+class _JobCancelled(Exception):
+    pass
+
+
+def _check_cancel(job_id: str) -> None:
+    """Stop a job the caller gave up on instead of finishing it for nobody."""
+    job = _get_job(job_id)
+    if job and job.cancelled:
+        raise _JobCancelled(f"job {job_id} cancelled by the caller")
 
 
 _jobs: dict[str, Job] = {}
@@ -317,6 +329,7 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
         except Exception:
             pct = 50
         _set_job(job_id, progress=min(95, max(30, pct)))
+        _check_cancel(job_id)
 
     _set_job(job_id, progress=30)
     started = time.time()
@@ -374,6 +387,10 @@ def _process_job(job_id: str) -> None:
     job = _get_job(job_id)
     if not job or not job.input_path:
         _set_job(job_id, status="failed", error="missing input")
+        return
+    if job.cancelled:
+        _set_job(job_id, status="cancelled", error=None)
+        _job_log(job_id, "cancelled before start")
         return
     try:
         from PIL import Image
@@ -442,6 +459,9 @@ def _process_job(job_id: str) -> None:
         )
         _set_job(job_id, status="done", progress=100, glb_path=glb_path, error=None)
         _job_log(job_id, f"done glb={glb_path.name} bytes={glb_path.stat().st_size} faces={len(mesh.faces)}")
+    except _JobCancelled:
+        _set_job(job_id, status="cancelled", error=None)
+        _job_log(job_id, "cancelled")
     except Exception as exc:
         _set_job(job_id, status="failed", error=f"{type(exc).__name__}: {exc}", progress=min(job.progress, 99))
         _job_log(job_id, f"failed {type(exc).__name__}: {exc}")
@@ -532,6 +552,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path.rstrip("/") or "/"
+        if path.startswith("/jobs/") and path.endswith("/cancel"):
+            job_id = path[len("/jobs/") : -len("/cancel")]
+            if not _get_job(job_id):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            _set_job(job_id, cancelled=True)
+            _job_log(job_id, "cancel requested by the caller")
+            _log(f"cancel requested job={job_id}")
+            self._send_json(HTTPStatus.OK, {"id": job_id, "cancelled": True})
+            return
         if path != "/jobs":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return

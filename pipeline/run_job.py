@@ -1184,6 +1184,7 @@ def main() -> None:
             mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started,
             int(settings["resolution"]), flux_note or "Hi3D geometry refinement", "Hi3D v1.0", files,
             extra={"hi3d": hi3d_url, "resumed": bool(reused), "precleaned": precleaned,
+                   "hi3dBoxJob": (out or {}).get("id") if not reused else None,
                    "gpuPrepare": prepared_report or {}},
             precleaned=precleaned,
         )
