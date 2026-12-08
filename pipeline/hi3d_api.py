@@ -104,6 +104,18 @@ def _submit(image, settings):
         fields.append(("remove_bg", "1" if settings["remove_bg"] else "0"))
     if "target_faces" in settings:
         fields.append(("target_faces", str(int(settings["target_faces"]))))
+    # "heun" (default) or "euler": a first-order integrator halves the forward
+    # passes of the refine stage, the stage that dominates a job.
+    scheduler = str(settings.get("scheduler") or "").strip().lower()
+    if scheduler:
+        fields.append(("scheduler", scheduler))
+    # Clean, de-plane and decimate on the GPU box so the 4-core host can skip its
+    # single-threaded voxel repair when the mesh comes back watertight.
+    fields.append(("prepare", "1" if settings.get("prepare", True) else "0"))
+    if settings.get("prepare_faces"):
+        fields.append(("prepare_faces", str(int(settings["prepare_faces"]))))
+    if settings.get("target_mm"):
+        fields.append(("target_mm", str(float(settings["target_mm"]))))
     payload, ctype = _multipart(fields, {"image": (image, os.path.basename(image))})
     try:
         with _request(_base() + "/jobs", method="POST", headers={"Content-Type": ctype}, data=payload) as resp:
@@ -183,4 +195,10 @@ def generate(image, job_dir, emit, job_id, settings=None):
             json.dump(meta, fh)
     except OSError as exc:
         print(f"Could not write {glb}.json: {exc}", file=sys.stderr, flush=True)
-    return {"glb": glb, "id": job, "url": _base() + "/jobs/" + job}
+    return {
+        "glb": glb,
+        "id": job,
+        "url": _base() + "/jobs/" + job,
+        "prepare": status.get("prepare") or {},
+        "scheduler": status.get("scheduler") or str((settings or {}).get("scheduler") or ""),
+    }

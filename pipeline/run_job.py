@@ -74,6 +74,11 @@ def hi3d_settings(opts: dict) -> dict:
         seed = os.environ.get("HI3D_SEED")
     if seed not in (None, ""):
         settings["seed"] = int(seed)
+    scheduler = str(opts.get("hi3dScheduler") or os.environ.get("HI3D_SCHEDULER") or "").strip().lower()
+    if scheduler in {"heun", "euler"}:
+        settings["scheduler"] = scheduler
+    settings["prepare"] = bool(opts.get("hi3dPrepare", True))
+    settings["target_mm"] = float(opts.get("heightMm", 100) or 100)
     return settings
 
 
@@ -109,6 +114,28 @@ def emit(pct: float, msg: str) -> None:
 
 CHECKPOINT_VERSION = 1
 
+# The refine key must hash only what defines the GPU geometry. Presentation and
+# print settings (prepare, prepare_faces, target_mm, target_faces) are applied
+# around the cached GLB, so changing one must never strand a finished rental.
+REFINE_KEY_FIELDS = (
+    "resolution",
+    "num_inference_steps",
+    "seed",
+    "coarse_steps",
+    "coarse_octree",
+    "remove_bg",
+    "scheduler",
+)
+HUNYUAN_KEY_FIELDS = (
+    "steps",
+    "guidance_scale",
+    "octree_resolution",
+    "num_chunks",
+    "max_faces",
+    "texture_views",
+    "texture_resolution",
+)
+
 
 def _file_digest(path: str) -> str:
     h = hashlib.sha256()
@@ -116,6 +143,14 @@ def _file_digest(path: str) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _generation_settings(settings: dict) -> dict:
+    return {k: settings[k] for k in REFINE_KEY_FIELDS if k in settings}
+
+
+def _refine_key(settings: dict, inputs: list[str]) -> str:
+    return _fingerprint("hi3d-refine", {"engine": "hi3d", "settings": _generation_settings(settings)}, inputs)
 
 
 def _fingerprint(stage: str, settings: dict, inputs: list[str]) -> str:
@@ -128,6 +163,27 @@ def _fingerprint(stage: str, settings: dict, inputs: list[str]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _generation_settings(settings: dict) -> dict:
+    return {k: settings[k] for k in REFINE_KEY_FIELDS if k in settings}
+
+
+def _refine_key(settings: dict, inputs: list[str]) -> str:
+    return _fingerprint("hi3d-refine", {"engine": "hi3d", "settings": _generation_settings(settings)}, inputs)
+
+
+def _refine_key_candidates(settings: dict, inputs: list[str]) -> list[str]:
+    """Keys to try when resuming: the stable one first, then older formats.
+
+    Checkpoints written before the key was restricted, or while presentation
+    settings were still hashed in, must keep resuming instead of re-renting.
+    """
+    keys = [_refine_key(settings, inputs)]
+    stripped = {k: v for k, v in settings.items() if k not in {"prepare", "prepare_faces", "target_mm"}}
+    for variant in (stripped, settings):
+        keys.append(_fingerprint("hi3d-refine", {"engine": "hi3d", "settings": variant}, inputs))
+    return list(dict.fromkeys(keys))
+
+
 def _checkpoints(job_dir: str) -> dict:
     try:
         with open(os.path.join(job_dir, CHECKPOINT_NAME)) as fh:
@@ -137,9 +193,16 @@ def _checkpoints(job_dir: str) -> dict:
         return {}
 
 
-def _checkpoint_get(job_dir: str, stage: str, key: str) -> dict | None:
-    entry = _checkpoints(job_dir).get(stage)
-    if not isinstance(entry, dict) or entry.get("key") != key:
+def _checkpoint_get(job_dir: str, stage: str, key: str | list[str]) -> dict | None:
+    keys = [key] if isinstance(key, str) else list(key)
+    entries = _checkpoints(job_dir)
+    entry = None
+    for candidate in keys:
+        found = entries.get(stage)
+        if isinstance(found, dict) and found.get("key") == candidate:
+            entry = found
+            break
+    if not isinstance(entry, dict):
         return None
     name = entry.get("file")
     path = os.path.join(job_dir, os.path.basename(str(name or "")))
@@ -719,7 +782,7 @@ def process_hunyuan(
 
 
 def _finalize_export(
-    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None
+    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None, precleaned=False
 ):
     emit(82, "Preparing print geometry")
     raw_extent = mesh.extents
@@ -730,7 +793,12 @@ def _finalize_export(
     mb = mesh.bounds
     mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
 
-    mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
+    if precleaned:
+        # The GPU already produced a watertight solid, so the voxel repair is
+        # skipped; the exporter's own face cap still applies below.
+        mesh_print = clean_mesh(mesh.copy())
+    else:
+        mesh_print = _repair_print_mesh(mesh.copy(), target_mm, detail)
 
     if base:
         mesh_print = flatten_base(mesh_print, target_mm, base_cut_mm)
@@ -948,9 +1016,12 @@ def main() -> None:
         settings = hunyuan_detail_settings({**opts, "quality": "portrait"} if portrait else opts)
         # Kaggle is slow and billed by the minute; keep its GLB so a job killed in
         # the local export stage resumes there instead of renting the GPU again.
+        # Hash only what Kaggle actually consumes; print-side keys in settings
+        # (texture, prepare, target_mm) are applied locally to the cached GLB.
         kaggle_key = _fingerprint(
             "hunyuan-kaggle",
-            {"engine": "hunyuan", "portrait": portrait, "settings": settings,
+            {"engine": "hunyuan", "portrait": portrait,
+             "settings": {k: settings[k] for k in HUNYUAN_KEY_FIELDS if k in settings},
              "views": {k: os.path.basename(v) for k, v in sorted(views.items())}},
             [mesh_input, prepared],
         )
@@ -1021,12 +1092,12 @@ def main() -> None:
         # The refine GLB is the expensive half of the job (the GPU rental). Reuse a
         # finished one when the source photo and the generation settings are the
         # same, so a job killed during local export resumes without a new rental.
-        refine_key = _fingerprint("hi3d-refine", {"engine": "hi3d", "settings": settings}, [mesh_input])
-        reused = _checkpoint_get(args.dir, "hi3d-refine", refine_key)
+        refine_key = _refine_key(settings, [mesh_input])
+        reused = _checkpoint_get(args.dir, "hi3d-refine", _refine_key_candidates(settings, [mesh_input]))
         if not reused:
             # A refine GLB left by an older run has no checkpoint. Its .json sidecar
-            # records the input digest and job id it was downloaded for, so adopt it
-            # only when both match; otherwise the GPU runs again.
+            # records the input digest and the generation settings it was produced
+            # with, so adopt it only when both match; otherwise the GPU runs again.
             sidecar = os.path.join(args.dir, "hi3d_refined.glb.json")
             legacy = os.path.join(args.dir, "hi3d_refined.glb")
             try:
@@ -1038,7 +1109,7 @@ def main() -> None:
                 os.path.isfile(legacy)
                 and os.path.getsize(legacy) > 0
                 and meta.get("input") == _file_digest(mesh_input)
-                and meta.get("settings") == settings
+                and _generation_settings(meta.get("settings") or {}) == _generation_settings(settings)
             ):
                 reused = {"path": legacy, "url": str(meta.get("url") or "")}
                 _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, url=meta.get("url", ""))
@@ -1082,20 +1153,25 @@ def main() -> None:
             mesh = geoms[0] if len(geoms) == 1 else trimesh.util.concatenate(geoms)
         if len(mesh.vertices) == 0:
             fail("Hi3D returned an empty mesh")
-        # The GPU image already simplified toward target_faces; if it could not
-        # (or this GLB came from a workspace without that step), reduce it here so
-        # the shared exporter still honours the requested budget.
-        if settings.get("target_faces") and len(mesh.faces) > settings["target_faces"]:
-            mesh = _cap_faces(mesh, int(settings["target_faces"]))
-        if (os.environ.get("HI3D_UP_AXIS") or "z").lower() == "y":
+        # Hi3D appears to export Y-up (glTF's convention) while the print pipeline
+        # works Z-up; measured widths per axis on real meshes show the legs -> waist
+        # -> shoulders -> head profile along Y. The default stays "z" (unchanged
+        # behaviour); set HI3D_UP_AXIS=y or the hi3dUpAxis option to correct it.
+        if (os.environ.get("HI3D_UP_AXIS") or str(opts.get("hi3dUpAxis") or "z")).lower() == "y":
             mesh = mesh.copy()
             mesh.apply_transform(
                 np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
             )
+        prepared_report = (out or {}).get("prepare") if not reused else None
+        precleaned = bool(prepared_report and prepared_report.get("watertight"))
+        if settings.get("target_faces") and len(mesh.faces) > settings["target_faces"]:
+            mesh = _cap_faces(mesh, int(settings["target_faces"]))
         stats, files = _finalize_export(
             mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started,
             int(settings["resolution"]), flux_note or "Hi3D geometry refinement", "Hi3D v1.0", files,
-            extra={"hi3d": hi3d_url, "resumed": bool(reused)},
+            extra={"hi3d": hi3d_url, "resumed": bool(reused), "precleaned": precleaned,
+                   "gpuPrepare": prepared_report or {}},
+            precleaned=precleaned,
         )
         return
 

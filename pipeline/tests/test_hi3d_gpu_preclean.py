@@ -1,0 +1,84 @@
+import json
+import os
+import sys
+
+import numpy as np
+import trimesh
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import run_job
+
+
+def _job_dir(tmp_path, options):
+    Image.new("RGB", (48, 48), (90, 140, 200)).save(tmp_path / "input.png")
+    (tmp_path / "job.json").write_text(
+        json.dumps({"id": "gpu1", "options": options, "source": "input.png"})
+    )
+    return str(tmp_path)
+
+
+def test_watertight_gpu_report_skips_host_repair(monkeypatch, tmp_path):
+    job_dir = _job_dir(
+        tmp_path,
+        {"engine": "hi3d", "quality": "fine", "rig": "none", "texture": False,
+         "hi3dPrepare": True, "hi3dScheduler": "euler", "heightMm": 225},
+    )
+    body = trimesh.creation.icosphere(subdivisions=3, radius=0.6)
+    body.apply_transform(np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], dtype=np.float64))
+    glb = tmp_path / "hi3d_refined.glb"
+    body.export(str(glb))
+
+    def fake_ensure(emit=None, **k):
+        return "http://gpu.local"
+
+    def fake_generate(image, job_dir_, emit, job_id, settings=None):
+        assert settings["prepare"] is True
+        assert settings["scheduler"] == "euler"
+        return {
+            "glb": str(glb),
+            "id": "gpu1",
+            "url": "http://gpu.local/jobs/gpu1",
+            "prepare": {"watertight": True, "facesAfter": len(body.faces), "voxel": {"pitch": 0.6}},
+            "scheduler": "FlowMatchEulerScheduler",
+        }
+
+    import hi3d_api
+    import vast_hi3d
+
+    monkeypatch.setattr(hi3d_api, "configured", lambda: True)
+    monkeypatch.setattr(vast_hi3d, "configured", lambda: False)
+    monkeypatch.setattr(vast_hi3d, "ensure_ready", fake_ensure)
+    monkeypatch.setattr(vast_hi3d, "mark_active", lambda: None)
+    monkeypatch.setattr(vast_hi3d, "mark_idle", lambda: None)
+    monkeypatch.setattr(hi3d_api, "generate", fake_generate)
+
+    def boom(*a, **k):
+        raise AssertionError("host voxel repair must be skipped when the GPU reports watertight")
+
+    monkeypatch.setattr(run_job, "_repair_print_mesh", boom)
+
+    sys.argv = [
+        "run_job.py",
+        "--dir", job_dir,
+        "--image", os.path.join(job_dir, "input.png"),
+        "--stage", "render",
+    ]
+    run_job.main()
+
+    ckpt = json.loads((tmp_path / "checkpoint.json").read_text())
+    assert ckpt["hi3d-refine"]["file"] == "hi3d_refined.glb"
+    assert os.path.exists(os.path.join(job_dir, "model.stl"))
+    assert os.path.exists(os.path.join(job_dir, "model.glb"))
+
+
+def test_settings_carry_scheduler_prepare_and_target_mm():
+    settings = run_job.hi3d_settings(
+        {"quality": "fine", "hi3dScheduler": "euler", "hi3dPrepare": False, "heightMm": 225}
+    )
+    assert settings["scheduler"] == "euler"
+    assert settings["prepare"] is False
+    assert settings["target_mm"] == 225.0
+    assert "scheduler" not in run_job.hi3d_settings({"quality": "fine"})
+    assert run_job.hi3d_settings({"quality": "fine"})["prepare"] is True
