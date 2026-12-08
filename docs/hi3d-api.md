@@ -138,10 +138,24 @@ Set in `/etc/modefy/modefy.env`:
 | `HI3D_VAST_IDLE_SECONDS` | destroy instance after this many idle seconds (default 300) |
 | `HI3D_VAST_STATE_PATH` | lifecycle state file (default `/var/lib/modefy/hi3d-vast.json`) |
 | `HI3D_VAST_PORT` | container API port (default 8080) |
+| `HI3D_VAST_LABEL` | label every rental carries, and the label the reuse check looks for (default `modefy-hi3d`) |
+| `HI3D_VAST_MIN_DOWN_MBPS` | skip offers slower than this on download (default 1500; `0` disables) |
 | `HI3D_VAST_SWEEP_MS` | server sweeper interval ms (default 60000) |
 
 Modefy rents no Vast volume and never sends one on the create request; instance disk is
 ephemeral and destroyed with the instance.
+
+Before renting, `ensure_ready` always lists the account's instances and reuses a live
+Modefy one (`label=modefy-hi3d` or the configured `HI3D_VAST_IMAGE`) instead of creating
+a second GPU, even when the state file is empty. It refuses to rent while that listing
+fails, and it refuses to rent alongside an instance it cannot reach: destroy that one
+first with `--destroy`. `HI3D_VAST_LABEL` (default `modefy-hi3d`) sets the label every
+rental carries and therefore the label the reuse check looks for.
+
+The image is ~17 GB and one baked-weights layer is 13 GB, so offer selection prefers
+hosts with `inet_down >= HI3D_VAST_MIN_DOWN_MBPS` (default 1500); hosts at ~500 Mbps
+retry that layer for many minutes and can fail the pull outright. If no fast host
+exists the cheapest one is still used rather than failing the job.
 
 Lifecycle commands:
 
