@@ -272,14 +272,15 @@ def check_print_postprocess() -> None:
 
 
 def check_tbb() -> None:
-    """numba's TBB layer needs TBB_INTERFACE_VERSION >= 12060.
+    """numba's TBB layer needs TBB_INTERFACE_VERSION >= 12060 when it finds one.
 
-    pymeshlab bundles its own outdated libtbb, which numba's CDLL lookup can
-    pick up ahead of the system one, so the image installs libtbb12 and this
-    check fails the build instead of warning once per job.
+    pymeshlab bundles an outdated libtbb that can shadow the distro library for
+    numba's CDLL lookup, which disables the layer with a warning on every import.
+    A missing TBB is fine: numba falls back to another threading layer silently.
     """
     from ctypes import CDLL, c_int
 
+    found = []
     for name in ("libtbb.so.12", "libtbb.so.2"):
         try:
             lib = CDLL(name)
@@ -289,10 +290,11 @@ def check_tbb() -> None:
         version = lib.TBB_runtime_interface_version
         version.restype = c_int
         value = version()
+        found.append(value)
         print(f"tbb: {name} TBB_INTERFACE_VERSION={value}")
         assert value >= 12060, f"{name} is too old for numba ({value} < 12060)"
-        return
-    raise AssertionError("no libtbb.so.12 or libtbb.so.2 found in the image")
+    if not found:
+        print("tbb: not installed; numba uses another threading layer")
 
 
 def main() -> None:
