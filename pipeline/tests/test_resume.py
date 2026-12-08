@@ -82,6 +82,39 @@ def test_resume_adopts_legacy_refine_with_matching_sidecar(monkeypatch, tmp_path
     assert ckpt["hi3d-refine"]["url"] == "http://gpu/old"
 
 
+def test_fresh_hi3d_job_calls_generate_and_checkpoints(monkeypatch, tmp_path):
+    job_dir = _job_dir(tmp_path)
+    refine = tmp_path / "hi3d_refined.glb"
+    trimesh.creation.box(extents=[2.0, 4.0, 6.0]).export(str(refine))
+
+    calls = []
+
+    def fake_generate(image, out_dir, emit, job_id, settings=None):
+        calls.append({"image": image, "dir": out_dir, "id": job_id, "settings": settings})
+        return {"glb": str(refine), "url": "http://gpu/jobs/fresh"}
+
+    import hi3d_api
+    import vast_hi3d
+
+    monkeypatch.setattr(hi3d_api, "configured", lambda: False)
+    monkeypatch.setattr(vast_hi3d, "configured", lambda: True)
+    monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda emit=None: "http://gpu:8080")
+    monkeypatch.setattr(vast_hi3d, "mark_active", lambda: None)
+    monkeypatch.setattr(vast_hi3d, "mark_idle", lambda: None)
+    monkeypatch.setattr(hi3d_api, "generate", fake_generate)
+
+    sys.argv = ["run_job.py", "--dir", job_dir, "--image", os.path.join(job_dir, "input.png"), "--stage", "render"]
+    run_job.main()
+
+    assert len(calls) == 1
+    assert calls[0]["id"] == "resume1"
+    assert calls[0]["image"].endswith("source.png")
+    for name in ("model.stl", "model.obj", "model.glb"):
+        assert os.path.exists(os.path.join(job_dir, name))
+    ckpt = json.loads((tmp_path / "checkpoint.json").read_text())
+    assert ckpt["hi3d-refine"]["url"] == "http://gpu/jobs/fresh"
+
+
 def test_resume_skips_gpu_when_refine_is_checkpointed(monkeypatch, tmp_path):
     job_dir = _job_dir(tmp_path)
     refine = tmp_path / "hi3d_refined.glb"

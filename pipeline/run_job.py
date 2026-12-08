@@ -1009,7 +1009,7 @@ def main() -> None:
         return
 
     if engine == "hi3d":
-        from hi3d_api import configured as hi3d_api_configured
+        from hi3d_api import configured as hi3d_api_configured, generate as hi3d_generate
         from vast_hi3d import (
             configured as vast_hi3d_configured,
             ensure_ready as vast_hi3d_ensure_ready,
