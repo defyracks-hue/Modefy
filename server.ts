@@ -585,6 +585,9 @@ function parseOptions(form: FormData) {
     hi3dCoarseOctree: num(form.get("hi3dCoarseOctree"), 256, 64, 512),
     hi3dRemoveBg: String(form.get("hi3dRemoveBg") || "on") !== "off",
     hi3dTargetFaces: num(form.get("hi3dTargetFaces"), 0, 0, 5_000_000),
+    hi3dScheduler: (() => { const v = String(form.get("hi3dScheduler") || "heun"); return v === "euler" ? "euler" : "heun"; })(),
+    hi3dPrepare: String(form.get("hi3dPrepare") || "on") !== "off",
+    hi3dUpAxis: (() => { const v = String(form.get("hi3dUpAxis") || "z"); return v === "y" ? "y" : "z"; })(),
   };
 }
 
@@ -810,7 +813,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=25`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=26`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1121,6 +1124,13 @@ const server = Bun.serve({
           clampOption("hi3dCoarseSteps", 1, 80);
           clampOption("hi3dCoarseOctree", 64, 512);
           clampOption("hi3dTargetFaces", 0, 5_000_000);
+          if (body.hi3dScheduler !== undefined) {
+            job.options.hi3dScheduler = body.hi3dScheduler === "euler" ? "euler" : "heun";
+          }
+          if (body.hi3dPrepare !== undefined) job.options.hi3dPrepare = Boolean(body.hi3dPrepare);
+          if (body.hi3dUpAxis !== undefined) {
+            job.options.hi3dUpAxis = body.hi3dUpAxis === "y" ? "y" : "z";
+          }
           if (body.hi3dSeed !== undefined) {
             if (body.hi3dSeed === null || body.hi3dSeed === "") job.options.hi3dSeed = null;
             else if (Number.isInteger(Number(body.hi3dSeed))) job.options.hi3dSeed = Number(body.hi3dSeed);

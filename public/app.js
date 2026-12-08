@@ -554,6 +554,9 @@ async function generate() {
   fd.append("engine", path === "multiview" ? "hunyuan" : $("engine").value);
   if (path !== "multiview" && $("engine").value === "hi3d") {
     fd.append("hi3dSteps", $("hi3d-steps").value);
+    fd.append("hi3dScheduler", $("hi3d-scheduler").value);
+    fd.append("hi3dUpAxis", $("hi3d-upaxis").value);
+    fd.append("hi3dPrepare", $("hi3d-prepare").value);
     fd.append("hi3dCoarseSteps", $("hi3d-coarse-steps").value);
     fd.append("hi3dCoarseOctree", $("hi3d-coarse-octree").value);
     fd.append("hi3dTargetFaces", String(hi3dFaceMap[Number($("hi3d-faces").value)] ?? 0));
@@ -699,6 +702,9 @@ function showReview(job, scroll = false) {
     $("review-hi3d-steps").value = String(Math.max(10, Math.min(50, steps)));
     $("review-hi3d-steps-out").textContent = String($("review-hi3d-steps").value);
     setRangeFill($("review-hi3d-steps"));
+    $("review-hi3d-scheduler").value = job.options?.hi3dScheduler === "euler" ? "euler" : "heun";
+    $("review-hi3d-upaxis").value = job.options?.hi3dUpAxis === "y" ? "y" : "z";
+    $("review-hi3d-prepare").value = job.options?.hi3dPrepare === false ? "off" : "on";
   }
   $("review-switch").textContent = multi ? "Use single image instead" : "Use three FLUX views";
   $("review-prompt").value = String(job.options?.stylePrompt || "");
@@ -785,7 +791,12 @@ async function confirmReview() {
     changeStrength: Number($("review-strength").value) / 100,
     texture: $("review-texture").value === "on",
   };
-  if (isHi3d) patch.hi3dSteps = Number($("review-hi3d-steps").value);
+  if (isHi3d) {
+    patch.hi3dSteps = Number($("review-hi3d-steps").value);
+    patch.hi3dScheduler = $("review-hi3d-scheduler").value;
+    patch.hi3dUpAxis = $("review-hi3d-upaxis").value;
+    patch.hi3dPrepare = $("review-hi3d-prepare").value === "on";
+  }
   await saveReview(patch);
   try {
     const res = await fetch(`${BASE}api/jobs/${state.job.id}/confirm`, { method: "POST" });
@@ -1038,7 +1049,21 @@ function bind() {
   $("review-hi3d-steps").addEventListener("input", () => {
     $("review-hi3d-steps-out").textContent = $("review-hi3d-steps").value;
     setRangeFill($("review-hi3d-steps"));
+    saveReview({
+      hi3dScheduler: $("review-hi3d-scheduler").value,
+      hi3dUpAxis: $("review-hi3d-upaxis").value,
+      hi3dPrepare: $("review-hi3d-prepare").value === "on",
+    });
   });
+  for (const id of ["review-hi3d-scheduler", "review-hi3d-upaxis", "review-hi3d-prepare"]) {
+    $(id).addEventListener("change", () =>
+      saveReview({
+        hi3dScheduler: $("review-hi3d-scheduler").value,
+        hi3dUpAxis: $("review-hi3d-upaxis").value,
+        hi3dPrepare: $("review-hi3d-prepare").value === "on",
+      }),
+    );
+  }
   $("review-hi3d-steps").addEventListener("change", () =>
     saveReview({ hi3dSteps: Number($("review-hi3d-steps").value) }),
   );
@@ -1178,7 +1203,7 @@ function updateEngineUI() {
   const isHi3d = !pathMulti && $("engine").value === "hi3d";
   const pill = $("engine-pill");
   if (pill) pill.innerHTML = `<i></i> ${isHi3d ? "Hi3D · Kaggle API" : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
-  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-seed-field", "hi3d-removebg-field"]) {
+  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
   }

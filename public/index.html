@@ -115,6 +115,24 @@
             <div class="scale-labels"><span>Model</span><span>100k</span><span>300k</span><span>600k</span><span>1M</span><span>1.5M</span><span>2M</span></div>
             <p class="tip">Simplify the refined mesh toward this triangle count before export. “Model” keeps Hi3D's own per-resolution target (1M, or 2M at 1536).</p>
           </div>
+          <div class="field" id="hi3d-sampler-field" hidden>
+            <label for="hi3d-scheduler">Sampler</label>
+            <select id="hi3d-scheduler">
+              <option value="heun">Heun · best quality</option>
+              <option value="euler">Euler · about half the time</option>
+            </select>
+            <label for="hi3d-upaxis">Up axis</label>
+            <select id="hi3d-upaxis">
+              <option value="z">Z-up · measured height</option>
+              <option value="y">Y-up · flip to standing</option>
+            </select>
+            <label for="hi3d-prepare">GPU print prep</label>
+            <select id="hi3d-prepare">
+              <option value="on">On · clean on the GPU</option>
+              <option value="off">Off · repair on the host</option>
+            </select>
+            <p class="tip">Euler is first-order and roughly halves the diffusion passes. GPU print prep cleans and de-planes the mesh on the rental so the 4-core host skips its voxel repair.</p>
+          </div>
           <div class="field" id="hi3d-seed-field" hidden>
             <label for="hi3d-seed">Seed</label>
             <div class="field-row">
@@ -316,6 +334,24 @@
               <div class="review-field" id="review-hi3d-field" hidden>
                 <div class="field-row"><label for="review-hi3d-steps">Refinement steps</label><output id="review-hi3d-steps-out">25</output></div>
                 <input id="review-hi3d-steps" type="range" min="10" max="50" step="5" value="25" />
+                <label class="review-inline" for="review-hi3d-scheduler">Sampler
+                  <select id="review-hi3d-scheduler">
+                    <option value="heun">Heun · best quality</option>
+                    <option value="euler">Euler · about half the time</option>
+                  </select>
+                </label>
+                <label class="review-inline" for="review-hi3d-upaxis">Up axis
+                  <select id="review-hi3d-upaxis">
+                    <option value="z">Z-up · measured height</option>
+                    <option value="y">Y-up · flip to standing</option>
+                  </select>
+                </label>
+                <label class="review-inline" for="review-hi3d-prepare">GPU print prep
+                  <select id="review-hi3d-prepare">
+                    <option value="on">On · clean on the GPU</option>
+                    <option value="off">Off · repair on the host</option>
+                  </select>
+                </label>
               </div>
             </div>
             <div class="review-actions">
@@ -379,6 +415,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v25.js"></script>
+  <script defer src="./dist/app.v26.js"></script>
 </body>
 </html>
