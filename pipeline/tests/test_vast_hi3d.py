@@ -700,3 +700,115 @@ def test_ensure_ready_will_not_rent_while_an_unreachable_instance_lives(monkeypa
     with pytest.raises(RuntimeError, match="already has a Vast Hi3D instance"):
         vast_hi3d.ensure_ready()
     assert fake.created == []
+
+
+def test_start_timeout_defaults_to_a_cold_start_budget():
+    assert vast_hi3d.start_timeout_seconds() == 1800
+
+
+def test_start_timeout_is_configurable(monkeypatch):
+    monkeypatch.setenv("HI3D_VAST_START_TIMEOUT_S", "2400")
+    assert vast_hi3d.start_timeout_seconds() == 2400
+
+
+def test_ensure_ready_gives_a_tracked_loading_instance_the_whole_startup_budget(monkeypatch):
+    """A tracked instance still pulling its image must not be written off after 5 min.
+
+    A fresh GB10 pulled its 16.9 GB image and warmed Triton for ~20 min; the old
+    300 s cap failed the job while the rental kept billing.
+    """
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    fake.instances.append({"id": 64749445, "actual_status": "loading", "label": "modefy-hi3d"})
+    budgets = []
+    monkeypatch.setattr(
+        vast_hi3d,
+        "_wait_for_url",
+        lambda client, state, emit, timeout_s: budgets.append(timeout_s) or "http://203.0.113.60:8080",
+    )
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=64749445, created_at=now, last_activity=now, in_use=True))
+
+    assert vast_hi3d.ensure_ready() == "http://203.0.113.60:8080"
+    assert budgets == [1800]
+
+
+def test_ensure_ready_gives_an_adopted_loading_instance_the_whole_startup_budget(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    fake.instances.append({"id": 4, "actual_status": "loading", "label": "modefy-hi3d", "start_date": time.time() - 60})
+    budgets = []
+    monkeypatch.setattr(
+        vast_hi3d,
+        "_wait_for_url",
+        lambda client, state, emit, timeout_s: budgets.append(timeout_s) or "http://203.0.113.61:8080",
+    )
+
+    assert vast_hi3d.ensure_ready() == "http://203.0.113.61:8080"
+    assert budgets == [1800]
+    assert fake.created == []
+
+
+def test_ensure_ready_marks_a_fresh_rental_reapable_when_it_never_answers(monkeypatch):
+    """A rental that never answers must not stay "in use" for hours.
+
+    The job fails, but the instance keeps billing; the idle sweeper reaps it after
+    HI3D_VAST_IDLE_SECONDS once in_use is dropped.
+    """
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+
+    def never(client, state, emit, timeout_s):
+        raise RuntimeError("Timed out waiting for Vast.ai Hi3D instance to become reachable")
+
+    monkeypatch.setattr(vast_hi3d, "_wait_for_url", never)
+
+    with pytest.raises(RuntimeError, match="Timed out waiting"):
+        vast_hi3d.ensure_ready()
+
+    state = vast_hi3d.load_state()
+    assert state.in_use is False
+    assert state.last_error and "Timed out" in state.last_error
+    assert fake.destroyed == []
+
+
+def test_wait_for_url_stops_when_the_instance_disappears(monkeypatch):
+    """A rental Vast dropped must fail fast, not burn the whole startup budget."""
+    fake = FakeVast()
+    state = vast_hi3d.VastState(instance_id=5)
+    polls = []
+
+    def show_instances():
+        polls.append(1)
+        return [{"id": 5, "actual_status": "loading"}] if len(polls) == 1 else []
+
+    fake.show_instances = show_instances
+    monkeypatch.setattr(vast_hi3d.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(RuntimeError, match="disappeared"):
+        vast_hi3d._wait_for_url(fake, state, None, 1800)
+
+
+def test_wait_for_url_tolerates_an_unlisted_instance_before_the_first_sighting(monkeypatch):
+    """A just-created instance may lag the listing; do not call that a disappearance."""
+    fake = FakeVast()
+    state = vast_hi3d.VastState(instance_id=6)
+    polls = []
+
+    def show_instances():
+        polls.append(1)
+        if len(polls) < 3:
+            return []
+        return [{
+            "id": 6,
+            "actual_status": "running",
+            "public_ipaddr": "203.0.113.9",
+            "ports": {"8080/tcp": [{"HostPort": "9001"}]},
+        }]
+
+    fake.show_instances = show_instances
+    monkeypatch.setattr(vast_hi3d.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+
+    assert vast_hi3d._wait_for_url(fake, state, None, 60) == "http://203.0.113.9:9001"
+    assert len(polls) == 3

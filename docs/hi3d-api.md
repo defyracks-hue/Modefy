@@ -33,9 +33,9 @@ tuning fields (all default to the values the image ran with before they existed)
 | `remove_bg` | `1`/`0` | container `HI3D_REMOVE_BACKGROUND` | Whether to run background removal on the input before the coarse stage. |
 | `target_faces` | 0–5,000,000 | 0 | Simplify the refined mesh toward this triangle count before export. `0` keeps Hi3D's own per-resolution face target (1M at 512³/1024³, 2M at 1536³). |
 | `scheduler` | `heun`/`euler` | `heun` | Integrator for refinement. `euler` is first-order and roughly halves the forward passes (Heun evaluates two slopes per step), at an unmeasured geometry cost. |
-| `prepare` | `1`/`0` | `1` | Run print preparation on the GPU box: drop flat full-footprint components, clean, close holes, then voxel-repair into a watertight solid at full print pitch. The host skips its own (coarsened) voxel repair when the result is watertight. Decimation runs only when the image carries `fast-simplification` (the GPU images pin 0.2.0). |
+| `prepare` | `1`/`0` | `1` | Run print preparation on the GPU box: drop flat full-footprint components and sub-0.5% specks, clean, repair pinched edges and cap holes in place, smooth only a measurably faceted surface, then decimate. The surface is never voxel-remeshed unless it still cannot be closed; a `voxel` entry in the report is what says that happened. Decimation runs only when the image carries `fast-simplification` (the GPU images pin 0.2.0). |
 | `prepare_faces` | 0–5,000,000 | 0 | Face target for the GPU-side decimation; `0` falls back to `target_faces`. |
-| `target_mm` | 20–300 | 225 | Print height the preparation voxel-repairs toward; Hi3D's GLB is unit-normalized, so the pitch is only meaningful after scaling to this height. |
+| `target_mm` | 20–300 | 225 | Print height the preparation works in. Hi3D's GLB is unit-normalized, so a pitch or a defect threshold is only meaningful after scaling to this height. |
 
 Unknown fields are ignored; every field is clamped to its range rather than rejected.
 
@@ -57,15 +57,19 @@ Unknown fields are ignored; every field is clamped to its range rather than reje
   "error": "optional message",
   "glb_url": "https://.../refined.glb",
   "scheduler": "FlowMatchHeunScheduler",
-  "prepare": {"facesBefore": 2000000, "facesAfter": 2143488, "watertight": true, "voxel": {"pitch": 0.6, "faces": 2143488, "seconds": 39.1}, "seconds": 51.3}
+  "prepare": {"facesBefore": 1000000, "specksRemoved": 72, "defectsBefore": {"boundaryEdges": 129, "pinchedEdges": 0}, "repairRounds": 3, "defectsAfter": {"boundaryEdges": 0, "pinchedEdges": 7}, "roughness": {"axisAlignedFraction": 0.0052, "medianAdjacentAngleDeg": 7.28}, "smoothing": "skipped: surface already smooth", "closure": {"boundaryEdges": 0, "pinchedEdges": 7, "edgeLimit": 1500}, "inPlaceRepair": true, "printReady": true, "facesAfter": 999936, "watertight": false, "seconds": 74.1}
 }
 ```
 
 - `progress` is 0–100.
 - `glb_url` is optional; if present it is the direct download link for the refined GLB
   when `status` is `done`.
-- `prepare` reports what the GPU-side print preparation did; `watertight` there is what
-  lets the host skip its own repair.
+- `prepare` reports what the GPU-side print preparation did. `inPlaceRepair: true` means the
+  surface was repaired without being resampled - the normal case, and what makes the print
+  smooth. `watertight` can still be `false` there because a few pinched edges survive, so the
+  host skips its own coarser voxel repair on `printReady` (or `watertight`). A `voxel` entry
+  means the mesh could not be closed in place and was re-surfaced at a millimetre pitch, which
+  is visibly blocky.
 
 ### `GET {base}/jobs/{id}/output` — download
 
@@ -136,6 +140,7 @@ Set in `/etc/modefy/modefy.env`:
 | `HI3D_VAST_GPU_QUERY` | Vast offer search query (default `gpu_ram>=24 num_gpus=1 rentable=true verified=true`) |
 | `HI3D_VAST_DISK_GB` | instance disk GB (default 80) |
 | `HI3D_VAST_IDLE_SECONDS` | destroy instance after this many idle seconds (default 300) |
+| `HI3D_VAST_START_TIMEOUT_S` | wait this long for a new rental to pull its image and answer `/health` (default 1800) |
 | `HI3D_VAST_STATE_PATH` | lifecycle state file (default `/var/lib/modefy/hi3d-vast.json`) |
 | `HI3D_VAST_PORT` | container API port (default 8080) |
 | `HI3D_VAST_LABEL` | label every rental carries, and the label the reuse check looks for (default `modefy-hi3d`) |
@@ -156,6 +161,14 @@ The image is ~17 GB and one baked-weights layer is 13 GB, so offer selection pre
 hosts with `inet_down >= HI3D_VAST_MIN_DOWN_MBPS` (default 1500); hosts at ~500 Mbps
 retry that layer for many minutes and can fail the pull outright. If no fast host
 exists the cheapest one is still used rather than failing the job.
+
+A cold start is slow even on a fast host: the image pull plus container start and the
+Triton warmup measured ~20 minutes on a GB10, and Vast publishes the mapped ports only
+once the container is up. `ensure_ready` therefore waits `HI3D_VAST_START_TIMEOUT_S`
+(default 1800 s) for a fresh or still-loading instance before failing the job, so a
+job is not lost while the rental it is already paying for is still coming up. A
+`running` instance that stops answering is still retried briefly and then reported as
+unreachable instead of being replaced by a second rental.
 
 Lifecycle commands:
 

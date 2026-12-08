@@ -48,6 +48,16 @@ def idle_seconds() -> int:
     return max(30, _int_env("HI3D_VAST_IDLE_SECONDS", 300))
 
 
+def start_timeout_seconds() -> int:
+    """How long a rental may take to pull its image and answer /health.
+
+    Measured on a fresh GB10: the 16.9 GB image pulled for ~11 min, the container
+    then started and warmed Triton for ~8 min, so /health first answered at ~20 min.
+    The old 900 s budget both failed that job and left the rental billing.
+    """
+    return max(60, _int_env("HI3D_VAST_START_TIMEOUT_S", 1800))
+
+
 def state_path() -> Path:
     raw = _env("HI3D_VAST_STATE_PATH", "/var/lib/modefy/hi3d-vast.json")
     return Path(raw)
@@ -694,13 +704,27 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
 def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: int) -> str:
     deadline = time.time() + max(30, timeout_s)
     last_status = None
+    seen = False
     while time.time() < deadline:
-        inst = _find_instance(client, state.instance_id)
+        rows = _list_instances(client)
+        inst = None
+        if rows is not None:
+            inst = next(
+                (row for row in rows if str(row.get("id", row.get("instance_id"))) == str(state.instance_id)),
+                None,
+            )
+            if inst is None and seen:
+                # It was there and now the listing no longer has it: the host or
+                # Vast dropped it. Waiting would only burn the whole budget.
+                raise RuntimeError(f"Vast.ai instance {state.instance_id} disappeared while starting")
         if inst:
+            seen = True
             status = str(inst.get("actual_status") or inst.get("status") or inst.get("cur_state") or "")
             if status != last_status:
                 _emit(emit, "step", "Vast instance status", status or "unknown")
                 last_status = status
+            if status in _VANISHED_STATUSES:
+                raise RuntimeError(f"Vast.ai instance {state.instance_id} ended ({status})")
             url = _instance_public_url(inst)
             if url:
                 state.public_url = url
@@ -712,7 +736,9 @@ def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: i
     raise RuntimeError("Timed out waiting for Vast.ai Hi3D instance to become reachable")
 
 
-def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
+def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
+    if timeout_s is None:
+        timeout_s = start_timeout_seconds()
     static = static_url()
     if static:
         return static
@@ -764,8 +790,12 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
                 state.last_activity = now
                 state.in_use = True
                 save_state(state)
+                # Vast only publishes ports once the container is up, and the box
+                # still warms Triton before /health answers, so a fresh instance
+                # needs the whole startup budget. Declaring it broken early would
+                # rent a second GPU while this one is still billing.
                 try:
-                    return _wait_for_url(client, state, emit, min(timeout_s, 300))
+                    return _wait_for_url(client, state, emit, timeout_s)
                 except Exception:
                     pass
             _emit(emit, "warn", "Existing Vast Hi3D instance unusable, creating a new one", str(stale_id))
@@ -787,7 +817,7 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
         if url and _http_reachable(url):
             return url
         try:
-            return _wait_for_url(client, adopted, emit, min(timeout_s, 300))
+            return _wait_for_url(client, adopted, emit, timeout_s)
         except Exception as exc:
             _emit(emit, "warn", "Vast Hi3D instance did not answer; checking Vast before renting", str(exc))
             fresh = _list_instances(client)
@@ -803,7 +833,17 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
             state = clear_state()
 
     state = _create_instance(client, emit)
-    url = _wait_for_url(client, state, emit, timeout_s)
+    try:
+        url = _wait_for_url(client, state, emit, timeout_s)
+    except Exception as exc:
+        # Keep the instance: it may answer moments later and a resume adopts it.
+        # Drop in_use so the idle sweeper can reap it after HI3D_VAST_IDLE_SECONDS
+        # instead of holding a GPU nobody uses for hours.
+        state.in_use = False
+        state.last_activity = time.time()
+        state.last_error = str(exc)
+        save_state(state)
+        raise
     state.public_url = url
     state.last_activity = time.time()
     state.in_use = True
@@ -888,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mark-idle", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--destroy", action="store_true")
-    parser.add_argument("--timeout-s", type=int, default=900)
+    parser.add_argument("--timeout-s", type=int, default=start_timeout_seconds())
     args = parser.parse_args(argv)
 
     if args.mark_active:
