@@ -386,6 +386,31 @@ def _gb10_offers(client: Any, query: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _has_bandwidth(offer: dict[str, Any]) -> bool:
+    """The 16.9 GB image (13 GB is one weights layer) must download fast.
+
+    Two sm_120 hosts at ~500 Mbps retried that layer for 10-15 min and never
+    finished the pull; an 11 Gbps host took seconds. The floor rejects slow hosts
+    so a rental does not burn money on a pull that never completes.
+    """
+    floor = _int_env("HI3D_VAST_MIN_DOWN_MBPS", 1500)
+    if floor <= 0:
+        return True
+    try:
+        return float(offer.get("inet_down") or 0) >= floor
+    except (TypeError, ValueError):
+        return False
+
+
+def _fast_enough_offers(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fast = [o for o in offers if _has_bandwidth(o)]
+    if fast:
+        return fast
+    # Never fail the rental outright: an operator who removes the floor or a
+    # market with only slow hosts still gets an instance.
+    return offers
+
+
 def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, int | None]:
     extra_query = _env("HI3D_VAST_GPU_QUERY", "").strip()
     detail = extra_query or "gpu_name=GB10 num_gpus=1 cheapest"
@@ -410,7 +435,7 @@ def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, in
     gb10_offers = _gb10_offers(client, base)
     if not gb10_offers:
         raise RuntimeError("No Vast.ai GB10 offers matched the required constraints")
-    selected = min(gb10_offers, key=_offer_dph_total)
+    selected = min(_fast_enough_offers(gb10_offers), key=_offer_dph_total)
     offer_id = selected.get("id", selected.get("offer_id"))
     if offer_id is None:
         raise RuntimeError("Vast.ai GB10 offer missing id")
@@ -480,6 +505,93 @@ def _list_instances(client: Any) -> list[dict[str, Any]] | None:
     if not isinstance(instances, list):
         return None
     return [item for item in instances if isinstance(item, dict)]
+
+
+_VANISHED_STATUSES = {"exited", "destroyed", "stopped", "error", "offline"}
+
+
+def _instance_status(instance: dict[str, Any]) -> str:
+    return str(
+        instance.get("actual_status") or instance.get("cur_state") or instance.get("status") or ""
+    ).strip().lower()
+
+
+def _image_ref(ref: str) -> tuple[str, str]:
+    """Split an image reference into (repository, tag), ignoring a digest."""
+    text = (ref or "").strip()
+    if "@" in text:
+        text = text.split("@", 1)[0]
+    slash = text.rfind("/")
+    colon = text.rfind(":")
+    if colon > slash:
+        return text[:colon].lower(), text[colon + 1 :].lower()
+    return text.lower(), ""
+
+
+def _instance_image(instance: dict[str, Any]) -> str:
+    return str(instance.get("image_uuid") or instance.get("image") or "")
+
+
+def _labelled_instance(instance: dict[str, Any]) -> bool:
+    """True when this instance looks like one Modefy rented, from any earlier run.
+
+    The label, not the local state file, is what survives a state wipe, a second
+    checkout, or a restart: every instance `_create_instance` rents carries
+    `HI3D_VAST_LABEL`. An instance running the configured image counts too, so a
+    renamed label does not cause a second rental.
+    """
+    label = str(instance.get("label") or "").strip()
+    if label and label == _env("HI3D_VAST_LABEL", "modefy-hi3d"):
+        return True
+    want_repo, want_tag = _image_ref(vast_image())
+    have_repo, have_tag = _image_ref(_instance_image(instance))
+    return bool(want_repo) and (want_repo, want_tag) == (have_repo, have_tag)
+
+
+def _live_instances(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if _instance_status(row) not in _VANISHED_STATUSES]
+
+
+def _adoptable_instances(rows: list[dict[str, Any]], tracked_id: str | int | None) -> list[dict[str, Any]]:
+    """Modefy-owned instances, ordered ready-first, then newest, then the tracked one."""
+    want_repo, want_tag = _image_ref(vast_image())
+
+    def rank(row: dict[str, Any]) -> tuple[int, int, int, float]:
+        status = _instance_status(row)
+        ready = 0 if status == "running" else 1 if status == "loading" else 2
+        if status == "running" and _instance_public_url(row):
+            ready = 0
+        same_image = (want_repo, want_tag) == _image_ref(_instance_image(row))
+        is_tracked = str(row.get("id", row.get("instance_id"))) == str(tracked_id)
+        try:
+            started = float(row.get("start_date") or 0)
+        except (TypeError, ValueError):
+            started = 0.0
+        return (ready, 0 if same_image else 1, 0 if is_tracked else 1, -started)
+
+    owned = [row for row in _live_instances(rows) if _labelled_instance(row)]
+    return sorted(owned, key=rank)
+
+
+def _record_instance(
+    state: VastState, instance: dict[str, Any], url: str | None, now: float
+) -> VastState:
+    try:
+        created = float(instance.get("start_date") or 0) or state.created_at or now
+    except (TypeError, ValueError):
+        created = state.created_at or now
+    adopted = VastState(
+        instance_id=instance.get("id", instance.get("instance_id")),
+        public_url=url,
+        created_at=created,
+        last_activity=now,
+        in_use=True,
+        image=_instance_image(instance) or state.image,
+        offer_id=instance.get("bundle_id", state.offer_id),
+        last_error=None,
+    )
+    save_state(adopted)
+    return adopted
 
 
 def _find_instance(client: Any, instance_id: str | int) -> dict[str, Any] | None:
@@ -604,29 +716,43 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
     state = load_state()
     now = time.time()
 
+    rows = _list_instances(client)
+    if rows is None and state.instance_id is not None:
+        # The listing failed, so nothing can be ruled out. Never rent blind: the
+        # tracked instance may still be billing.
+        _emit(emit, "warn", "Vast instance listing failed; assuming the tracked instance is still running", str(state.instance_id))
+        url = state.public_url
+        if url and _http_reachable(url):
+            state.last_activity = now
+            state.in_use = True
+            save_state(state)
+            return url
+        raise RuntimeError(
+            "Could not list Vast.ai instances, so a new rental cannot be ruled out. "
+            "Retry once the API answers, or destroy the instance explicitly."
+        )
     if state.instance_id is not None:
         stale_id = state.instance_id
-        rows = _list_instances(client)
         inst = next(
             (row for row in rows or [] if str(row.get("id", row.get("instance_id"))) == str(stale_id)),
             None,
         )
-        if rows is not None and inst is None:
+        if inst is None:
             # The instance is gone but our state file still names it. Rent a fresh
             # one instead of reusing a URL that will never answer again.
             _emit(emit, "warn", "Releasing Vast state for an instance that no longer exists", str(stale_id))
             state = clear_state()
-        elif inst is not None:
-            status = str(inst.get("actual_status") or inst.get("status") or "")
+        elif _instance_status(inst) not in _VANISHED_STATUSES:
+            status = _instance_status(inst)
             url = state.public_url or _instance_public_url(inst)
-            if url and status.lower() not in {"exited", "destroyed", "stopped"} and _http_reachable(url):
+            if url and _http_reachable(url):
                 state.public_url = url
                 state.last_activity = now
                 state.in_use = True
                 state.last_error = None
                 save_state(state)
                 return url
-            if url and status.lower() in {"running", "loading"}:
+            if url and status in {"running", "loading"}:
                 state.public_url = url
                 state.last_activity = now
                 state.in_use = True
@@ -636,6 +762,38 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int = 900) -> str:
                 except Exception:
                     pass
             _emit(emit, "warn", "Existing Vast Hi3D instance unusable, creating a new one", str(stale_id))
+        elif inst is not None:
+            _emit(emit, "warn", "Vast Hi3D instance ended; renting a fresh one", str(stale_id))
+    # The state file only knows about instances this checkout rented. Before renting,
+    # ask Vast whether a Modefy instance is already running (another checkout, a
+    # cleared state file, or a restart must not pay for a second GPU).
+    if rows is None:
+        raise RuntimeError(
+            "Could not list Vast.ai instances, so a new rental cannot be ruled out. "
+            "Retry once the API answers."
+        )
+    for candidate in _adoptable_instances(rows, state.instance_id):
+        candidate_id = candidate.get("id", candidate.get("instance_id"))
+        url = _instance_public_url(candidate)
+        adopted = _record_instance(state, candidate, url, now)
+        _emit(emit, "step", "Reusing a running Vast Hi3D instance", f"id={candidate_id} url={url or 'pending'}")
+        if url and _http_reachable(url):
+            return url
+        try:
+            return _wait_for_url(client, adopted, emit, min(timeout_s, 300))
+        except Exception as exc:
+            _emit(emit, "warn", "Vast Hi3D instance did not answer; checking Vast before renting", str(exc))
+            fresh = _list_instances(client)
+            if fresh is None or any(
+                str(row.get("id", row.get("instance_id"))) == str(candidate_id)
+                and _instance_status(row) not in _VANISHED_STATUSES
+                for row in fresh
+            ):
+                raise RuntimeError(
+                    f"Modefy already has a Vast Hi3D instance ({candidate_id}) that is not answering. "
+                    "Rent a second GPU only after destroying it: pipeline/vast_hi3d.py --destroy"
+                )
+            state = clear_state()
 
     state = _create_instance(client, emit)
     url = _wait_for_url(client, state, emit, timeout_s)

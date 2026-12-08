@@ -355,6 +355,43 @@ def test_search_offers_allows_explicit_order_override_in_payload(monkeypatch):
     assert body["gpu_name"] == {"eq": "GB10"}
 
 
+def test_search_offers_prefers_a_bandwidth_fast_host(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "GB10", "dph_total": 0.30, "inet_down": 480},
+        {"id": 2, "gpu_name": "GB10", "dph_total": 0.34, "inet_down": 8200},
+        {"id": 3, "gpu_name": "GB10", "dph_total": 0.32, "inet_down": 520},
+    ]
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    assert vast_hi3d._search_offer(fake, emit=None) == 2
+
+
+def test_search_offers_falls_back_when_every_host_is_slow(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "GB10", "dph_total": 0.30, "inet_down": 400},
+        {"id": 3, "gpu_name": "GB10", "dph_total": 0.32, "inet_down": 450},
+    ]
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    assert vast_hi3d._search_offer(fake, emit=None) == 1
+
+
+def test_bandwidth_floor_can_be_disabled(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "GB10", "dph_total": 0.30, "inet_down": 400},
+        {"id": 2, "gpu_name": "GB10", "dph_total": 0.34, "inet_down": 8200},
+    ]
+    monkeypatch.setenv("HI3D_VAST_MIN_DOWN_MBPS", "0")
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    assert vast_hi3d._search_offer(fake, emit=None) == 1
+
+
+def test_offer_without_bandwidth_field_counts_as_slow():
+    assert vast_hi3d._has_bandwidth({"gpu_name": "GB10"}) is False
+    assert vast_hi3d._has_bandwidth({"inet_down": 2000}) is True
+
+
 def test_ensure_ready_reuses_reachable_instance(monkeypatch):
     fake = FakeVast()
     fake.instances.append({"id": 7, "actual_status": "running", "public_ipaddr": "203.0.113.9", "ports": {"8080/tcp": [{"HostPort": "18080"}]}})
@@ -485,3 +522,150 @@ def test_sweep_still_raises_for_real_destroy_failures(monkeypatch):
     with pytest.raises(RuntimeError, match="forbidden"):
         vast_hi3d.sweep()
     assert vast_hi3d.load_state().last_error and "forbidden" in vast_hi3d.load_state().last_error
+
+
+def test_ensure_ready_adopts_a_running_instance_without_renting(monkeypatch):
+    """A running Modefy instance must be reused even when the state file is empty.
+
+    The state file only knows this checkout's rentals; a restart with a wiped state,
+    a second checkout, or a manually destroyed state must not rent a second GPU.
+    """
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 64749445,
+        "actual_status": "running",
+        "label": "modefy-hi3d",
+        "image_uuid": "ghcr.io/defyracks-hue/modefy-hi3d:arm64",
+        "start_date": time.time() - 120,
+        "public_ipaddr": "203.0.113.50",
+        "ports": {"8080/tcp": [{"HostPort": "21703"}]},
+    })
+
+    url = vast_hi3d.ensure_ready()
+
+    assert url == "http://203.0.113.50:21703"
+    assert fake.created == []
+    state = vast_hi3d.load_state()
+    assert state.instance_id == 64749445
+    assert state.in_use is True
+
+
+def test_ensure_ready_prefers_the_instance_running_the_configured_image(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.extend([
+        {
+            "id": 1,
+            "actual_status": "running",
+            "label": "other-lab",
+            "image_uuid": "docker.io/someone/else:latest",
+            "start_date": time.time() - 10,
+            "public_ipaddr": "198.51.100.1",
+            "ports": {"8080/tcp": [{"HostPort": "1111"}]},
+        },
+        {
+            "id": 2,
+            "actual_status": "loading",
+            "label": "not-modefy",
+            "image_uuid": "repo/hi3d:latest",
+            "start_date": time.time() - 900,
+            "public_ipaddr": "198.51.100.2",
+            "ports": {"8080/tcp": [{"HostPort": "2222"}]},
+        },
+    ])
+    monkeypatch.setattr(vast_hi3d, "_wait_for_url", lambda client, state, emit, timeout_s: "http://198.51.100.2:2222")
+
+    url = vast_hi3d.ensure_ready()
+
+    assert url == "http://198.51.100.2:2222"
+    assert fake.created == []
+    assert vast_hi3d.load_state().instance_id == 2
+
+
+def test_ensure_ready_waits_for_a_tracked_instance_that_has_no_url_yet(monkeypatch):
+    """A freshly rented instance has no URL while the image pulls; adopt, do not re-rent."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    fake.instances.append({"id": 64749445, "actual_status": "loading", "label": "modefy-hi3d"})
+    waits = []
+    monkeypatch.setattr(
+        vast_hi3d,
+        "_wait_for_url",
+        lambda client, state, emit, timeout_s: waits.append(state.instance_id) or "http://203.0.113.60:8080",
+    )
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=64749445, created_at=now, last_activity=now, in_use=True))
+
+    assert vast_hi3d.ensure_ready() == "http://203.0.113.60:8080"
+    assert waits == [64749445]
+    assert fake.created == []
+
+
+def test_ensure_ready_rents_when_no_modefy_instance_exists(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 7,
+        "actual_status": "running",
+        "label": "unrelated-workload",
+        "image_uuid": "docker.io/someone/else:latest",
+        "public_ipaddr": "198.51.100.7",
+        "ports": {"8080/tcp": [{"HostPort": "7000"}]},
+    })
+
+    url = vast_hi3d.ensure_ready()
+
+    assert url == "http://203.0.113.10:18080"
+    assert len(fake.created) == 1
+    assert vast_hi3d.load_state().instance_id == 100
+
+
+def test_ensure_ready_ignores_finished_instances(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({"id": 8, "actual_status": "exited", "label": "modefy-hi3d"})
+
+    assert vast_hi3d.ensure_ready() == "http://203.0.113.10:18080"
+    assert len(fake.created) == 1
+
+
+def test_ensure_ready_refuses_to_rent_when_the_listing_fails(monkeypatch):
+    """Never rent blind: an unlistable account may already be paying for a GPU."""
+    fake = FakeVast()
+
+    def boom():
+        raise RuntimeError("Vast.ai API GET /instances failed")
+
+    fake.show_instances = boom
+    _enable_vast(monkeypatch, fake)
+
+    with pytest.raises(RuntimeError, match="Could not list Vast.ai instances"):
+        vast_hi3d.ensure_ready()
+    assert fake.created == []
+
+
+def test_ensure_ready_will_not_rent_while_an_unreachable_instance_lives(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    fake.instances.append({
+        "id": 9,
+        "actual_status": "running",
+        "label": "modefy-hi3d",
+        "public_ipaddr": "198.51.100.9",
+        "ports": {"8080/tcp": [{"HostPort": "9000"}]},
+    })
+
+    def never(client, state, emit, timeout_s):
+        raise RuntimeError("Timed out waiting for Vast.ai Hi3D instance to become reachable")
+
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: False)
+    monkeypatch.setattr(vast_hi3d, "_wait_for_url", never)
+
+    with pytest.raises(RuntimeError, match="already has a Vast Hi3D instance"):
+        vast_hi3d.ensure_ready()
+    assert fake.created == []
