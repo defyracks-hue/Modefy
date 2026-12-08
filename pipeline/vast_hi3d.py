@@ -253,7 +253,14 @@ class VastRestClient:
                 except Exception:
                     pass
                 if exc.code in {429, 502, 503, 504} and attempt < 2:
-                    time.sleep(delay)
+                    # Vast answers a rate limit with retry_after; respect it, or
+                    # the next attempt is rejected for the same reason.
+                    wait = delay
+                    try:
+                        retry_after = float(json.loads(body).get("retry_after"))
+                    except Exception:
+                        retry_after = 0.0
+                    time.sleep(max(wait, retry_after * (attempt + 1)))
                     delay *= 1.5
                     continue
                 detail = f": {body[:500]}" if body else ""

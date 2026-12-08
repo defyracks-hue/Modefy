@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -405,6 +406,36 @@ def test_ensure_ready_reuses_reachable_instance(monkeypatch):
     assert url == "http://203.0.113.9:18080"
     assert fake.created == []
     assert vast_hi3d.load_state().in_use is True
+
+
+def test_vast_rest_client_honours_retry_after_on_rate_limit(monkeypatch):
+    """A 429 carries retry_after; retrying sooner is rejected again (hit live)."""
+    attempts = []
+    sleeps = []
+
+    class RateLimited(Exception):
+        pass
+
+    def fake_urlopen(request, timeout=None):
+        attempts.append(request.full_url)
+        if len(attempts) == 1:
+            raise vast_hi3d.urllib.error.HTTPError(
+                request.full_url,
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(b'{"error":"HTTPTooManyRequests","retry_after":3,"limit":10.0,"remaining":0}'),
+            )
+        return _FakeHttpResponse({"instances": [{"id": 1, "actual_status": "running"}]})
+
+    monkeypatch.setattr(vast_hi3d.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(vast_hi3d.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    rows = vast_hi3d.VastRestClient(api_key="k").show_instances()
+
+    assert rows == [{"id": 1, "actual_status": "running"}]
+    assert len(attempts) == 2
+    assert sleeps and sleeps[0] >= 3
 
 
 def _enable_vast(monkeypatch, fake):
