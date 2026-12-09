@@ -55,6 +55,9 @@ ALLOW_NO_TOKEN = os.environ.get("HI3D_ALLOW_NO_TOKEN", "0").lower() in {"1", "tr
 # Bounds so one caller cannot fill the disk or monopolise the GPU.
 MAX_ACTIVE_JOBS = int(os.environ.get("HI3D_MAX_ACTIVE_JOBS", "4") or 4)
 MAX_DATA_BYTES = int(float(os.environ.get("HI3D_MAX_DATA_GB", "64") or 64) * 2**30)
+# The data volume can be shared with the host, so keep a hard free-space reserve
+# even when our own job dirs are small.
+MIN_FREE_BYTES = int(float(os.environ.get("HI3D_MIN_FREE_GB", "5") or 5) * 2**30)
 RATE_PER_MINUTE = int(os.environ.get("HI3D_RATE_PER_MIN", "30") or 30)
 KEEP_JOBS = int(os.environ.get("HI3D_KEEP_JOBS", "20") or 20)
 JOB_TTL_HOURS = float(os.environ.get("HI3D_JOB_TTL_H", "72") or 72)
@@ -93,8 +96,36 @@ _rate = _RateLimiter(RATE_PER_MINUTE)
 
 
 def _data_usage_bytes() -> int:
+    """Bytes our job directories use, not the whole (shared) filesystem.
+
+    Vast mounts a busy host volume at DATA_DIR, so ``disk_usage().used`` counts
+    other tenants' data and rejected every job on a fresh container (78 GB
+    'used' against a 64 GB limit while our own dir held 716 KB).
+    """
+    total = 0
     try:
-        return int(shutil.disk_usage(DATA_DIR).used)
+        entries = list(DATA_DIR.iterdir())
+    except OSError:
+        return 0
+    for path in entries:
+        if path.name == "triton-cache":
+            continue
+        try:
+            for root, _dirs, files in os.walk(path):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+    return total
+
+
+def _free_bytes() -> int:
+    """Free space on the data volume, whatever else shares it."""
+    try:
+        return int(shutil.disk_usage(DATA_DIR).free)
     except OSError:
         return 0
 
@@ -785,6 +816,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.INSUFFICIENT_STORAGE,
                 {"error": f"data volume is full ({used / 2**30:.1f} GB used)"},
+            )
+            return
+        free = _free_bytes()
+        if free < MIN_FREE_BYTES:
+            self._send_json(
+                HTTPStatus.INSUFFICIENT_STORAGE,
+                {"error": f"data volume is full ({free / 2**30:.1f} GB free)"},
             )
             return
         content_type = self.headers.get("Content-Type", "")
