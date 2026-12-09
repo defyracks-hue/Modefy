@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -13,6 +14,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_PORT = 7691
+
+
+class GpuManagerError(RuntimeError):
+    """A GPU daemon request failed."""
+
+
+class GpuManagerUnreachable(GpuManagerError):
+    """The daemon could not be reached or did not start."""
+
+
+class NoGpuSlot(GpuManagerError):
+    """The pool did not assign a card within the acquire timeout."""
 
 
 def base_url() -> str:
@@ -46,9 +59,14 @@ def _request(
             message = json.loads(detail).get("error") or detail
         except ValueError:
             message = detail
-        raise RuntimeError(f"GPU manager {verb} {path} failed ({exc.code}): {message}") from exc
+        if exc.code == 504:
+            # The daemon's acquire wait ran out: the pool had no free slot.
+            raise NoGpuSlot(message) from exc
+        raise GpuManagerError(f"GPU manager {verb} {path} failed ({exc.code}): {message}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise GpuManagerUnreachable(f"GPU manager timed out at {base_url()}: {exc}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"GPU manager is unreachable at {base_url()}: {exc.reason}") from exc
+        raise GpuManagerUnreachable(f"GPU manager is unreachable at {base_url()}: {exc.reason}") from exc
 
 
 def health(timeout: float = 2) -> bool:
@@ -62,7 +80,7 @@ def ensure_daemon(timeout: float = 30) -> str:
     if health():
         return base_url()
     if os.environ.get("HI3D_GPU_DAEMON_AUTOSTART", "1").lower() in {"0", "false", "no"}:
-        raise RuntimeError(f"GPU manager is not running at {base_url()}")
+        raise GpuManagerUnreachable(f"GPU manager is not running at {base_url()}")
     log_path = Path(os.environ.get("HI3D_GPU_DAEMON_LOG", "/var/lib/modefy/gpu-daemon.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(log_path, "ab")
@@ -82,7 +100,7 @@ def ensure_daemon(timeout: float = 30) -> str:
         if health():
             return base_url()
         time.sleep(0.25)
-    raise RuntimeError(f"GPU manager did not start; see {log_path}")
+    raise GpuManagerUnreachable(f"GPU manager did not start; see {log_path}")
 
 
 def _boot_id() -> str:

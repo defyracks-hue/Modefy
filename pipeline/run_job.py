@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -53,6 +54,12 @@ PORTRAIT_TEXTURE_VIEWS = 8
 PORTRAIT_TEXTURE_RESOLUTION = 1024
 HI3D_PRESETS = {"draft": 512, "balanced": 1024, "fine": 1536, "high": 1536, "portrait": 1024}
 HI3D_FACE_DEFAULT = 0  # 0 = keep Hi3D's own per-resolution face target
+# Pool mode leases the GPU (URL + per-instance token) from the local GPU pool
+# daemon instead of renting through the legacy single-instance Vast path. It is
+# the documented default; set HI3D_GPU_POOL=0 to fall back to vast_hi3d. Leases
+# are kept alive with a heartbeat, 30 s apart (HI3D_GPU_HEARTBEAT_SECONDS tunes
+# it for tests or a tighter cap).
+GPU_HEARTBEAT_SECONDS_DEFAULT = 30.0
 
 # Mid-pipeline stages persist their result here so a job killed after one finished
 # (an OOM kill, a service restart, a crash during export) can pick up from that
@@ -261,6 +268,76 @@ def fail(msg: str) -> None:
     print(f"@@ERROR {msg}", flush=True)
     print(msg, file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def _gpu_pool_enabled() -> bool:
+    """Whether this job leases its GPU from the local pool daemon.
+
+    Pool mode is the default: the daemon is the only owner of rentals. Set
+    HI3D_GPU_POOL=0 to keep the legacy single-instance vast_hi3d path.
+    """
+    value = os.environ.get("HI3D_GPU_POOL", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _gpu_heartbeat_seconds() -> float:
+    try:
+        return max(0.01, float(os.environ.get("HI3D_GPU_HEARTBEAT_SECONDS") or GPU_HEARTBEAT_SECONDS_DEFAULT))
+    except (TypeError, ValueError):
+        return GPU_HEARTBEAT_SECONDS_DEFAULT
+
+
+def _pool_acquire(job_id: str, gpu: str) -> dict:
+    """Acquire one GPU lease from the local daemon for this job.
+
+    The wait comes from the daemon's acquire_timeout_seconds, so a job never
+    outlives the operator's cap. A pool with no free slot and an unreachable
+    daemon fail with different, actionable messages.
+    """
+    import gpu_client
+
+    try:
+        gpu_client.ensure_daemon()
+        config = gpu_client.settings()
+        timeout_s = float(config.get("acquire_timeout_seconds") or 1800)
+        return gpu_client.acquire(job_id, gpu=gpu, timeout_s=timeout_s)
+    except Exception as exc:
+        if isinstance(exc, gpu_client.NoGpuSlot):
+            fail(f"no GPU slot for {gpu}: {exc}")
+        if isinstance(exc, gpu_client.GpuManagerUnreachable):
+            fail(f"GPU manager unreachable: {exc}")
+        if isinstance(exc, TimeoutError):
+            fail(f"GPU manager unreachable: timed out waiting for {gpu}: {exc}")
+        fail(f"GPU manager error: {exc}")
+    return {}
+
+
+def _start_gpu_heartbeat(job_id: str) -> threading.Event:
+    """Heartbeat the lease every 30 s until the returned event is set."""
+    import gpu_client
+
+    stop = threading.Event()
+    interval = _gpu_heartbeat_seconds()
+
+    def beat() -> None:
+        while not stop.wait(interval):
+            try:
+                gpu_client.heartbeat(job_id)
+            except Exception as exc:
+                print(f"GPU heartbeat failed: {exc}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=beat, daemon=True, name=f"gpu-heartbeat-{job_id}").start()
+    return stop
+
+
+def _release_pool_gpu(job_id: str) -> None:
+    """Return the lease; a release failure must not mask the job's own error."""
+    import gpu_client
+
+    try:
+        gpu_client.release(job_id)
+    except Exception as exc:
+        print(f"GPU release failed: {exc}", file=sys.stderr, flush=True)
 
 
 def _segment_distance(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -1175,9 +1252,8 @@ def main() -> None:
         # here exactly like gpu_choice() so the selected target is what is searched
         # and rented. Anything else falls back to the GB10 profile.
         gpu_choice = str(opts.get("hi3dGpu") or "").strip().lower()
-        os.environ["HI3D_VAST_GPU"] = (
-            "5090d" if gpu_choice in {"5090d", "5090", "rtx5090", "rtx 5090", "sm120"} else "gb10"
-        )
+        gpu_target = "5090d" if gpu_choice in {"5090d", "5090", "rtx5090", "rtx 5090", "sm120"} else "gb10"
+        os.environ["HI3D_VAST_GPU"] = gpu_target
         # The refine GLB is the expensive half of the job (the GPU rental). Reuse a
         # finished one when the source photo and the generation settings are the
         # same, so a job killed during local export resumes without a new rental.
@@ -1202,7 +1278,9 @@ def main() -> None:
             ):
                 reused = {"path": legacy, "url": str(meta.get("url") or "")}
                 _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, url=meta.get("url", ""))
-        if not reused and not (hi3d_api_configured() or vast_hi3d_configured()):
+        pool_enabled = _gpu_pool_enabled()
+        static_api = hi3d_api_configured()
+        if not reused and not (static_api or vast_hi3d_configured() or pool_enabled):
             fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
         hi3d_url = ""
         if reused:
@@ -1213,34 +1291,60 @@ def main() -> None:
         else:
             if args.resume:
                 emit(26, "The refined mesh is gone; running the GPU again")
-            emit(20, "Ensuring Hi3D GPU is ready")
-            # Hold a lease for the whole GPU section: start, submit, poll, download.
-            # Sweep never stops an instance while a lease is held, and the lease
-            # dies with this process, so a crashed job cannot pin the GPU.
             lease_job = job.get("id", os.path.basename(args.dir))
-            vast_hi3d_lease_acquire(lease_job)
-            try:
-                static_gpu = bool(vast_hi3d_static_url())
+            if pool_enabled and not static_api:
+                # The pool daemon is the only owner of rentals. It reuses or starts
+                # a matching card before renting and hands this job that instance's
+                # URL and per-instance token; the single legacy state token is not
+                # copied here, and vast_hi3d is never called in pool mode.
+                emit(20, f"Waiting for a {gpu_target} GPU from the pool")
+                payload = _pool_acquire(lease_job, gpu_target)
+                pool_url = str(payload.get("url") or "")
+                if not pool_url:
+                    fail(f"GPU manager returned no URL for the {gpu_target} lease of job {lease_job}")
+                os.environ["HI3D_API_URL"] = pool_url
+                # Always take the token from this lease: an inherited operator
+                # token must never be sent to a different instance.
+                os.environ["HI3D_API_TOKEN"] = str(payload.get("apiToken") or "")
+                stop_beat = _start_gpu_heartbeat(lease_job)
                 try:
-                    hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
-                except Exception as exc:
-                    fail(f"Hi3D GPU unavailable: {exc}")
-                os.environ["HI3D_API_URL"] = hi3d_url
-                # The GPU API rejects anything without the per-rental token, so the
-                # client has to carry it too. A static HI3D_API_URL keeps its own
-                # operator token; a Vast token belongs to one instance and must
-                # never be sent to another server.
-                if not static_gpu:
-                    _token = vast_hi3d_load_state().api_token
-                    if _token:
-                        os.environ["HI3D_API_TOKEN"] = _token
-                emit(26, "Submitting to Hi3D GPU")
+                    emit(26, "Submitting to Hi3D GPU")
+                    try:
+                        out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)
+                    except Exception as exc:
+                        fail(f"Hi3D generation failed: {exc}")
+                finally:
+                    stop_beat.set()
+                    _release_pool_gpu(lease_job)
+            else:
+                emit(20, "Ensuring Hi3D GPU is ready")
+                # Hold a lease for the whole GPU section: start, submit, poll,
+                # download. Sweep never stops an instance while a lease is held,
+                # and the lease dies with this process, so a crashed job cannot
+                # pin the GPU.
+                vast_hi3d_lease_acquire(lease_job)
                 try:
-                    out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)
-                except Exception as exc:
-                    fail(f"Hi3D generation failed: {exc}")
-            finally:
-                vast_hi3d_lease_release(lease_job)
+                    static_gpu = bool(vast_hi3d_static_url())
+                    try:
+                        hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
+                    except Exception as exc:
+                        fail(f"Hi3D GPU unavailable: {exc}")
+                    os.environ["HI3D_API_URL"] = hi3d_url
+                    # The GPU API rejects anything without the per-rental token, so
+                    # the client has to carry it too. A static HI3D_API_URL keeps
+                    # its own operator token; a Vast token belongs to one instance
+                    # and must never be sent to another server.
+                    if not static_gpu:
+                        _token = vast_hi3d_load_state().api_token
+                        if _token:
+                            os.environ["HI3D_API_TOKEN"] = _token
+                    emit(26, "Submitting to Hi3D GPU")
+                    try:
+                        out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)
+                    except Exception as exc:
+                        fail(f"Hi3D generation failed: {exc}")
+                finally:
+                    vast_hi3d_lease_release(lease_job)
             refined_glb = out["glb"]
             hi3d_url = str(out.get("url") or "")
             _checkpoint_put(
