@@ -28,6 +28,8 @@ class GpuSettings:
     idle_stop_seconds: float = 300.0
     stopped_keep_seconds: float = 86400.0
     max_instances: int = 2
+    max_per_card: int = 1
+    max_parallel_jobs: int = 1
     max_hourly_dph: float = 1.0
     sweep_seconds: float = 60.0
     acquire_timeout_seconds: float = 1800.0
@@ -60,6 +62,12 @@ class GpuSettings:
             raise ValueError("stopped_keep_seconds cannot be negative")
         if not 1 <= self.max_instances <= 8:
             raise ValueError("max_instances must be between 1 and 8")
+        if not 1 <= self.max_per_card <= 4:
+            raise ValueError("max_per_card must be between 1 and 4")
+        if not 1 <= self.max_parallel_jobs <= 8:
+            raise ValueError("max_parallel_jobs must be between 1 and 8")
+        if self.max_parallel_jobs > self.max_instances:
+            raise ValueError("max_parallel_jobs cannot exceed max_instances")
         if self.max_hourly_dph < 0:
             raise ValueError("max_hourly_dph cannot be negative (0 means no limit)")
         if not 10 <= self.sweep_seconds <= 3600:
@@ -191,6 +199,13 @@ class GpuPool:
         with self.manager.connection() as conn:
             return [GpuAssignment.from_row(row) for row in conn.execute(sql, params)]
 
+    def queue(self) -> list[dict[str, Any]]:
+        """Waiting assignments, oldest first: job id, card and request time."""
+        return [
+            {"job_id": a.job_id, "gpu": a.gpu, "requested_at": a.requested_at}
+            for a in self.assignments("waiting")
+        ]
+
     def _active_instance_ids(self, conn: Any) -> set[str]:
         rows = conn.execute("SELECT instance_id FROM gpu_assignments WHERE status='active' AND instance_id IS NOT NULL")
         return {str(row["instance_id"]) for row in rows}
@@ -206,7 +221,10 @@ class GpuPool:
         return spend + float(inst.dph or 0) <= settings.max_hourly_dph + 1e-9
 
     def _can_rent(self, gpu: str, settings: GpuSettings, instances: list[GpuInstance]) -> bool:
-        if len([i for i in instances if i.status != "destroyed"]) >= settings.max_instances:
+        live = [i for i in instances if i.status != "destroyed"]
+        if len(live) >= settings.max_instances:
+            return False
+        if len([i for i in live if i.gpu == gpu]) >= settings.max_per_card:
             return False
         if settings.max_hourly_dph <= 0:
             return True
