@@ -484,6 +484,19 @@ class VastRestClient:
         return result if isinstance(result, dict) else {"result": result}
 
 
+    def recycle_instance(self, id: str | int | None = None) -> dict[str, Any]:
+        """Recreate the container from the contract's current template.
+
+        A plain stop/start resumes the existing container, so a changed image or
+        HI3D_API_TOKEN would not take effect. Recycling re-creates the container
+        (same contract, same disk, GPU priority kept) and the new env is applied.
+        """
+        if id is None:
+            raise ValueError("Vast instance id is required")
+        result = self._request("PUT", f"/instances/recycle/{id}/", json_data={})
+        return result if isinstance(result, dict) else {"result": result}
+
+
 def _vast_client() -> VastRestClient:
     key = vast_api_key()
     if not key:
@@ -682,9 +695,9 @@ def _list_instances(client: Any) -> list[dict[str, Any]] | None:
 # Only these cannot be brought back, and they still bill storage.
 _DEAD_STATUSES = {"destroyed", "error", "offline", "unknown"}
 _PAUSED_STATUSES = {"stopped", "exited"}
-# Statuses that cannot serve a request right now, whether paused or dead. Used
-# where the caller only cares "is it answering".
-_VANISHED_STATUSES = _DEAD_STATUSES | _PAUSED_STATUSES
+# Only a destroyed contract is truly gone. A stopped/exited one still exists,
+# bills storage and can be started, so it must never be read as "vanished".
+_GONE_STATUSES = {"destroyed"}
 
 
 def _instance_status(instance: dict[str, Any]) -> str:
@@ -710,10 +723,13 @@ def _instance_image(instance: dict[str, Any]) -> str:
 
 
 def _instance_env_token(instance: dict[str, Any]) -> str | None:
-    """The API token this instance was rented with, from its own container env.
+    """The API token configured on the contract's container template.
 
     Vast reports the docker env back in the listing, so a wiped state file does
-    not lock us out of an instance that is already paid for.
+    not lock us out of an instance that is already paid for. It is the template
+    config, not a read of the live process: start_current rewrites it with the
+    tracked token and re-creates the container when that token changed, so the
+    running server and this value agree.
     """
     env = instance.get("extra_env")
     if isinstance(env, list):
@@ -723,6 +739,34 @@ def _instance_env_token(instance: dict[str, Any]) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def _instance_env(instance: dict[str, Any]) -> dict[str, str]:
+    env = instance.get("extra_env")
+    if isinstance(env, list):
+        env = {
+            str(pair[0]): pair[1]
+            for pair in env
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+        }
+    if not isinstance(env, dict):
+        return {}
+    return {str(key): str(value) for key, value in env.items()}
+
+
+def _env_drift(instance: dict[str, Any], desired: dict[str, str]) -> bool:
+    """Is anything Modefy manages missing or different in the contract's env?
+
+    Extra keys are ignored (Vast adds CONTAINER_RUNTIME and may add more), so a
+    stable config never causes a spurious container re-create.
+    """
+    have = _instance_env(instance)
+    return any(have.get(str(key)) != str(value) for key, value in desired.items())
+
+
+def instance_env_drift(instance: dict[str, Any], token: str) -> bool:
+    """True when an operator env change (or token) must be written before start."""
+    return _env_drift(instance, instance_template_env(token))
 
 
 def _host_port(instance: dict[str, Any], container_port: int) -> int | None:
@@ -1011,14 +1055,16 @@ def apply_instance_template(
     )
 
 
-def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: Emit | None) -> VastState:
+def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: Emit | None) -> tuple[VastState, bool]:
     """Reconcile a tracked instance's token/image before it is started.
 
-    The tracked token is authoritative. If the container still carries another
-    one, or the configured image changed, the contract's template is rewritten
-    so the next start agrees with Modefy. A failed token rewrite falls back to
-    the container's own token (the only one that can authenticate), but a failed
-    image switch is raised: starting the old image would silently run stale code.
+    The tracked token is authoritative. If the contract's config still carries
+    another one, or the configured image changed, the template is rewritten and
+    ``True`` is returned so the caller recycles the container: a plain start
+    resumes the old container and would keep the old token/image alive. A failed
+    token rewrite falls back to the container's own token (the only one that can
+    authenticate), but a failed image switch is raised: starting the old image
+    would silently run stale code.
     """
     instance_id = inst.get("id", inst.get("instance_id")) or state.instance_id
     env_token = _instance_env_token(inst)
@@ -1029,11 +1075,12 @@ def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: E
         want_image and have_image and _image_ref(want_image) != _image_ref(have_image)
     )
     token_changed = token != env_token
-    if not image_changed and not token_changed:
+    env_changed = _env_drift(inst, instance_template_env(token))
+    if not image_changed and not token_changed and not env_changed:
         if state.api_token != token:
             state.api_token = token
             save_state(state)
-        return state
+        return state, False
     try:
         apply_instance_template(
             client,
@@ -1048,17 +1095,22 @@ def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: E
                 f"Could not switch Vast instance {instance_id} to {want_image}: {exc}"
             ) from exc
         if env_token:
-            _emit(emit, "warn", "Could not re-apply the API token; using the container's", str(exc))
+            # Following the container's token is the only way to authenticate
+            # when the template cannot be rewritten; re-creating it would not
+            # change anything.
+            _emit(emit, "warn", "Could not re-apply the GPU configuration; using the container's token", str(exc))
             token = env_token
-        else:
-            raise RuntimeError(
-                f"Vast instance {instance_id} has no API token and could not be given one: {exc}"
-            ) from exc
+            state.api_token = token
+            save_state(state)
+            return state, False
+        raise RuntimeError(
+            f"Vast instance {instance_id} has no API token and could not be given one: {exc}"
+        ) from exc
     state.api_token = token
     if want_image:
         state.image = want_image
     save_state(state)
-    return state
+    return state, True
 
 
 def _default_onstart_cmd(ssh_port: int) -> str:
@@ -1114,11 +1166,22 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
     return state
 
 
-def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: int) -> str:
-    deadline = time.time() + max(30, timeout_s)
+def _wait_for_url(
+    client: Any,
+    state: VastState,
+    emit: Emit | None,
+    timeout_s: int,
+    ensure_running: bool = False,
+) -> str:
+    started_at = time.time()
+    deadline = started_at + max(30, timeout_s)
     last_status = None
     seen = False
+    paused_since: float | None = None
+    bad_since: float | None = None
+    last_nudge = started_at
     while time.time() < deadline:
+        now = time.time()
         rows = _list_instances(client)
         inst = None
         if rows is not None:
@@ -1136,8 +1199,35 @@ def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: i
             if status != last_status:
                 _emit(emit, "step", "Vast instance status", status or "unknown")
                 last_status = status
-            if status in _VANISHED_STATUSES:
+            if status in _GONE_STATUSES:
                 raise RuntimeError(f"Vast.ai instance {state.instance_id} ended ({status})")
+            if status in {"error", "offline", "unknown"}:
+                # A starting instance can briefly report an unreliable host; do not
+                # turn the first poll into a new rental.
+                bad_since = bad_since or now
+                if now - bad_since > 90:
+                    raise RuntimeError(f"Vast.ai instance {state.instance_id} is not starting ({status})")
+            else:
+                bad_since = None
+            if status in _PAUSED_STATUSES:
+                # A just-requested start still reports the old state for a poll or
+                # two. Wait for the transition instead of declaring the instance
+                # dead (that used to delete and re-rent a perfectly good contract).
+                paused_since = paused_since or now
+                paused_limit = 300 if ensure_running else 60
+                if now - paused_since > paused_limit:
+                    raise RuntimeError(
+                        f"Vast.ai instance {state.instance_id} did not start ({status})"
+                    )
+                if ensure_running and now - last_nudge > 30:
+                    _emit(emit, "step", "Vast instance still paused; requesting start", status)
+                    try:
+                        client.set_instance_state(id=state.instance_id, new_state="running")
+                    except Exception as exc:
+                        _emit(emit, "warn", "Could not request the start again", str(exc))
+                    last_nudge = now
+            else:
+                paused_since = None
             if tunnel_enabled():
                 try:
                     url = _ensure_tunnel(state, inst, emit)
@@ -1154,6 +1244,22 @@ def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: i
                     return url
         time.sleep(5)
     raise RuntimeError("Timed out waiting for Vast.ai Hi3D instance to become reachable")
+
+
+def _restart_stopped(client: Any, state: VastState, emit: Emit | None, timeout_s: int) -> str:
+    """Recover a stopped contract whose start did not take, without renting anew.
+
+    Re-creating the container keeps the same contract and its warm disk; only the
+    image is pulled again. Destroying and renting a new instance is the last
+    resort, not the first response to a slow start.
+    """
+    _emit(emit, "step", "Recreating the stopped Vast Hi3D container", str(state.instance_id))
+    client.recycle_instance(id=state.instance_id)
+    try:
+        client.set_instance_state(id=state.instance_id, new_state="running")
+    except Exception as exc:
+        _emit(emit, "warn", "Recycle already starting the instance", str(exc))
+    return _wait_for_url(client, state, emit, timeout_s, ensure_running=True)
 
 
 @serialized
@@ -1218,6 +1324,11 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
                     f"Vast Hi3D instance {stale_id} is serving job(s) {', '.join(sorted(leases))}; "
                     f"cannot switch to {gpu_label(choice)}"
                 )
+            if _gpu_name_matches(inst, choice):
+                # Same machine, new image: recreate the container from the new
+                # template so the contract (and its token) survives the switch.
+                _emit(emit, "step", f"Recreating Vast Hi3D for {gpu_label(choice)}", f"image change on {stale_id}")
+                return start_current(emit, timeout_s)
             _emit(emit, "step", f"Switching Vast Hi3D GPU to {gpu_label(choice)}", f"destroying {stale_id}")
             destroy_current(emit)
             state = load_state()
@@ -1230,10 +1341,19 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             try:
                 return start_current(emit, timeout_s)
             except Exception as exc:
-                # Vast can refuse to restart when the machine's GPU is gone. The
-                # contract is useless then and still bills storage, so destroy it
-                # rather than rent beside it.
-                _emit(emit, "warn", "Stopped instance would not restart; replacing it", str(exc))
+                _emit(emit, "warn", "Stopped instance did not start; recreating its container", str(exc))
+                state = load_state()
+                try:
+                    url = _restart_stopped(client, state, emit, timeout_s)
+                    state.public_url = url
+                    state.last_activity = time.time()
+                    state.in_use = True
+                    state.stopped_at = None
+                    state.last_error = None
+                    save_state(state)
+                    return url
+                except Exception as recycle_exc:
+                    _emit(emit, "warn", "Recreated instance still not answering; replacing it", str(recycle_exc))
                 try:
                     destroy_current(emit)
                 except Exception as destroy_exc:
@@ -1256,6 +1376,22 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             status = _instance_status(inst)
             url = state.public_url or _instance_public_url(inst)
             if url and _http_reachable(url):
+                token = state.api_token or _instance_env_token(inst)
+                want_image = vast_image()
+                have_image = _instance_image(inst)
+                config_changed = (
+                    not token
+                    or instance_env_drift(inst, token)
+                    or bool(
+                        want_image and have_image
+                        and _image_ref(want_image) != _image_ref(have_image)
+                    )
+                )
+                if config_changed:
+                    # An env or image change only reaches the server when the
+                    # container is re-created; pay that once, before the job.
+                    _emit(emit, "step", "Applying the changed GPU configuration", str(stale_id))
+                    return start_current(emit, timeout_s)
                 state.public_url = url
                 state.last_activity = now
                 state.in_use = True
@@ -1321,7 +1457,18 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             try:
                 return start_current(emit, timeout_s)
             except Exception as exc:
-                _emit(emit, "warn", "Stopped instance would not restart; replacing it", str(exc))
+                _emit(emit, "warn", "Stopped instance did not start; recreating its container", str(exc))
+                try:
+                    url = _restart_stopped(client, adopted, emit, timeout_s)
+                    adopted.public_url = url
+                    adopted.last_activity = time.time()
+                    adopted.in_use = True
+                    adopted.stopped_at = None
+                    adopted.last_error = None
+                    save_state(adopted)
+                    return url
+                except Exception as recycle_exc:
+                    _emit(emit, "warn", "Recreated instance still not answering; releasing it", str(recycle_exc))
                 try:
                     destroy_current(emit)
                 except Exception as destroy_exc:
@@ -1337,7 +1484,7 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             fresh = _list_instances(client)
             if fresh is None or any(
                 str(row.get("id", row.get("instance_id"))) == str(candidate_id)
-                and _instance_status(row) not in _VANISHED_STATUSES
+                and _instance_status(row) not in _GONE_STATUSES
                 for row in fresh
             ):
                 raise RuntimeError(
@@ -1487,10 +1634,11 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
         raise RuntimeError("No Vast instance is tracked")
     client = _vast_client()
     inst = _find_instance(client, state.instance_id)
+    template_changed = False
     if inst is not None:
-        # Rewrite the stopped contract's template so this start uses the tracked
-        # token (and the configured image) instead of whatever it was last run with.
-        state = _align_instance(client, state, inst, emit)
+        # Rewrite the contract's template so this start uses the tracked token
+        # (and the configured image) instead of whatever it last ran with.
+        state, template_changed = _align_instance(client, state, inst, emit)
     # The forward dies with the container, and Vast may hand out a new SSH port.
     _stop_tunnel(state)
     # Ports are re-assigned by Vast on every start, so the old URL must never be
@@ -1498,9 +1646,20 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
     state.public_url = None
     state.stopped_at = None
     save_state(state)
-    _emit(emit, "step", "Starting Vast.ai Hi3D instance", str(state.instance_id))
-    client.set_instance_state(id=state.instance_id, new_state="running")
-    url = _wait_for_url(client, state, emit, timeout_s)
+    if template_changed:
+        # A plain start resumes the old container, so the rewritten env/image
+        # would never reach the server; re-create the container instead.
+        _emit(emit, "step", "Recreating the Vast Hi3D container with the new template", str(state.instance_id))
+        client.recycle_instance(id=state.instance_id)
+        try:
+            client.set_instance_state(id=state.instance_id, new_state="running")
+        except Exception as exc:
+            # The recreate may already be starting the contract; do not fail it.
+            _emit(emit, "warn", "Recycle already starting the instance", str(exc))
+    else:
+        _emit(emit, "step", "Starting Vast.ai Hi3D instance", str(state.instance_id))
+        client.set_instance_state(id=state.instance_id, new_state="running")
+    url = _wait_for_url(client, state, emit, timeout_s, ensure_running=True)
     state.public_url = url
     state.last_activity = time.time()
     state.in_use = True

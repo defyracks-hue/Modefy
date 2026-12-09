@@ -1153,6 +1153,7 @@ def main() -> None:
             lease_acquire as vast_hi3d_lease_acquire,
             lease_release as vast_hi3d_lease_release,
             load_state as vast_hi3d_load_state,
+            static_url as vast_hi3d_static_url,
         )
 
         settings = hi3d_settings(opts)
@@ -1201,16 +1202,20 @@ def main() -> None:
             lease_job = job.get("id", os.path.basename(args.dir))
             vast_hi3d_lease_acquire(lease_job)
             try:
+                static_gpu = bool(vast_hi3d_static_url())
                 try:
                     hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
                 except Exception as exc:
                     fail(f"Hi3D GPU unavailable: {exc}")
                 os.environ["HI3D_API_URL"] = hi3d_url
                 # The GPU API rejects anything without the per-rental token, so the
-                # client has to carry it too.
-                _token = vast_hi3d_load_state().api_token
-                if _token:
-                    os.environ["HI3D_API_TOKEN"] = _token
+                # client has to carry it too. A static HI3D_API_URL keeps its own
+                # operator token; a Vast token belongs to one instance and must
+                # never be sent to another server.
+                if not static_gpu:
+                    _token = vast_hi3d_load_state().api_token
+                    if _token:
+                        os.environ["HI3D_API_TOKEN"] = _token
                 emit(26, "Submitting to Hi3D GPU")
                 try:
                     out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)

@@ -17,7 +17,7 @@ floor, so the workspace needs a supported card. Modefy is geometry-only for this
 
 ## HTTP API
 
-Base URL: `HI3D_API_URL`. `HI3D_API_TOKEN` is sent as `Authorization: Bearer <token>`, and the GPU server rejects every request except `/health` without it: Modefy generates one token per rental and passes it to the container, so a published Vast port is not an open door. An instance started without a token refuses requests unless `HI3D_ALLOW_NO_TOKEN=1` is set.
+Base URL: `HI3D_API_URL`. `HI3D_API_TOKEN` is sent as `Authorization: Bearer <token>`, and the GPU server rejects every request except `/health` without it: Modefy generates one token per rental, stores it with the contract and passes it to the container, so a published Vast port is not an open door. Before every start Modefy rewrites the container template with the tracked token; when that token or the image changed it re-creates the container (`PUT /instances/recycle/{id}/`), because a plain stop/start resumes the old container and keeps the old environment. An instance started without a token refuses requests unless `HI3D_ALLOW_NO_TOKEN=1` is set.
 Only `multipart/form-data` and JSON are used; responses are JSON unless noted.
 
 ### `POST {base}/jobs` — submit

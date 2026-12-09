@@ -374,13 +374,6 @@ class GpuPool:
                 idle_since = float(inst.last_used_at or inst.created_at or now)
                 if now - idle_since >= settings.idle_stop_seconds:
                     self._spawn_locked(f"stop:{inst.instance_id}", self._stop_worker, inst.instance_id)
-            if inst.status in {"stopped", "error"} and inst.instance_id not in busy:
-                # A rebuilt image can only be picked up by replacing the
-                # contract; the new rental gets a new token stored with it.
-                want = vast.vast_image(inst.gpu)
-                if want and inst.image and vast._image_ref(want) != vast._image_ref(inst.image):
-                    self._spawn_locked(f"destroy:{inst.instance_id}", self._destroy_worker, inst.instance_id)
-                    continue
             if inst.status == "stopped" and inst.stopped_at is not None:
                 if now - float(inst.stopped_at) >= settings.stopped_keep_seconds:
                     self._spawn_locked(f"destroy:{inst.instance_id}", self._destroy_worker, inst.instance_id)
@@ -498,6 +491,7 @@ class GpuPool:
             inst = self.instance(instance_id)
             row = vast._find_instance(client, instance_id)
             token = (inst.api_token if inst else None) or None
+            template_changed = False
             if row is not None:
                 env_token = vast._instance_env_token(row)
                 token = token or env_token or secrets.token_urlsafe(32)
@@ -506,7 +500,7 @@ class GpuPool:
                     want_image
                     and vast._image_ref(want_image) != vast._image_ref(vast._instance_image(row))
                 )
-                if image_changed or token != env_token:
+                if image_changed or token != env_token or vast.instance_env_drift(row, token):
                     try:
                         vast.apply_instance_template(
                             client,
@@ -515,6 +509,7 @@ class GpuPool:
                             image=want_image or vast._instance_image(row),
                             emit=self._log,
                         )
+                        template_changed = True
                     except Exception as exc:
                         if image_changed:
                             raise
@@ -530,7 +525,16 @@ class GpuPool:
                         (token, vast.vast_image(inst.gpu) if inst else None, instance_id),
                     )
                 self._cv.notify_all()
-            client.set_instance_state(id=instance_id, new_state="running")
+            if template_changed:
+                # A plain start resumes the old container; the rewritten env and
+                # image only reach the server when the container is re-created.
+                client.recycle_instance(id=instance_id)
+                try:
+                    client.set_instance_state(id=instance_id, new_state="running")
+                except Exception as exc:
+                    self._log("warn", "Recycle already starting the instance", str(exc))
+            else:
+                client.set_instance_state(id=instance_id, new_state="running")
             url = self._wait_url(client, instance_id, settings.start_timeout_seconds)
             with self._cv:
                 with self.manager.connection(write=True) as conn:
