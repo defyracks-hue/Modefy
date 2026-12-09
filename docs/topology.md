@@ -51,6 +51,7 @@ Second, independent path — same app, HTTPS certificates issued by Tailscale:
 | --- | --- | --- | --- |
 | `100.119.15.125` | 80 | `bun edge.ts` (`modefy-edge`) | custom-host router for `8gb.defyracks.com` |
 | `127.0.0.1` | 7690 | `bun server.ts` (`modefy`) | UI and API |
+| `127.0.0.1` | 7691 | `pipeline/gpu_daemon.py` (`modefy-gpu`) | GPU pool control plane (Vast rentals, leases, caps) |
 | `127.0.0.1` | 8111 | `pipeline/weights_server.py` (`modefy-weights`) | token-guarded Hunyuan weight files |
 | `100.119.15.125` | 443 | `tailscaled` | Tailscale Serve, TLS |
 | `100.119.15.125` | 10000 | `tailscaled` | **Funnel (public internet)** |
@@ -67,6 +68,8 @@ Tailscale Serve/Funnel routes as currently configured:
 | `https://...:10000/hy3d-weights/<token>/…` | **public** | `127.0.0.1:8111` | Hunyuan weights for Kaggle kernels |
 | `https://...:10001/` | tailnet | `127.0.0.1:8100` | OMO chat private key |
 | `https://...:8443/` | tailnet | `127.0.0.1:7683` | VDefy |
+
+`modefy-gpu.service` runs the pool daemon (`pipeline/gpu_daemon.py`) with `Restart=always` and `EnvironmentFile=/etc/modefy/modefy.env`. It is the only process that makes Vast rental decisions, and it binds loopback only with no auth: `server.ts` and the pipeline reach it through `pipeline/gpu_client.py` at `http://127.0.0.1:7691`. Never put it behind the edge router or Tailscale Serve. The unit and env template set `HI3D_GPU_DAEMON_AUTOSTART=0`, so jobs cannot start a second, unmanaged daemon when the unit is down; for development without the unit, enable autostart and `gpu_client.ensure_daemon()` starts one on demand. Server-side boot checks and rental fallback behavior are owned by the server, not this unit.
 
 Modefy itself is never behind the Funnel. The one public surface it depends on is the token-in-path weights URL, which serves model files only.
 
@@ -133,6 +136,7 @@ Downloads are served by the same server (`/api/jobs/:id/files/:name`), not by th
 | `/var/lib/modefy/.u2net` | rembg `u2netp` weights | re-download |
 | `/var/lib/modefy/.kaggle` | Kaggle CLI credentials | not backed up |
 | `/var/lib/modefy/flux-quota.json` | date Cloudflare quota was exhausted | expendable |
+| `/var/lib/modefy/hi3d-vast.sqlite3` | GPU pool instances, leases, settings and actions | rebuildable from Vast, settings re-entered |
 | `/etc/modefy/modefy.env` | provider credentials, mode 0600 | not in git |
 | `/etc/modefy/hy3d-weights.token`, `.url` | weights server token and its funnel URL | not in git |
 
@@ -160,8 +164,10 @@ Queue state is memory only. On boot, any job left `queued` or `running` is rewri
 ## 7. Checking it
 
 ```bash
-systemctl status modefy modefy-edge modefy-weights --no-pager
+systemctl status modefy modefy-gpu modefy-edge modefy-weights --no-pager
 curl -s http://127.0.0.1:7690/Modefy/healthz
+curl -s http://127.0.0.1:7691/health
+curl -s http://127.0.0.1:7691/status
 curl -s http://127.0.0.1:7690/Modefy/api/config
 curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: 8GB.defyracks.com' http://100.119.15.125/Modefy/
 tailscale serve status

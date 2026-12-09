@@ -92,7 +92,15 @@ HI3D_SCHEDULER=heun            # heun (default) or euler; euler is ~2x faster on
 HI3D_UP_AXIS=z                 # z (default) or y: Hi3D's GLB measures Y-up (see docs/hi3d-api.md)
 HI3D_TIMEOUT_SECONDS=5400
 HI3D_POLL_SECONDS=20
+
+# Vast.ai GPU pool daemon (modefy-gpu.service, loopback 127.0.0.1:7691)
+VAST_API_KEY=...               # the daemon is the single owner of Vast rentals
+HI3D_GPU_DAEMON_PORT=7691      # loopback only; the server proxies it
+HI3D_GPU_DAEMON_AUTOSTART=0    # never spawn a second, unmanaged daemon
+# HI3D_VAST_STATE_PATH=/var/lib/modefy/hi3d-vast.sqlite3
 ```
+
+The `modefy-gpu.service` unit reads the same EnvironmentFile. Its daemon owns every Vast rental and lease decision; `server.ts` and the pipeline talk to it at `http://127.0.0.1:7691` and never call Vast for pool lifecycle themselves. The daemon is unauthenticated on purpose and must stay on loopback. The unit and env template set `HI3D_GPU_DAEMON_AUTOSTART=0`, so a job cannot start a second unmanaged daemon when the unit is down. For development without the unit, enable autostart and `pipeline/gpu_client.ensure_daemon()` starts one on demand (`HI3D_GPU_DAEMON_LOG` sets its log path).
 
 `GET /api/config` reports which providers are live; the UI disables the FLUX toggle or the Hunyuan engine when credentials are missing, and an empty `KEY=` line in the EnvironmentFile overrides any `Environment=` value in a drop-in.
 
@@ -182,13 +190,18 @@ All routes are under `/Modefy`.
 
 ## Deploy
 
-For a fresh host, `install.sh` installs the OS tools, Bun dependencies, the Python 3.9 CPU environment, data/env directories and the `modefy` unit. Run `sudo ./install.sh --check` first, then `sudo ./install.sh`; `./install.sh --help` lists the optional TripoSR, Kaggle, edge and weights-server pieces.
+For a fresh host, `install.sh` installs the OS tools, Bun dependencies, the Python 3.9 CPU environment, data/env directories and the `modefy` and `modefy-gpu` units. Run `sudo ./install.sh --check` first, then `sudo ./install.sh`; `./install.sh --help` lists the optional TripoSR, Kaggle, edge and weights-server pieces.
 
 `deploy.sh` moves the tree to `/opt/modefy`, dereferences the weights symlink, installs Bun as `/usr/local/bin/bun-modefy`, refreshes SELinux labels and restarts the units. The app cannot live under `/root`, which is labelled `admin_home_t` for system units.
 
+`modefy-gpu.service` runs `pipeline/gpu_daemon.py` with the venv Python, `Restart=always`, `EnvironmentFile=/etc/modefy/modefy.env` and `WorkingDirectory=/opt/modefy`. It binds `127.0.0.1:7691` only. The unit and env template set `HI3D_GPU_DAEMON_AUTOSTART=0`, so a job cannot spawn a second unmanaged daemon when the unit is down. `deploy.sh` reinstalls the unit from `deploy/modefy-gpu.service` before restarting it.
+
 ```bash
-systemctl status modefy modefy-edge modefy-weights
+systemctl status modefy modefy-gpu modefy-edge modefy-weights
+curl -s http://127.0.0.1:7691/health
+curl -s http://127.0.0.1:7691/status
 journalctl -u modefy -f
+journalctl -u modefy-gpu -f
 ```
 
 Restarting `modefy.service` kills a running pipeline job. Restart only when `/api/jobs` shows nothing running, and bump the client `?v=` when the bundle changes.
@@ -207,7 +220,9 @@ pipeline/visual_hull.py   CPU silhouette hull constraint
 pipeline/hunyuan_kaggle.py    Kaggle kernel driver
 pipeline/hunyuan_weights.py   weight cache builder/publisher
 pipeline/hi3d_api.py          Hi3D Kaggle-workspace HTTP client
+pipeline/gpu_daemon.py        loopback GPU pool daemon (modefy-gpu.service)
 pipeline/weights_server.py    token-guarded weight file server
+deploy/modefy-gpu.service     production unit for the GPU pool daemon
 deploy.sh                 host install/move script
 docs/topology.md          deployment topology, ports and data flow
 docs/hi3d-api.md          Hi3D workspace HTTP API contract

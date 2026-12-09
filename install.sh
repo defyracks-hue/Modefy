@@ -8,6 +8,7 @@ DATA_DIR=${MODEFY_DATA_DIR:-/var/lib/modefy}
 ENV_FILE=${MODEFY_ENV_FILE:-/etc/modefy/modefy.env}
 UNIT_DIR=${MODEFY_UNIT_DIR:-/etc/systemd/system}
 PORT=${MODEFY_PORT:-7690}
+GPU_PORT=${MODEFY_GPU_PORT:-7691}
 SOURCE=${MODEFY_SOURCE:-$SCRIPT_DIR}
 REPO_URL=${MODEFY_REPO_URL:-}
 REF=${MODEFY_REF:-main}
@@ -65,6 +66,20 @@ write_file() {
 
 need_value() {
   [ "$2" -ge 2 ] || die "option $1 needs a value"
+}
+
+# Append key=value to an existing env file only when the key is absent. The
+# file keeps its inode and mode, and an existing value is never rewritten.
+ensure_env_key() {
+  local key=$1 value=$2
+  grep -q "^[[:space:]]*$key=" "$ENV_FILE" && return 0
+  if (( DRY_RUN )); then
+    info "[dry-run] append $key=$value to $ENV_FILE"
+    return 0
+  fi
+  [ -n "$(tail -c 1 "$ENV_FILE")" ] && printf '\n' >>"$ENV_FILE"
+  printf '%s=%s\n' "$key" "$value" >>"$ENV_FILE"
+  info "added $key=$value to $ENV_FILE"
 }
 
 usage() {
@@ -160,6 +175,8 @@ fi
 
 case "$PORT" in ''|*[!0-9]*) die "--port must be a number" ;; esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "--port must be between 1 and 65535"
+case "$GPU_PORT" in ''|*[!0-9]*) die "HI3D_GPU_DAEMON_PORT must be a number" ;; esac
+[ "$GPU_PORT" -ge 1 ] && [ "$GPU_PORT" -le 65535 ] || die "HI3D_GPU_DAEMON_PORT must be between 1 and 65535"
 for path in "$INSTALL_DIR" "$DATA_DIR" "$ENV_FILE" "$UNIT_DIR"; do
   case "$path" in /*) ;; *) die "paths must be absolute: $path" ;; esac
 done
@@ -566,6 +583,17 @@ if [ -f "$ENV_FILE" ]; then
     PORT=$env_port
     info "effective port from env file: $PORT"
   fi
+  env_gpu_port=$(sed -n 's/^HI3D_GPU_DAEMON_PORT=//p' "$ENV_FILE" | tail -n 1 | tr -d '"' | tr -d "'")
+  if [ -n "$env_gpu_port" ]; then
+    GPU_PORT=$env_gpu_port
+    case "$GPU_PORT" in ''|*[!0-9]*) die "HI3D_GPU_DAEMON_PORT in $ENV_FILE must be a number" ;; esac
+    [ "$GPU_PORT" -ge 1 ] && [ "$GPU_PORT" -le 65535 ] || die "HI3D_GPU_DAEMON_PORT in $ENV_FILE must be between 1 and 65535"
+    info "effective GPU daemon port from env file: $GPU_PORT"
+  fi
+  # A pre-existing env file must not let modefy.service jobs auto-spawn a second
+  # unmanaged daemon; add the missing keys without touching existing values.
+  ensure_env_key HI3D_GPU_DAEMON_AUTOSTART 0
+  ensure_env_key HI3D_GPU_DAEMON_PORT "$GPU_PORT"
 else
   say "Writing $ENV_FILE"
   {
@@ -597,6 +625,11 @@ HF_HOME=$DATA_DIR/.cache/huggingface
 # Hi3D workspace API (optional)
 # HI3D_API_URL=
 # HI3D_API_TOKEN=
+
+# Vast.ai GPU pool daemon (modefy-gpu.service, loopback only)
+# VAST_API_KEY=
+HI3D_GPU_DAEMON_PORT=$GPU_PORT
+HI3D_GPU_DAEMON_AUTOSTART=0
 
 # ComfyUI portrait post (optional)
 # COMFY_URL=http://127.0.0.1:8188
@@ -681,6 +714,14 @@ WantedBy=multi-user.target
 EOF
 }
 
+write_gpu_unit() {
+  # deploy/modefy-gpu.service is written for /opt/modefy; substitute the paths
+  # so --dir/--env-file keep working for test installs.
+  sed -e "s|/opt/modefy|$INSTALL_DIR|g" \
+    -e "s|/etc/modefy/modefy.env|$ENV_FILE|g" \
+    "$SOURCE/deploy/modefy-gpu.service" | write_file "$UNIT_DIR/modefy-gpu.service" 0644
+}
+
 write_weights_unit() {
   write_file "$UNIT_DIR/modefy-weights.service" 0644 <<EOF
 [Unit]
@@ -708,6 +749,7 @@ EOF
 
 say "Writing Modefy units"
 write_modefy_unit
+write_gpu_unit
 
 if (( WITH_EDGE )); then
   if [ -z "$EDGE_BIND" ] && command -v tailscale >/dev/null 2>&1; then
@@ -761,6 +803,10 @@ if (( ! NO_SERVICE )); then
     fi
   fi
 
+  say "Enabling and starting modefy-gpu.service"
+  run systemctl enable modefy-gpu.service
+  run systemctl restart modefy-gpu.service
+
   say "Enabling and starting modefy.service"
   run systemctl enable modefy.service
   run systemctl restart modefy.service
@@ -787,6 +833,20 @@ if (( ! NO_SERVICE )); then
     else
       warn "Modefy did not become healthy; inspect: journalctl -u modefy -n 100 --no-pager"
     fi
+
+    gpu_healthy=0
+    for _ in $(seq 1 10); do
+      if curl -fsS --max-time 2 "http://127.0.0.1:$GPU_PORT/health" >/dev/null 2>&1; then
+        gpu_healthy=1
+        break
+      fi
+      sleep 1
+    done
+    if (( gpu_healthy )); then
+      info "gpu-daemon: $(curl -fsS "http://127.0.0.1:$GPU_PORT/health" 2>/dev/null || true)"
+    else
+      warn "modefy-gpu did not become healthy; inspect: journalctl -u modefy-gpu -n 100 --no-pager"
+    fi
   fi
 else
   info "skipping service enable/start (--no-service)"
@@ -812,7 +872,8 @@ info "env:      $ENV_FILE"
 info "health:   http://127.0.0.1:$PORT/Modefy/healthz"
 info "logs:     journalctl -u modefy -f"
 if (( ! NO_SERVICE )); then
-  info "status:   systemctl status modefy --no-pager"
+  info "status:   systemctl status modefy modefy-gpu --no-pager"
+  info "gpu:      http://127.0.0.1:$GPU_PORT/health (modefy-gpu.service, loopback only)"
 fi
 if (( ! WITH_TRIPOSR )); then
   warn "TripoSR is not installed; run with --with-triposr to enable the local CPU engine"

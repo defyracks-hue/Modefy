@@ -1,0 +1,27 @@
+[Unit]
+Description=Modefy GPU pool daemon
+Documentation=file:///opt/modefy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/modefy
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+# Loopback only: the pool daemon is unauthenticated and must stay private.
+Environment=HI3D_GPU_DAEMON_HOST=127.0.0.1
+Environment=HI3D_GPU_DAEMON_PORT=7691
+# The unit owns the only daemon; jobs must not auto-spawn another one.
+Environment=HI3D_GPU_DAEMON_AUTOSTART=0
+EnvironmentFile=/etc/modefy/modefy.env
+ExecStart=/opt/modefy/.venv/bin/python /opt/modefy/pipeline/gpu_daemon.py
+Restart=always
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
