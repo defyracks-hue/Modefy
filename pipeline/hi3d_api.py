@@ -30,6 +30,16 @@ import urllib.request
 DEFAULT_STEPS = 25
 
 
+def _record_job_action(action: str, job_id: str, status: str = "ok", detail: str = "") -> None:
+    """Record a GPU job-API call. These are sent by the job, not the Vast manager."""
+    try:
+        from gpu_manager import record_action
+
+        record_action(action, via="job", instance_id=job_id, status=status, detail=detail, managed=False)
+    except Exception:
+        pass
+
+
 class Hi3DError(Exception):
     pass
 
@@ -127,20 +137,25 @@ def _submit(image, settings, job_id: str = ""):
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
+        _record_job_action("job-submit", job_id, status="error", detail=f"HTTP {exc.code}: {detail}")
         raise Hi3DError(f"Hi3D submit failed ({exc.code}): {detail}") from exc
     except urllib.error.URLError as exc:
-        # The server checks the Bearer token before it reads the multipart body,
-        # so a rejected token closes the socket mid-upload and urllib reports a
-        # broken pipe instead of the 401 that caused it.
+        # The server rejects before it reads the multipart body (a bad token, a
+        # full data volume, too many active jobs), so it closes the socket
+        # mid-upload and urllib reports a broken pipe instead of that status.
+        _record_job_action("job-submit", job_id, status="error", detail=str(exc)[:300])
         if isinstance(exc.reason, (BrokenPipeError, ConnectionResetError)):
             raise Hi3DError(
-                "Hi3D GPU closed the connection during upload; this is a token "
-                f"rejection or a half-started instance, not a network fault: {exc}"
+                "Hi3D GPU closed the connection during upload; the server rejected "
+                "the request before reading the body (token, data-volume guard, or "
+                f"a starting container), not a network fault: {exc}"
             ) from exc
-        raise 
+        raise
     rid = str(body.get("id") or "")
     if not rid:
+        _record_job_action("job-submit", job_id, status="error", detail="no job id returned")
         raise Hi3DError("Hi3D submit response had no job id")
+    _record_job_action("job-submit", job_id or rid, detail=f"remote={rid}")
     return rid
 
 
@@ -209,9 +224,11 @@ def generate(image, job_dir, emit, job_id, settings=None):
         # download, or the instance was stopped before the file came across).
         # Fetching it costs a few MB and no GPU time.
         job = job_id
+        _record_job_action("job-attach", job_id, detail="done")
         emit(88, "Fetching the mesh this job already finished on the GPU")
     elif state in {"queued", "running"}:
         job = job_id
+        _record_job_action("job-attach", job_id, detail=state)
         emit(30, "Re-attaching to the job already running on the GPU")
     else:
         if state in {"interrupted", "failed"}:
@@ -250,7 +267,9 @@ def generate(image, job_dir, emit, job_id, settings=None):
         else:
             _download(_base() + "/jobs/" + job + "/output", glb)
     except urllib.error.HTTPError as exc:
+        _record_job_action("job-download", job, status="error", detail=f"HTTP {exc.code}")
         raise Hi3DError(f"Hi3D download failed ({exc.code})") from exc
+    _record_job_action("job-download", job, detail=glb)
     if not os.path.exists(glb) or os.path.getsize(glb) == 0:
         raise Hi3DError("Hi3D returned an empty GLB")
     try:

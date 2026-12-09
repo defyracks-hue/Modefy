@@ -1115,6 +1115,11 @@ function bind() {
   });
   $("vast-clear").addEventListener("click", () => saveVastSettings({ vastApiKey: null }));
   loadVastSettings();
+  loadVastActions();
+  $("vast-actions-refresh").addEventListener("click", () => loadVastActions());
+  setInterval(() => {
+    if (document.visibilityState === "visible") loadVastActions();
+  }, 15000);
   $("restyle-run").addEventListener("click", () => runRestyle());
   $("restyle-revert").addEventListener("click", () => runRestyle({ revert: true }));
   $("cf-form").addEventListener("submit", (event) => {
@@ -1245,8 +1250,51 @@ function vastMessage(text, kind) {
   el.classList.toggle("err", kind === "err");
 }
 
-function renderVastSettings(data) {
-  const key = data.vastApiKey || {};
+let vastActionsBusy = false;
+
+async function loadVastActions() {
+  if (vastActionsBusy) return;
+  vastActionsBusy = true;
+  try {
+    const res = await fetch(`${BASE}api/vast`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderVastActions(Array.isArray(data.actions) ? data.actions : []);
+  } catch {
+  } finally {
+    vastActionsBusy = false;
+  }
+}
+
+function renderVastActions(actions) {
+  const list = $("vast-actions");
+  if (!list) return;
+  if (!actions.length) {
+    list.innerHTML = `<li class="hint">No GPU actions yet.</li>`;
+    return;
+  }
+  list.innerHTML = actions
+    .map((row) => {
+      const managed = Number(row.managed) !== 0;
+      const when = new Date(Number(row.at) * 1000).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      const detail = [row.instance_id ? `#${row.instance_id}` : "", row.status, row.detail]
+        .filter(Boolean)
+        .join(" · ");
+      return `<li class="gpu-action" data-managed="${managed ? "true" : "false"}">
+        <span class="when">${escapeHtml(String(when))}</span>
+        <strong>${escapeHtml(String(row.action || ""))}</strong>
+        <span class="badge">${managed ? escapeHtml(String(row.via || "manager")) : "job API"}</span>
+        <span class="detail">${escapeHtml(String(detail))}</span>
+      </li>`;
+    })
+    .join("");
+}
+
+function renderVastSettings(data) {  const key = data.vastApiKey || {};
   const comfy = data.vastComfyUrl || {};
   const hi3d = data.hi3dApiUrl || {};
   const image = data.vastImage || {};

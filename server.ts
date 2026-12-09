@@ -848,7 +848,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=26`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=28`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -879,6 +879,7 @@ const server = Bun.serve({
           gpuLabel: status.gpu_label ?? null,
           leases: status.leases ?? [],
           state: status.state ?? {},
+          actions: status.actions ?? [],
           sweep: lastSweep.at ? lastSweep : null,
         });
       }

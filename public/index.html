@@ -113,7 +113,7 @@
             <div class="field-row"><label for="hi3d-faces">Output face budget</label><output id="hi3d-faces-out">Model default</output></div>
             <input id="hi3d-faces" type="range" min="0" max="6" step="1" value="0" />
             <div class="scale-labels"><span>Model</span><span>100k</span><span>300k</span><span>600k</span><span>1M</span><span>1.5M</span><span>2M</span></div>
-            <p class="tip">Simplify the refined mesh toward this triangle count before export. “Model” keeps Hi3D's own per-resolution target (1M, or 2M at 1536).</p>
+            <p class="tip">Keep up to this triangle count in the exported model (the print-prep pass aims for ~95% of it). “Model” keeps the server's ceiling; Fine and High already refine to about 2M faces, so a higher budget cannot add detail the model did not produce.</p>
           </div>
           <div class="field" id="hi3d-sampler-field" hidden>
             <label for="hi3d-scheduler">Sampler</label>
@@ -244,6 +244,16 @@
               <span class="hint" id="vast-msg"></span>
             </div>
           </form>
+          <div class="field gpu-actions-field">
+            <div class="section-head">
+              <label>Recent GPU actions</label>
+              <button class="link" type="button" id="vast-actions-refresh">Refresh</button>
+            </div>
+            <ul id="vast-actions" class="gpu-actions">
+              <li class="hint">No GPU actions yet.</li>
+            </ul>
+            <p class="tip">Manager rows are Vast lifecycle calls. “Job API” rows are sent by the job process, not the GPU manager.</p>
+          </div>
         </section>
 
         <section class="section settings-section">
@@ -442,6 +452,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v26.js"></script>
+  <script defer src="./dist/app.v28.js"></script>
 </body>
 </html>

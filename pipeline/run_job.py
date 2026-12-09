@@ -1171,7 +1171,13 @@ def main() -> None:
         settings = hi3d_settings(opts)
         # The GPU choice is a rental decision, not a generation setting: it must
         # not enter the refine key. vast_hi3d reads it per call.
-        os.environ["HI3D_VAST_GPU"] = "5090d" if str(opts.get("hi3dGpu") or "").lower() == "5090d" else "gb10"
+        # The review screen may send the card as "5090d" or "5090"; normalize
+        # here exactly like gpu_choice() so the selected target is what is searched
+        # and rented. Anything else falls back to the GB10 profile.
+        gpu_choice = str(opts.get("hi3dGpu") or "").strip().lower()
+        os.environ["HI3D_VAST_GPU"] = (
+            "5090d" if gpu_choice in {"5090d", "5090", "rtx5090", "rtx 5090", "sm120"} else "gb10"
+        )
         # The refine GLB is the expensive half of the job (the GPU rental). Reuse a
         # finished one when the source photo and the generation settings are the
         # same, so a job killed during local export resumes without a new rental.

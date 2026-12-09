@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -96,6 +97,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS gpu_assignments_active_instance
 CREATE TABLE IF NOT EXISTS gpu_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gpu_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    action TEXT NOT NULL,
+    via TEXT NOT NULL,
+    instance_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    detail TEXT NOT NULL DEFAULT '',
+    managed INTEGER NOT NULL DEFAULT 1
 );
 """
 
@@ -371,3 +382,50 @@ def save_state(state: VastState, path: Path | None = None) -> None:
 
 def clear_state(path: Path | None = None) -> VastState:
     return manager(path).clear()
+
+
+def record_action(
+    action: str,
+    *,
+    via: str = "manager",
+    instance_id: str | int | None = None,
+    status: str = "ok",
+    detail: str = "",
+    managed: bool = True,
+) -> None:
+    """Append one GPU action to the audit list. Never raises into the caller."""
+    try:
+        with manager().connection(write=True) as conn:
+            conn.execute(
+                "INSERT INTO gpu_actions(at, action, via, instance_id, status, detail, managed) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    time.time(),
+                    str(action)[:80],
+                    str(via)[:24],
+                    str(instance_id or "")[:80],
+                    str(status)[:16],
+                    str(detail or "")[:500],
+                    1 if managed else 0,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM gpu_actions WHERE id NOT IN "
+                "(SELECT id FROM gpu_actions ORDER BY id DESC LIMIT 500)"
+            )
+    except Exception:
+        pass
+
+
+def list_actions(limit: int = 50) -> list[dict[str, Any]]:
+    """Newest-first GPU action rows for the UI."""
+    try:
+        with manager().connection() as conn:
+            rows = conn.execute(
+                "SELECT id, at, action, via, instance_id, status, detail, managed "
+                "FROM gpu_actions ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+    except Exception:
+        return []
+    return [dict(row) for row in rows]

@@ -21,7 +21,9 @@ from gpu_manager import (
     VastState,
     best_effort_serialized,
     clear_state,
+    list_actions,
     load_state,
+    record_action,
     save_state,
     serialized,
     state_path,
@@ -1047,12 +1049,17 @@ def apply_instance_template(
     if not image:
         raise ValueError("an image is required to rewrite a GPU instance template")
     _emit(emit, "step", "Applying the GPU API token before start", f"id={instance_id}")
-    client.update_instance_template(
-        id=instance_id,
-        image=image,
-        env=instance_template_env(token),
-        onstart=_instance_onstart(),
-    )
+    try:
+        client.update_instance_template(
+            id=instance_id,
+            image=image,
+            env=instance_template_env(token),
+            onstart=_instance_onstart(),
+        )
+    except Exception as exc:
+        record_action("template", instance_id=instance_id, status="error", detail=str(exc)[:300])
+        raise
+    record_action("template", instance_id=instance_id, detail=image)
 
 
 def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: Emit | None) -> tuple[VastState, bool]:
@@ -1143,13 +1150,19 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
         "runtype": "args",
     }
     _emit(emit, "step", "Creating Vast.ai instance", f"offer={offer_id} image={image}")
-    created = client.create_instance(**args)
+    try:
+        created = client.create_instance(**args)
+    except Exception as exc:
+        record_action("rent", status="error", detail=str(exc)[:300])
+        raise
     if isinstance(created, dict):
         instance_id = created.get("new_contract", created.get("id", created.get("instance_id")))
     else:
         instance_id = created
     if instance_id is None:
+        record_action("rent", status="error", detail="no instance id returned")
         raise RuntimeError(f"Vast.ai create_instance returned no instance id: {created!r}")
+    record_action("rent", instance_id=instance_id, detail=f"offer={offer_id} image={image}")
     now = time.time()
     state = VastState(
         instance_id=instance_id,
@@ -1254,7 +1267,12 @@ def _restart_stopped(client: Any, state: VastState, emit: Emit | None, timeout_s
     resort, not the first response to a slow start.
     """
     _emit(emit, "step", "Recreating the stopped Vast Hi3D container", str(state.instance_id))
-    client.recycle_instance(id=state.instance_id)
+    try:
+        client.recycle_instance(id=state.instance_id)
+    except Exception as exc:
+        record_action("recycle", instance_id=state.instance_id, status="error", detail=str(exc)[:300])
+        raise
+    record_action("recycle", instance_id=state.instance_id)
     try:
         client.set_instance_state(id=state.instance_id, new_state="running")
     except Exception as exc:
@@ -1650,7 +1668,12 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
         # A plain start resumes the old container, so the rewritten env/image
         # would never reach the server; re-create the container instead.
         _emit(emit, "step", "Recreating the Vast Hi3D container with the new template", str(state.instance_id))
-        client.recycle_instance(id=state.instance_id)
+        try:
+            client.recycle_instance(id=state.instance_id)
+        except Exception as exc:
+            record_action("recycle", instance_id=state.instance_id, status="error", detail=str(exc)[:300])
+            raise
+        record_action("recycle", instance_id=state.instance_id)
         try:
             client.set_instance_state(id=state.instance_id, new_state="running")
         except Exception as exc:
@@ -1658,7 +1681,12 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
             _emit(emit, "warn", "Recycle already starting the instance", str(exc))
     else:
         _emit(emit, "step", "Starting Vast.ai Hi3D instance", str(state.instance_id))
-        client.set_instance_state(id=state.instance_id, new_state="running")
+        try:
+            client.set_instance_state(id=state.instance_id, new_state="running")
+        except Exception as exc:
+            record_action("start", instance_id=state.instance_id, status="error", detail=str(exc)[:300])
+            raise
+        record_action("start", instance_id=state.instance_id)
     url = _wait_for_url(client, state, emit, timeout_s, ensure_running=True)
     state.public_url = url
     state.last_activity = time.time()
@@ -1682,12 +1710,14 @@ def stop_current(emit: Emit | None = None) -> VastState:
     try:
         client.set_instance_state(id=state.instance_id, new_state="stopped")
     except Exception as exc:
+        record_action("stop", instance_id=state.instance_id, status="error", detail=str(exc)[:300])
         if "no_such_instance" in str(exc) or "not found" in str(exc).lower():
             _emit(emit, "warn", "Vast instance already gone; clearing state", str(state.instance_id))
             return clear_state()
         state.last_error = str(exc)
         save_state(state)
         raise
+    record_action("stop", instance_id=state.instance_id)
     now = time.time()
     _stop_tunnel(state)
     state.public_url = None
@@ -1712,6 +1742,7 @@ def destroy_current(emit: Emit | None = None) -> VastState:
     try:
         client.destroy_instance(id=state.instance_id)
     except Exception as exc:
+        record_action("destroy", instance_id=state.instance_id, status="error", detail=str(exc)[:300])
         # An instance that Vast already forgot is not an error: drop the state.
         if "no_such_instance" in str(exc) or "not found" in str(exc).lower():
             _emit(emit, "warn", "Vast instance already gone; clearing state", str(state.instance_id))
@@ -1719,6 +1750,7 @@ def destroy_current(emit: Emit | None = None) -> VastState:
         state.last_error = str(exc)
         save_state(state)
         raise
+    record_action("destroy", instance_id=state.instance_id)
     return clear_state()
 
 
@@ -1888,6 +1920,7 @@ def status_payload() -> dict[str, Any]:
         "keep_stopped_seconds": keep_stopped_seconds(),
         "leases": sorted(live_leases(state)),
         "state": asdict(state),
+        "actions": list_actions(50),
     }
 
 

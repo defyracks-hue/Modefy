@@ -327,3 +327,33 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
   .result { flex-direction: column; align-items: flex-start; }
   .downloads { justify-content: flex-start; }
 }
+
+.gpu-actions-field { margin-top: 16px; }
+.gpu-actions {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+.gpu-action {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 2px 10px;
+  align-items: baseline;
+  padding: 6px 8px;
+  border: 1px solid rgba(128, 139, 152, 0.22);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.gpu-action[data-managed="false"] { border-style: dashed; }
+.gpu-action .when { color: var(--muted, #8b949e); font-variant-numeric: tabular-nums; }
+.gpu-action .badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted, #8b949e);
+}
+.gpu-action .detail { grid-column: 1 / -1; color: var(--muted, #8b949e); overflow-wrap: anywhere; }

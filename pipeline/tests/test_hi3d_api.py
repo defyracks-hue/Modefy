@@ -11,7 +11,14 @@ import trimesh
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import hi3d_api
+import gpu_manager
 import run_job
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gpu_state(tmp_path, monkeypatch):
+    """Keep recorded GPU actions out of the real state database."""
+    monkeypatch.setenv("HI3D_VAST_STATE_PATH", str(tmp_path / "gpu-state.json"))
 
 
 def _glb_bytes():
@@ -125,6 +132,19 @@ def test_submit_polls_downloads_and_sends_fields(tmp_path, monkeypatch, workspac
     assert 'name="seed"' in body and "7" in body
     assert any("Hi3D refinement 10%" in m for _, m in emits)
     assert any("Downloading refined mesh" in m for _, m in emits)
+
+
+def test_generate_records_gpu_job_actions(tmp_path, monkeypatch, workspace):
+    workspace.statuses = [{"status": "done", "progress": 100}]
+    monkeypatch.setenv("HI3D_API_URL", workspace.url)
+    monkeypatch.setenv("HI3D_POLL_SECONDS", "0.05")
+
+    hi3d_api.generate(_write_image(tmp_path), str(tmp_path), lambda *a: None, "job-actions")
+
+    actions = {row["action"]: row for row in gpu_manager.list_actions(20)}
+    assert actions["job-submit"]["managed"] == 0
+    assert actions["job-submit"]["via"] == "job"
+    assert actions["job-download"]["managed"] == 0
 
 
 def test_no_glb_url_falls_back_to_output_endpoint(tmp_path, monkeypatch, workspace):

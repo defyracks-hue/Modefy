@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import vast_hi3d
+import gpu_manager
 
 
 class FakeVast:
@@ -1381,6 +1382,117 @@ def test_a_new_image_recreates_the_instance_with_the_tracked_token(monkeypatch):
     saved = vast_hi3d.load_state()
     assert saved.api_token == "old-token"
     assert saved.image == "repo/hi3d:latest"
+
+
+def test_a_5090_job_searches_and_rents_a_5090(monkeypatch):
+    """The selected card drives the offer query and the image, not the GB10 default."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.offers.append({"id": 56, "gpu_name": "RTX 5090", "dph_total": 0.54})
+
+    vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert fake.searches[0]["gpu_name"] == {"eq": "RTX 5090"}
+    assert fake.created[0]["image"] == "repo/hi3d:sm120"
+
+
+def test_ensure_ready_reuses_a_stopped_5090_instance_for_a_5090_job(monkeypatch):
+    """Selecting 5090D must adopt the stopped 5090D card, not rent a new one."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    monkeypatch.setattr(vast_hi3d.time, "sleep", lambda seconds: None)
+    token = "tok"
+    env = [[k, v] for k, v in vast_hi3d.instance_template_env(token).items()]
+    fake.instances.append({
+        "id": 9,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "gpu_name": "RTX 5090",
+        "public_ipaddr": "203.0.113.11",
+        "image_uuid": "repo/hi3d:sm120",
+        "extra_env": env,
+    })
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert url == "http://203.0.113.11:19090"
+    assert fake.created == []
+    assert fake.destroyed == []
+    assert fake.state_changes == [(9, "running")]
+    saved = vast_hi3d.load_state()
+    assert saved.instance_id == 9
+    assert saved.image == "repo/hi3d:sm120"
+
+
+def test_ensure_ready_switches_to_a_stopped_5090_without_renting(monkeypatch):
+    """A tracked GB10 is replaced, but an existing 5090D is started, not rented."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    monkeypatch.setattr(vast_hi3d.time, "sleep", lambda seconds: None)
+    token = "tok"
+    env = [[k, v] for k, v in vast_hi3d.instance_template_env(token).items()]
+    now = time.time()
+    fake.instances.extend([
+        {
+            "id": 1,
+            "actual_status": "stopped",
+            "label": "modefy-hi3d",
+            "gpu_name": "GB10",
+            "image_uuid": "repo/hi3d:arm64",
+            "extra_env": env,
+        },
+        {
+            "id": 9,
+            "actual_status": "stopped",
+            "label": "modefy-hi3d",
+            "gpu_name": "RTX 5090",
+            "public_ipaddr": "203.0.113.11",
+            "image_uuid": "repo/hi3d:sm120",
+            "extra_env": env,
+        },
+    ])
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(instance_id=1, created_at=now, last_activity=now, api_token=token, image="repo/hi3d:arm64")
+    )
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert url == "http://203.0.113.11:19090"
+    assert fake.destroyed == [1]
+    assert fake.created == []
+    assert fake.state_changes == [(9, "running")]
+    assert vast_hi3d.load_state().instance_id == 9
+
+
+def test_start_and_destroy_are_recorded_in_the_action_list(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    token = "tok"
+    fake.instances.append({
+        "id": 7,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "public_ipaddr": "203.0.113.10",
+        "image_uuid": "repo/hi3d:latest",
+        "extra_env": [[k, v] for k, v in vast_hi3d.instance_template_env(token).items()],
+    })
+    now = time.time()
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(instance_id=7, created_at=now, last_activity=now, api_token=token, image="repo/hi3d:latest")
+    )
+
+    vast_hi3d.start_current(timeout_s=5)
+    assert "start" in {row["action"] for row in gpu_manager.list_actions(20)}
+
+    vast_hi3d.destroy_current()
+    assert "destroy" in {row["action"] for row in gpu_manager.list_actions(20)}
 
 
 def test_adoption_does_not_carry_the_previous_instances_token():

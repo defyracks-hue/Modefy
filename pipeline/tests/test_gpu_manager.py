@@ -121,3 +121,16 @@ def test_a_non_blocking_lock_reports_busy(tmp_path):
 def test_the_default_state_path_is_sqlite(monkeypatch):
     monkeypatch.delenv("HI3D_VAST_STATE_PATH", raising=False)
     assert str(gpu_manager.storage_path()).endswith(".sqlite3")
+
+
+def test_gpu_actions_round_trip_newest_first():
+    gpu_manager.record_action("rent", instance_id="1", detail="offer=55")
+    gpu_manager.record_action("start", instance_id="1")
+    gpu_manager.record_action("job-submit", via="job", instance_id="job1", managed=False)
+
+    rows = gpu_manager.list_actions(10)
+
+    assert [row["action"] for row in rows] == ["job-submit", "start", "rent"]
+    assert rows[0]["managed"] == 0
+    assert rows[0]["via"] == "job"
+    assert rows[2]["instance_id"] == "1"
