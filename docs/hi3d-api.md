@@ -147,7 +147,7 @@ Set in `/etc/modefy/modefy.env`:
 | `HI3D_VAST_DISK_GB` | instance disk GB (default 80) |
 | `HI3D_VAST_IDLE_SECONDS` | destroy instance after this many idle seconds (default 300) |
 | `HI3D_VAST_START_TIMEOUT_S` | wait this long for a new rental to pull its image and answer `/health` (default 1800) |
-| `HI3D_VAST_STATE_PATH` | lifecycle state file (default `/var/lib/modefy/hi3d-vast.json`) |
+| `HI3D_VAST_STATE_PATH` | GPU-manager SQLite state file (default `/var/lib/modefy/hi3d-vast.sqlite3`; a legacy `hi3d-vast.json` is imported once) |
 | `HI3D_VAST_PORT` | container API port (default 8080) |
 | `HI3D_VAST_LABEL` | label every rental carries, and the label the reuse check looks for (default `modefy-hi3d`) |
 | `HI3D_VAST_MIN_DOWN_MBPS` | skip offers slower than this on download (default 1500; `0` disables) |

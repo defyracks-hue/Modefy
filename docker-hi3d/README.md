@@ -194,7 +194,7 @@ Run this image as a Vast.ai on-demand instance. Modefy's `pipeline/vast_hi3d.py`
 - `HI3D_VAST_GPU_QUERY` (default searches for >=24GB rentable verified GPU)
 - `HI3D_VAST_DISK_GB` (default 80)
 - `HI3D_VAST_IDLE_SECONDS` (default 300)
-- `HI3D_VAST_STATE_PATH` (default `/var/lib/modefy/hi3d-vast.json`)
+- `HI3D_VAST_STATE_PATH` (default `/var/lib/modefy/hi3d-vast.sqlite3`; a legacy `hi3d-vast.json` is imported once)
 
 The Modefy server sweeps idle Vast Hi3D instances every minute and destroys them after the idle timeout when no job is active.
 
