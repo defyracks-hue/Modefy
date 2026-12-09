@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { maskVastOutput, maskVastSecrets } from "../vast_secrets";
 
 // Everything here runs against a fake daemon: the proxy merges the daemon's
 // status with the server's own active/queued ids, and the boot/sweep gate is
@@ -11,6 +12,7 @@ const work = mkdtempSync(join(tmpdir(), "modefy-gpu-proxy-"));
 const data = join(work, "data");
 const jobs = join(data, "jobs");
 const stub = join(work, "stub_pipeline.py");
+const fakeCli = join(work, "fake_vast_cli.sh");
 const sweepStub = join(work, "sweep_stub.py");
 const port = 27000 + Math.floor(Math.random() * 3000);
 
@@ -128,6 +130,20 @@ function writeStub() {
       "sys.exit(0)",
       "",
     ].join("\n"),
+  );
+  writeFileSync(
+    fakeCli,
+    [
+      "#!/bin/sh",
+      "case \"$2\" in",
+      "  --stop) printf '%s\\n' '{\"instance_id\":\"12345678\",\"public_url\":\"http://127.0.0.1:18188\",\"api_token\":\"ROUTE-RAW-STOP-TOKEN\",\"in_use\":false,\"image\":\"ghcr.io/example/hi3d:latest\",\"nested\":{\"api_token\":\"ROUTE-NESTED-RAW\"}}' ;;",
+      "  --start) printf '%s\\n' 'http://203.0.113.5:18188' ;;",
+      "  --destroy) printf '%s\\n' 'api_token=ROUTE-STDERR-TOKEN' >&2; exit 1 ;;",
+      "  *) printf '%s\\n' '{}' ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
   );
   writeFileSync(
     sweepStub,
@@ -437,6 +453,81 @@ test("legacy /api/vast masks the state token and keeps the other fields", async 
     expect(body.state.image).toBe("ghcr.io/example/hi3d:latest");
     expect(Array.isArray(body.leases)).toBe(true);
     expect(typeof body.gpu).toBe("string");
+  } finally {
+    ctx.proc.kill();
+  }
+}, 30_000);
+
+test("maskVastOutput masks tokens of any type and keeps the other CLI fields", () => {
+  const sample = {
+    instance_id: "12345678",
+    public_url: "http://127.0.0.1:18188",
+    api_token: "SAMPLE-RAW-TOKEN-42",
+    in_use: false,
+    image: "ghcr.io/example/hi3d:latest",
+    last_error: null,
+    nested: { api_token: "NESTED-RAW-TOKEN-7", token: 987654 },
+  };
+  const masked = maskVastOutput(JSON.stringify(sample));
+  expect(masked).not.toContain("SAMPLE-RAW-TOKEN-42");
+  expect(masked).not.toContain("NESTED-RAW-TOKEN-7");
+  expect(masked).not.toContain("987654");
+  expect(JSON.parse(masked)).toEqual({
+    instance_id: "12345678",
+    public_url: "http://127.0.0.1:18188",
+    api_token: "••••",
+    in_use: false,
+    image: "ghcr.io/example/hi3d:latest",
+    last_error: null,
+    nested: { api_token: "••••", token: "••••" },
+  });
+  expect((maskVastSecrets(sample) as typeof sample).api_token).toBe("••••");
+  expect(sample.api_token).toBe("SAMPLE-RAW-TOKEN-42");
+});
+
+test("maskVastOutput survives a missing token, a plain URL and malformed JSON", () => {
+  const noToken = '{"instance_id":"12345678","public_url":null}';
+  expect(JSON.parse(maskVastOutput(noToken))).toEqual({ instance_id: "12345678", public_url: null });
+
+  const url = "http://203.0.113.5:18188";
+  expect(maskVastOutput(url)).toBe(url);
+
+  const malformed = '{"instance_id": "12345678", "api_token": "MALFORMED-RAW-TOKEN"';
+  const redacted = maskVastOutput(malformed);
+  expect(redacted).not.toContain("MALFORMED-RAW-TOKEN");
+  expect(redacted).toContain("12345678");
+
+  expect(maskVastOutput("api_token=FORM-RAW-TOKEN")).not.toContain("FORM-RAW-TOKEN");
+});
+
+test("legacy action routes mask the CLI token and keep the other output fields", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "modefy-gpu-proxy-actions-"));
+  const ctx = await boot({ HI3D_GPU_DAEMON_URL: "http://127.0.0.1:1", MODEFY_PYTHON: fakeCli }, dir);
+  try {
+    const stop = await fetch(ctx.url + "/api/vast/stop", { method: "POST" });
+    expect(stop.status).toBe(200);
+    const body = await jsonBody(stop);
+    expect(body.ok).toBe(true);
+    expect(body.action).toBe("stop");
+    expect(JSON.stringify(body)).not.toContain("ROUTE-RAW-STOP-TOKEN");
+    expect(JSON.stringify(body)).not.toContain("ROUTE-NESTED-RAW");
+    const output = JSON.parse(body.output);
+    expect(output.api_token).toBe("••••");
+    expect(output.nested.api_token).toBe("••••");
+    expect(output.instance_id).toBe("12345678");
+    expect(output.public_url).toBe("http://127.0.0.1:18188");
+    expect(output.in_use).toBe(false);
+    expect(output.image).toBe("ghcr.io/example/hi3d:latest");
+
+    const start = await jsonBody(await fetch(ctx.url + "/api/vast/start", { method: "POST" }));
+    expect(start.output).toBe("http://203.0.113.5:18188");
+
+    const destroy = await fetch(ctx.url + "/api/vast/destroy", { method: "POST" });
+    expect(destroy.status).toBe(500);
+    const failed = await jsonBody(destroy);
+    expect(failed.ok).toBe(false);
+    expect(JSON.stringify(failed)).not.toContain("ROUTE-STDERR-TOKEN");
+    expect(failed.error).toContain("••••");
   } finally {
     ctx.proc.kill();
   }

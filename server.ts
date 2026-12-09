@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, normalize, resolve } from "node:path";
+import { maskVastOutput, maskVastSecrets } from "./vast_secrets";
 
 const ROOT = import.meta.dir;
 const DATA = process.env.MODEFY_DATA || join(ROOT, "data");
@@ -315,10 +316,8 @@ function daemonError(body: unknown, fallback: string): string {
 // The legacy vast_hi3d state carries its own instance token. Mask it on the
 // way out so /api/vast cannot leak what /api/gpu/status masks.
 function maskLegacyVastState(state: unknown): Record<string, unknown> {
-  const copy =
-    state && typeof state === "object" && !Array.isArray(state) ? { ...(state as Record<string, unknown>) } : {};
-  if (copy.api_token) copy.api_token = "••••";
-  return copy;
+  const masked = maskVastSecrets(state);
+  return masked && typeof masked === "object" && !Array.isArray(masked) ? (masked as Record<string, unknown>) : {};
 }
 
 // The daemon already masks tokens; this keeps a stale or older daemon from
@@ -1135,7 +1134,12 @@ const server = Bun.serve({
         const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), `--${flag}`], { cwd: ROOT, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
         const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         const code = await proc.exited;
-        return json({ ok: code === 0, action: flag, output: out.trim().slice(0, 2000), error: err.trim().slice(0, 2000) }, code === 0 ? 200 : 500);
+        return json({
+          ok: code === 0,
+          action: flag,
+          output: maskVastOutput(out).slice(0, 2000),
+          error: maskVastOutput(err).slice(0, 2000),
+        }, code === 0 ? 200 : 500);
       }
       if (path === "/api/gpu/status" && req.method === "GET") {
         const [answer, actionsAnswer] = await Promise.all([
