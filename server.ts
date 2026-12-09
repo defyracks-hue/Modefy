@@ -195,9 +195,59 @@ type Job = {
 const queue: string[] = [];
 const cancelled = new Set<string>();
 const resuming = new Set<string>();
-let active: { id: string; proc: ReturnType<typeof Bun.spawn> } | null = null;
+type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null };
+// One entry per pipeline process, so the queue can run several jobs side by
+// side and a cancel kills only the job it names.
+const active = new Map<string, ActiveJob>();
 let gpuOptionsCache: { at: number; data: unknown } | null = null;
 const GPU_OPTIONS_TTL_MS = 5 * 60_000;
+
+// How many pipelines may run at once. The GPU daemon owns the number; the short
+// cache keeps a drain from asking on every job, and an unreachable daemon falls
+// back to the old one-at-a-time behaviour instead of stalling the queue.
+const MAX_PARALLEL_TTL_MS = 10_000;
+
+function daemonUrl() {
+  const explicit = (process.env.HI3D_GPU_DAEMON_URL || "").trim();
+  return explicit
+    ? explicit.replace(/\/+$/, "")
+    : `http://127.0.0.1:${process.env.HI3D_GPU_DAEMON_PORT || "7691"}`;
+}
+
+let maxParallelCache: { at: number; value: number } | null = null;
+let maxParallelPending: Promise<number> | null = null;
+
+async function fetchMaxParallel(): Promise<number> {
+  const url = daemonUrl();
+  try {
+    const res = await fetch(`${url}/settings`, { signal: AbortSignal.timeout(3_000) });
+    if (!res.ok) throw new Error(`/settings answered ${res.status}`);
+    const body = (await res.json()) as { max_parallel_jobs?: unknown };
+    const n = Number(body.max_parallel_jobs);
+    if (!Number.isFinite(n) || n < 1) throw new Error("max_parallel_jobs missing from /settings");
+    return Math.max(1, Math.min(8, Math.floor(n)));
+  } catch (err) {
+    console.error(
+      `GPU manager settings unreachable at ${url}; running 1 job at a time (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return 1;
+  }
+}
+
+function maxParallel(): Promise<number> {
+  if (maxParallelCache && Date.now() - maxParallelCache.at < MAX_PARALLEL_TTL_MS) {
+    return Promise.resolve(maxParallelCache.value);
+  }
+  maxParallelPending ??= fetchMaxParallel()
+    .then((value) => {
+      maxParallelCache = { at: Date.now(), value };
+      return value;
+    })
+    .finally(() => {
+      maxParallelPending = null;
+    });
+  return maxParallelPending;
+}
 
 function jobDir(id: string) {
   return join(JOBS, id);
@@ -395,7 +445,8 @@ function serveFile(path: string, download?: string) {
 }
 
 async function runJob(job: Job, resume = false) {
-  active = { id: job.id, proc: null as unknown as ReturnType<typeof Bun.spawn> };
+  // Registered before the first await so a running drain counts this slot.
+  active.set(job.id, { id: job.id, proc: null });
   const dir = jobDir(job.id);
   const phase = job.phase === "views" || job.phase === "restyle" ? job.phase : "render";
   const original = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
@@ -406,8 +457,18 @@ async function runJob(job: Job, resume = false) {
     job.status = "failed";
     job.error = "Uploaded image missing";
     writeJob(job);
-    active = null;
-    drain();
+    active.delete(job.id);
+    void drain();
+    return;
+  }
+  if (cancelled.has(job.id)) {
+    cancelled.delete(job.id);
+    job.status = "cancelled";
+    job.stage = "Cancelled";
+    job.resumable = phase === "render" && hasHi3dCheckpoint(job);
+    writeJob(job);
+    active.delete(job.id);
+    void drain();
     return;
   }
   job.status = "running";
@@ -417,7 +478,8 @@ async function runJob(job: Job, resume = false) {
 
   const scriptArgs = [
     PY,
-    join(ROOT, "pipeline", "run_job.py"),
+    // Test seam: point the worker at a stub instead of the real pipeline.
+    process.env.MODEFY_PIPELINE_SCRIPT || join(ROOT, "pipeline", "run_job.py"),
     "--dir",
     dir,
     "--image",
@@ -442,11 +504,11 @@ async function runJob(job: Job, resume = false) {
     job.stage = "Failed";
     job.error = `Could not start the pipeline: ${String(err)}`;
     writeJob(job);
-    active = null;
-    drain();
+    active.delete(job.id);
+    void drain();
     return;
   }
-  active = { id: job.id, proc };
+  active.set(job.id, { id: job.id, proc });
 
   let stderr = "";
   const errDrain = (async () => {
@@ -563,19 +625,31 @@ async function runJob(job: Job, resume = false) {
   }
   job.durationMs = Date.now() - started;
   writeJob(job);
-  active = null;
-  drain();
+  active.delete(job.id);
+  void drain();
 }
 
-function drain() {
-  if (active) return;
-  const next = queue.shift();
-  if (!next) return;
-  const job = readJob(next);
-  if (!job) return drain();
-  const resume = resuming.has(job.id);
-  resuming.delete(job.id);
-  runJob(job, resume).catch((e) => console.error(e));
+// Drains run one at a time: two of them must never both claim the last free
+// slot. A job that fails before it settles chains another pump through its own
+// drain() call, so a queue is never left waiting on a slot that already freed.
+let drainChain: Promise<void> = Promise.resolve();
+
+function drain(): Promise<void> {
+  drainChain = drainChain.then(pump).catch((err) => console.error("drain failed:", err));
+  return drainChain;
+}
+
+async function pump() {
+  if (!queue.length) return;
+  const limit = await maxParallel();
+  while (active.size < limit && queue.length) {
+    const id = queue.shift() as string;
+    const job = readJob(id);
+    if (!job) continue; // the job dir vanished between queueing and now
+    const resume = resuming.has(id);
+    resuming.delete(id);
+    runJob(job, resume).catch((e) => console.error(e));
+  }
 }
 
 function parseOptions(form: FormData) {
@@ -645,7 +719,7 @@ function queueJob(job: Job, resume = false) {
   queue.push(job.id);
   if (resume) resuming.add(job.id);
   writeJob(job);
-  drain();
+  void drain();
 }
 
 function startViews(job: Job, views: string[], reason = "Queued for FLUX views") {
@@ -854,7 +928,17 @@ const server = Bun.serve({
     }
 
     try {
-      if (path === "/healthz") return json({ ok: true, active: active?.id ?? null, queued: queue.length, vast: lastSweep.at ? lastSweep : null });
+      if (path === "/healthz")
+        return json({
+          ok: true,
+          // `active` keeps its old single-id shape for older callers and is never
+          // null while a job runs; activeIds carries the full set.
+          active: active.size ? (active.keys().next().value ?? null) : null,
+          activeIds: [...active.keys()],
+          activeCount: active.size,
+          queued: queue.length,
+          vast: lastSweep.at ? lastSweep : null,
+        });
       if (path === "/api/vast") {
         // The GPU manager owns the state now; ask it instead of reading a file
         // another process may be writing. Pass the env explicitly: Bun.spawn
@@ -873,7 +957,8 @@ const server = Bun.serve({
         } catch {}
         return json({
           configured: Boolean(status.vast_configured),
-          active: active?.id ?? null,
+          active: active.size ? (active.keys().next().value ?? null) : null,
+          activeIds: [...active.keys()],
           queued: queue.length,
           gpu: status.gpu ?? null,
           gpuLabel: status.gpu_label ?? null,
@@ -1124,7 +1209,7 @@ const server = Bun.serve({
         writeJob(job);
         if (pathMode === "multiview") {
           queue.push(id);
-          drain();
+          void drain();
         }
         return json({ job }, 201);
       }
@@ -1139,9 +1224,12 @@ const server = Bun.serve({
 
         if (!rest && req.method === "GET") return json({ job });
         if (!rest && req.method === "DELETE") {
-          if (job.status === "running") {
+          // A job between leaving the queue and its "running" write is still
+          // ours to cancel; deleting its dir under the starting run would
+          // strand the slot it holds in active.
+          if (job.status === "running" || active.has(id)) {
             cancelled.add(id);
-            active?.proc?.kill();
+            active.get(id)?.proc?.kill();
             job.status = "cancelled";
             job.stage = "Cancelled";
             // What the run already checkpointed stays resumable; otherwise a
@@ -1338,7 +1426,7 @@ const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS |
 let lastSweep: { at: number; result: string } = { at: 0, result: "" };
 async function sweepVast() {
   if (!(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE)) return;
-  const idle = active === null && queue.length === 0;
+  const idle = active.size === 0 && queue.length === 0;
   try {
     const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
       cwd: ROOT,
