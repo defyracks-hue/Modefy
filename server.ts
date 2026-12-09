@@ -857,9 +857,11 @@ const server = Bun.serve({
       if (path === "/healthz") return json({ ok: true, active: active?.id ?? null, queued: queue.length, vast: lastSweep.at ? lastSweep : null });
       if (path === "/api/vast") {
         // The GPU manager owns the state now; ask it instead of reading a file
-        // another process may be writing.
+        // another process may be writing. Pass the env explicitly: Bun.spawn
+        // inherits the boot env, not the saved settings applySettings adds later.
         const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--status"], {
           cwd: ROOT,
+          env: { ...process.env },
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -885,6 +887,7 @@ const server = Bun.serve({
         if (!gpuOptionsCache || now - gpuOptionsCache.at > GPU_OPTIONS_TTL_MS) {
           const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--gpu-options"], {
             cwd: ROOT,
+            env: { ...process.env },
             stdout: "pipe",
             stderr: "pipe",
           });
@@ -902,7 +905,7 @@ const server = Bun.serve({
       if (path === "/api/vast/stop" || path === "/api/vast/start" || path === "/api/vast/destroy") {
         if (req.method !== "POST") return json({ error: "POST required" }, 405);
         const flag = path.slice("/api/vast/".length);
-        const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), `--${flag}`], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+        const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), `--${flag}`], { cwd: ROOT, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
         const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         const code = await proc.exited;
         return json({ ok: code === 0, action: flag, output: out.trim().slice(0, 2000), error: err.trim().slice(0, 2000) }, code === 0 ? 200 : 500);
@@ -1338,6 +1341,7 @@ async function sweepVast() {
   try {
     const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
       cwd: ROOT,
+      env: { ...process.env },
       stdout: "pipe",
       stderr: "pipe",
     });
