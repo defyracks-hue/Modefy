@@ -114,13 +114,30 @@ def test_watertight_gpu_report_skips_host_repair(monkeypatch, tmp_path):
     assert os.path.exists(os.path.join(job_dir, "model.glb"))
 
 
-def test_settings_ask_the_gpu_for_the_host_print_cap():
+def test_settings_ask_the_gpu_for_the_host_print_cap(monkeypatch):
+    monkeypatch.delenv("MODEFY_HI3D_FACE_CEILING", raising=False)
     settings = run_job.hi3d_settings({"quality": "fine", "heightMm": 220})
     assert settings["prepare"] is True
-    assert 0.9 * run_job.PRINT_TARGET_FACES <= settings["prepare_faces"] <= run_job.PRINT_TARGET_FACES
-    # A smaller explicit cap is honoured, and no cap is requested without prep.
-    assert run_job.hi3d_settings({"quality": "fine", "hi3dTargetFaces": 100000})["prepare_faces"] <= 100000
+    assert settings["prepare_faces"] == int(run_job.HI3D_FACE_CEILING_DEFAULT * 0.95)
+    # An explicit budget is honoured (95% leaves room for the base cut's retriangulation).
+    assert run_job.hi3d_settings({"quality": "fine", "hi3dTargetFaces": 100000})["prepare_faces"] == 95000
+    assert run_job.hi3d_settings({"quality": "fine", "hi3dTargetFaces": 1_000_000})["prepare_faces"] == 950000
     assert "prepare_faces" not in run_job.hi3d_settings({"quality": "fine", "hi3dPrepare": False})
+
+
+def test_the_hi3d_face_ceiling_comes_from_the_env(monkeypatch):
+    monkeypatch.setenv("MODEFY_HI3D_FACE_CEILING", "2000000")
+
+    assert run_job.hi3d_face_ceiling() == 2_000_000
+    assert run_job.hi3d_settings({"quality": "fine"})["prepare_faces"] == 1_900_000
+    # A 2M budget is no longer clamped to the old 300k print target.
+    assert run_job.hi3d_settings({"quality": "fine", "hi3dTargetFaces": 2_000_000})["prepare_faces"] == 1_900_000
+
+
+def test_an_invalid_face_ceiling_falls_back(monkeypatch):
+    monkeypatch.setenv("MODEFY_HI3D_FACE_CEILING", "nope")
+
+    assert run_job.hi3d_face_ceiling() == run_job.HI3D_FACE_CEILING_DEFAULT
 
 
 def test_settings_carry_scheduler_prepare_and_target_mm():

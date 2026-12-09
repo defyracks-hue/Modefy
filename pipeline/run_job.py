@@ -27,9 +27,21 @@ except Exception:
 WEIGHTS = os.path.join(ROOT, "weights")
 RESOLUTIONS = {"draft": 96, "balanced": 128, "fine": 160, "high": 256}
 PRINT_TARGET_FACES = 300000
+# Hi3D refines to ~2M faces at 1536. The ceiling is how many triangles the print
+# export may keep; raise MODEFY_HI3D_FACE_CEILING to keep more of the model's output.
+HI3D_FACE_CEILING_DEFAULT = 300_000
 # trimesh's winding traversal costs ~0.4 ms per face (measured 15.5 min on the
 # 2M-face refinement of job mxf502f8wv5uf), so it only runs on a small mesh.
 WINDING_TRAVERSAL_FACE_LIMIT = 100_000
+
+
+def hi3d_face_ceiling() -> int:
+    """The most triangles a Hi3D job may keep (env: MODEFY_HI3D_FACE_CEILING)."""
+    try:
+        value = int(float(os.environ.get("MODEFY_HI3D_FACE_CEILING") or HI3D_FACE_CEILING_DEFAULT))
+    except (TypeError, ValueError):
+        value = HI3D_FACE_CEILING_DEFAULT
+    return max(1, value)
 HUNYUAN_PRESETS = {
     "draft": {"steps": 30, "octree_resolution": 256, "max_faces": 40000},
     "balanced": {"steps": 40, "octree_resolution": 320, "max_faces": 100000},
@@ -83,11 +95,11 @@ def hi3d_settings(opts: dict) -> dict:
     settings["prepare"] = bool(opts.get("hi3dPrepare", True))
     settings["target_mm"] = float(opts.get("heightMm", 100) or 100)
     if settings["prepare"]:
-        # Cap the surface on the GPU at the host's print target so the host's own
+        # Keep the surface at the job's budget on the GPU so the host's own
         # _cap_faces stays a no-op. The base cut re-triangulates a few faces after
         # this, so ask for a little less than the cap.
-        cap = int(settings["target_faces"]) or PRINT_TARGET_FACES
-        settings["prepare_faces"] = max(1, int(min(PRINT_TARGET_FACES, cap) * 0.95))
+        cap = int(settings["target_faces"]) or hi3d_face_ceiling()
+        settings["prepare_faces"] = max(1, int(cap * 0.95))
     return settings
 
 
@@ -844,7 +856,7 @@ def process_hunyuan(
 
 
 def _finalize_export(
-    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None, precleaned=False, skip_host_clean=False
+    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None, precleaned=False, skip_host_clean=False, face_cap: int | None = None
 ):
     emit(82, "Preparing print geometry")
     raw_extent = mesh.extents
@@ -905,7 +917,7 @@ def _finalize_export(
                 print(f"Colour bake skipped: {exc}", file=sys.stderr, flush=True)
 
     emit(88, "Writing STL and OBJ")
-    print_mesh = _cap_faces(mesh_print.copy())
+    print_mesh = _cap_faces(mesh_print.copy(), PRINT_TARGET_FACES if face_cap is None else int(face_cap))
     print_mesh.export(os.path.join(outdir, "model.stl"))
     files["model.stl"] = "model.stl"
     print_mesh.export(os.path.join(outdir, "model.obj"))
@@ -1280,6 +1292,7 @@ def main() -> None:
                 prepared_report
                 and (prepared_report.get("hostClean") is False or prepared_report.get("windingConsistent"))
             ),
+            face_cap=int(settings["target_faces"]) or hi3d_face_ceiling(),
         )
         return
 
