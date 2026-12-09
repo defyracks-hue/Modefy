@@ -218,6 +218,66 @@ def test_prepare_still_voxelizes_a_mesh_it_cannot_close(monkeypatch):
     assert out.is_watertight, report
 
 
+def _flipped_patch(mesh: trimesh.Trimesh, fraction: float = 0.02) -> trimesh.Trimesh:
+    """A mesh whose first faces are wound the wrong way, like a filled hole."""
+    out = mesh.copy()
+    count = max(1, int(len(out.faces) * fraction))
+    faces = np.array(out.faces, copy=True)
+    faces[:count] = faces[:count][:, ::-1]
+    out.faces = faces
+    return out
+
+
+def test_orient_faces_repairs_a_flipped_patch():
+    mesh = trimesh.creation.icosphere(subdivisions=3)
+    broken = _flipped_patch(mesh)
+    assert broken.is_winding_consistent is False
+
+    fixed, info = postprocess.orient_faces(broken)
+
+    assert info["flipped"] > 0, info
+    assert fixed.is_winding_consistent is True
+    assert fixed.is_watertight is True
+    assert len(fixed.faces) == len(mesh.faces)
+    assert abs(float(fixed.volume)) == pytest.approx(abs(float(mesh.volume)))
+
+
+def test_orient_faces_is_a_noop_on_a_consistent_mesh():
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    before = np.array(mesh.faces, copy=True)
+
+    out, info = postprocess.orient_faces(mesh)
+
+    assert info["flipped"] == 0
+    assert np.array_equal(out.faces, before)
+
+
+def test_orient_faces_flips_a_consistent_inside_out_mesh():
+    mesh = trimesh.creation.icosphere(subdivisions=2)
+    mesh.invert()
+    assert mesh.is_winding_consistent is True
+    assert float(mesh.volume) < 0.0
+
+    out, info = postprocess.orient_faces(mesh)
+
+    assert info.get("inverted") is True, info
+    assert float(out.volume) > 0.0
+    assert out.is_winding_consistent is True
+
+
+def test_prepare_caps_faces_and_orients_before_handing_the_mesh_back():
+    """The host must not have to decimate or re-orient what the GPU already did."""
+    pytest.importorskip("fast_simplification")
+    mesh = _flipped_patch(trimesh.creation.icosphere(subdivisions=4))
+
+    out, report = postprocess.prepare(mesh, target_faces=2000, target_mm=60.0)
+
+    assert report["decimator"] == "fast_simplification", report
+    assert len(out.faces) <= 2200, report
+    assert out.is_winding_consistent is True, report
+    assert report["windingConsistent"] is True, report
+
+
 def test_prepare_reports_the_closure_it_measured():
     out, report = postprocess.prepare(trimesh.creation.icosphere(subdivisions=3), target_faces=0, target_mm=60.0)
     closure = report["closure"]

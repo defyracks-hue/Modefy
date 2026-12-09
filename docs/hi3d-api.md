@@ -33,8 +33,8 @@ tuning fields (all default to the values the image ran with before they existed)
 | `remove_bg` | `1`/`0` | container `HI3D_REMOVE_BACKGROUND` | Whether to run background removal on the input before the coarse stage. |
 | `target_faces` | 0–5,000,000 | 0 | Simplify the refined mesh toward this triangle count before export. `0` keeps Hi3D's own per-resolution face target (1M at 512³/1024³, 2M at 1536³). |
 | `scheduler` | `heun`/`euler` | `heun` | Integrator for refinement. `euler` is first-order and roughly halves the forward passes (Heun evaluates two slopes per step), at an unmeasured geometry cost. |
-| `prepare` | `1`/`0` | `1` | Run print preparation on the GPU box: drop flat full-footprint components and sub-0.5% specks, clean, repair pinched edges and cap holes in place, smooth only a measurably faceted surface, then decimate. The surface is never voxel-remeshed unless it still cannot be closed; a `voxel` entry in the report is what says that happened. Decimation runs only when the image carries `fast-simplification` (the GPU images pin 0.2.0). |
-| `prepare_faces` | 0–5,000,000 | 0 | Face target for the GPU-side decimation; `0` falls back to `target_faces`. |
+| `prepare` | `1`/`0` | `1` | Run print preparation on the GPU box: drop flat full-footprint components and sub-0.5% specks, clean, repair pinched edges and cap holes in place, orient the face winding, smooth only a measurably faceted surface, then decimate and re-fill/re-orient the decimated surface. The surface is never voxel-remeshed unless it still cannot be closed; a `voxel` entry in the report is what says that happened. Decimation runs only when the image carries `fast-simplification` (the GPU images pin 0.2.0). |
+| `prepare_faces` | 0–5,000,000 | 0 | Face target for the GPU-side decimation; `0` falls back to `target_faces`. Modefy sends its print cap (95% of 300,000, leaving headroom for the base cut) so the host's own `_cap_faces` stays a no-op. |
 | `target_mm` | 20–300 | 225 | Print height the preparation works in. Hi3D's GLB is unit-normalized, so a pitch or a defect threshold is only meaningful after scaling to this height. |
 
 Unknown fields are ignored; every field is clamped to its range rather than rejected.
@@ -57,7 +57,7 @@ Unknown fields are ignored; every field is clamped to its range rather than reje
   "error": "optional message",
   "glb_url": "https://.../refined.glb",
   "scheduler": "FlowMatchHeunScheduler",
-  "prepare": {"facesBefore": 1000000, "specksRemoved": 72, "defectsBefore": {"boundaryEdges": 129, "pinchedEdges": 0}, "repairRounds": 3, "defectsAfter": {"boundaryEdges": 0, "pinchedEdges": 7}, "roughness": {"axisAlignedFraction": 0.0052, "medianAdjacentAngleDeg": 7.28}, "smoothing": "skipped: surface already smooth", "closure": {"boundaryEdges": 0, "pinchedEdges": 7, "edgeLimit": 1500}, "inPlaceRepair": true, "printReady": true, "facesAfter": 999936, "watertight": false, "seconds": 74.1}
+  "prepare": {"facesBefore": 1000000, "specksRemoved": 72, "defectsBefore": {"boundaryEdges": 129, "pinchedEdges": 0}, "repairRounds": 3, "defectsAfter": {"boundaryEdges": 0, "pinchedEdges": 7}, "orient": {"flipped": 2671, "seconds": 5.7}, "roughness": {"axisAlignedFraction": 0.0052, "medianAdjacentAngleDeg": 7.28}, "smoothing": "skipped: surface already smooth", "closure": {"boundaryEdges": 0, "pinchedEdges": 7, "edgeLimit": 1500}, "inPlaceRepair": true, "decimator": "fast_simplification", "orientAfterDecimate": {"flipped": 0}, "printReady": true, "hostClean": false, "facesAfter": 285000, "watertight": true, "windingConsistent": true, "seconds": 74.1}
 }
 ```
 
@@ -67,9 +67,15 @@ Unknown fields are ignored; every field is clamped to its range rather than reje
 - `prepare` reports what the GPU-side print preparation did. `inPlaceRepair: true` means the
   surface was repaired without being resampled - the normal case, and what makes the print
   smooth. `watertight` can still be `false` there because a few pinched edges survive, so the
-  host skips its own coarser voxel repair on `printReady` (or `watertight`). A `voxel` entry
-  means the mesh could not be closed in place and was re-surfaced at a millimetre pitch, which
-  is visibly blocky.
+  host skips its own coarser voxel repair on `printReady` (or `watertight`). `windingConsistent`
+  says whether every shared edge runs in opposite directions; the client re-orients a mesh that
+  comes back `false`, but it costs roughly 0.4 ms per face in trimesh, so the GPU does it here
+  (the `orient` entry) and the host only pays seconds instead of minutes. When it is `true` the
+  client also skips its own clean pass, so the GPU's output is what ships; `hostClean: false`
+  says the same thing explicitly, and is set whenever the GPU ran the print prep. `orientAfterDecimate`
+  covers the decimated surface, and a `skipped` entry there means the decimator's own winding had
+  fewer bad edges than any consistent orientation, so it was kept. A `voxel` entry means the mesh
+  could not be closed in place and was re-surfaced at a millimetre pitch, which is visibly blocky.
 
 ### `GET {base}/jobs/{id}/output` — download
 

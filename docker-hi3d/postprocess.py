@@ -1,8 +1,9 @@
 """Print-geometry preparation that runs on the GPU box instead of the Modefy host.
 
-The host has four cores and 7 GB, so its single-threaded voxel repair is its
-slowest export stage. Cleaning, hole closing and (where wheels exist) decimation
-happen here instead, and the host skips its repair when the result is watertight.
+The host has four cores and 7 GB, so its single-threaded voxel repair and its
+per-face winding walk are its slowest export stage. Cleaning, hole closing,
+orientation and decimation happen here instead, and the host skips its repair when
+the result is watertight.
 """
 
 from __future__ import annotations
@@ -98,7 +99,11 @@ def clean(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, list[str]]:
             "meshing_repair_non_manifold_vertices",
             "meshing_re_orient_faces_coherently",
         ):
-            _try_filter(ms, name, applied)
+            # Splitting keeps every face; the default method deletes the faces on
+            # a non-manifold edge, which is what left decimated surfaces full of
+            # boundary edges and unwoundable patches.
+            extra = {"method": "Split Vertices"} if name == "meshing_repair_non_manifold_edges" else {}
+            _try_filter(ms, name, applied, **extra)
         _try_filter(ms, "meshing_merge_close_vertices", applied)
         out = _from_pymeshlab(ms)
         if len(out.faces) > 0:
@@ -167,7 +172,13 @@ def _fit_pitch(extent, requested: float) -> float | None:
 
 def _boundary_and_pinches(mesh: trimesh.Trimesh) -> tuple[int, int]:
     """Count edges with exactly one face (holes) and edges shared by more than two."""
-    _, counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    edges = np.asarray(mesh.edges_sorted, dtype=np.int64)
+    if len(edges) == 0:
+        return 0, 0
+    # Encode the vertex pair as one integer: np.unique(axis=0) on millions of
+    # rows is much slower than a 1-D sort of the same keys.
+    key = edges[:, 0] * (int(mesh.vertices.shape[0]) + 1) + edges[:, 1]
+    _, counts = np.unique(key, return_counts=True)
     boundary = int(np.count_nonzero(counts == 1))
     pinched = int(np.count_nonzero(counts > 2))
     return boundary, pinched
@@ -366,6 +377,129 @@ def voxel_repair(mesh: trimesh.Trimesh, target_mm: float = 225.0) -> tuple[trime
     return out, info
 
 
+def _traverses(faces: np.ndarray, index: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """True where ``faces[index]`` runs the shared edge from vertex ``a`` to ``b``."""
+    tri = faces[index]
+    return (
+        ((tri[:, 0] == a) & (tri[:, 1] == b))
+        | ((tri[:, 1] == a) & (tri[:, 2] == b))
+        | ((tri[:, 2] == a) & (tri[:, 0] == b))
+    )
+
+
+def orient_faces(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, dict[str, Any]]:
+    """Orient the face winding without trimesh's per-face walk.
+
+    ``trimesh.repair.fix_winding`` traverses the face graph in Python one pair at a
+    time and costs ~0.4 ms per face: 15.5 minutes for the 2M-face refinement of job
+    mxf502f8wv5uf, all of it on the 4-core host. Winding is a parity problem on the
+    same graph, so the flips are solved here from vectorised edge-direction tests
+    plus one breadth-first pass per connected component. A flip set is applied only
+    when it strictly reduces same-direction edges, so a non-orientable decimated
+    mesh keeps the decimator's own winding. The mesh is modified in place, like
+    trimesh's version.
+    """
+    started = time.time()
+    info: dict[str, Any] = {"flipped": 0}
+
+    def fix_inversion() -> None:
+        if mesh.is_watertight and float(mesh.volume) < 0.0:
+            mesh.invert()
+            info["inverted"] = True
+
+    if len(mesh.faces) < 2:
+        fix_inversion()
+        info["seconds"] = round(time.time() - started, 2)
+        return mesh, info
+    # Cheap when the mesh is already consistent, and it builds the edge cache the
+    # rest of this function reads.
+    if mesh.is_winding_consistent:
+        fix_inversion()
+        info["seconds"] = round(time.time() - started, 2)
+        return mesh, info
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    total = len(faces)
+    pairs = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    if len(pairs) == 0:
+        fix_inversion()
+        info["seconds"] = round(time.time() - started, 2)
+        return mesh, info
+    # face_adjacency_edges are the sorted shared vertices, aligned with the pairs.
+    shared = np.asarray(mesh.face_adjacency_edges, dtype=np.int64)
+    a, b = shared[:, 0], shared[:, 1]
+    # Neighbours that traverse the shared edge the same way disagree, and exactly
+    # one of the two must flip, so the required flip is their XOR.
+    same = _traverses(faces, pairs[:, 0], a, b) == _traverses(faces, pairs[:, 1], a, b)
+    # Aggressive decimation can leave the same face pair sharing two edges, and the
+    # parity constraint then depends on which edge is chosen. Keep the first row
+    # per pair, the same commitment trimesh's fix_winding makes.
+    pair_key = pairs[:, 0] * total + pairs[:, 1]
+    _, first = np.unique(pair_key, return_index=True)
+    if len(first) < len(pairs):
+        first.sort()
+        pairs, shared, same = pairs[first], shared[first], same[first]
+        a, b = shared[:, 0], shared[:, 1]
+
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import breadth_first_order, connected_components
+
+    graph = coo_matrix(
+        (np.ones(len(pairs), dtype=np.int8), (pairs[:, 0], pairs[:, 1])), shape=(total, total)
+    ).tocsr()
+    _, labels = connected_components(graph, directed=False)
+    by_label = np.argsort(labels, kind="stable")
+    roots = by_label[np.r_[0, np.flatnonzero(np.diff(labels[by_label])) + 1]]
+
+    # The flip bit of an adjacency is found by binary search on its canonical key
+    # instead of a dict of millions of tuples.
+    key = np.minimum(pairs[:, 0], pairs[:, 1]) * total + np.maximum(pairs[:, 0], pairs[:, 1])
+    ordered = np.argsort(key)
+    keys, bits = key[ordered], same[ordered]
+
+    # A bytearray keeps the per-face parity loop (one pass over the spanning tree)
+    # at list-indexing cost instead of numpy scalar cost.
+    state = bytearray(total)
+    for root in roots:
+        order, pred = breadth_first_order(
+            graph, int(root), directed=False, return_predecessors=True
+        )
+        # breadth_first_order marks unreachable nodes -9999 in both arrays, and
+        # its predecessors are indexed by node, not by position in the order.
+        valid = order >= 0
+        order = order[valid]
+        if len(order) < 2:
+            continue
+        child = order[1:]
+        parent = pred[child]
+        edge_key = np.minimum(parent, child) * total + np.maximum(parent, child)
+        edge_bit = bits[np.searchsorted(keys, edge_key)]
+        for c, p, e in zip(child.tolist(), parent.tolist(), edge_bit.tolist()):
+            state[c] = state[p] ^ e
+    flip = np.frombuffer(state, dtype=np.uint8)
+    after = int(np.count_nonzero(same ^ flip[pairs[:, 0]] ^ flip[pairs[:, 1]]))
+    before = int(np.count_nonzero(same))
+    if after >= before:
+        # A non-orientable mesh has no flip set that satisfies every edge; leaving
+        # the decimator's own winding is better than trading 843 bad edges for
+        # thousands. Only apply the orientation when it strictly improves things.
+        info["skipped"] = {"before": before, "after": after}
+        fix_inversion()
+        info["seconds"] = round(time.time() - started, 2)
+        return mesh, info
+    flip = flip.astype(bool)
+    flipped = int(np.count_nonzero(flip))
+    if flipped:
+        fixed = faces.copy()
+        fixed[flip] = fixed[flip][:, ::-1]
+        mesh.faces = fixed
+    # Parity only fixes orientation relative to the root, so a component can end up
+    # inverted as a whole. A closed mesh says which way it faces by its volume.
+    fix_inversion()
+    info["flipped"] = flipped
+    info["seconds"] = round(time.time() - started, 2)
+    return mesh, info
+
+
 def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225.0) -> tuple[trimesh.Trimesh, dict[str, Any]]:
     started = time.time()
     faces_before = int(len(mesh.faces))
@@ -383,6 +517,12 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     result, repair = repair_surface(result)
     report.update(repair)
 
+    # Closing holes adds faces with an arbitrary winding (a real job came back with
+    # 2,671 same-direction edges), and trimesh's own repair would then walk all 2M
+    # faces on the host for 15 minutes. Orient here, where the mesh is prepared.
+    result, oriented = orient_faces(result)
+    report["orient"] = oriented
+
     rough, measured = needs_smoothing(result)
     report["roughness"] = measured
     if rough:
@@ -391,7 +531,6 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     else:
         report["smoothing"] = "skipped: surface already smooth"
 
-    boundary, pinched = _boundary_and_pinches(result)
     closed_enough, closure = clipped_surface(result)
     report["closure"] = closure
     if not closed_enough:
@@ -406,11 +545,27 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
 
     result, decimator = decimate(result, int(target_faces))
     report["decimator"] = decimator
+    if decimator:
+        try:
+            # Fast simplification can leave boundary loops; trimesh's fill winds
+            # the new faces against the hole, unlike pymeshlab's close_holes, which
+            # left the decimated surface with thousands of same-direction edges.
+            trimesh.repair.fill_holes(result)
+        except Exception:
+            pass
+        result, reoriented = orient_faces(result)
+        report["orientAfterDecimate"] = reoriented
 
     result.update_faces(result.nondegenerate_faces())
     result.remove_unreferenced_vertices()
     report["facesAfter"] = int(len(result.faces))
     report["watertight"] = bool(result.is_watertight and result.is_winding_consistent)
+    report["windingConsistent"] = bool(result.is_winding_consistent)
+    # The GPU has already run the print prep; the host only scales, cuts the base
+    # and writes the artifacts. Running its clean again can only damage a mesh
+    # the decimator produced, and on a pre-decimation artifact it used to cost
+    # minutes.
+    report["hostClean"] = False
     report["printReady"] = bool(report["watertight"] or report["inPlaceRepair"])
     report["seconds"] = round(time.time() - started, 2)
     return result, report

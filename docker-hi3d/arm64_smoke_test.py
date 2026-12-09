@@ -270,6 +270,16 @@ def check_print_postprocess() -> None:
     )
     assert len(decimated.faces) < len(dense.faces)
 
+    # The host's print stage must find the cap and the winding already done: a 2M
+    # face refinement once cost 15 minutes re-orienting on the 4-core host.
+    capped, cap_report = postprocess.prepare(
+        trimesh.creation.icosphere(subdivisions=4), target_faces=1500, target_mm=100.0
+    )
+    print("print prep (capped)", cap_report)
+    assert cap_report["decimator"] == "fast_simplification", cap_report
+    assert len(capped.faces) <= 1700, cap_report
+    assert capped.is_winding_consistent, cap_report
+
 
 def check_tbb() -> None:
     """numba's TBB layer needs TBB_INTERFACE_VERSION >= 12060 when it finds one.

@@ -27,6 +27,9 @@ except Exception:
 WEIGHTS = os.path.join(ROOT, "weights")
 RESOLUTIONS = {"draft": 96, "balanced": 128, "fine": 160, "high": 256}
 PRINT_TARGET_FACES = 300000
+# trimesh's winding traversal costs ~0.4 ms per face (measured 15.5 min on the
+# 2M-face refinement of job mxf502f8wv5uf), so it only runs on a small mesh.
+WINDING_TRAVERSAL_FACE_LIMIT = 100_000
 HUNYUAN_PRESETS = {
     "draft": {"steps": 30, "octree_resolution": 256, "max_faces": 40000},
     "balanced": {"steps": 40, "octree_resolution": 320, "max_faces": 100000},
@@ -79,6 +82,12 @@ def hi3d_settings(opts: dict) -> dict:
         settings["scheduler"] = scheduler
     settings["prepare"] = bool(opts.get("hi3dPrepare", True))
     settings["target_mm"] = float(opts.get("heightMm", 100) or 100)
+    if settings["prepare"]:
+        # Cap the surface on the GPU at the host's print target so the host's own
+        # _cap_faces stays a no-op. The base cut re-triangulates a few faces after
+        # this, so ask for a little less than the cap.
+        cap = int(settings["target_faces"]) or PRINT_TARGET_FACES
+        settings["prepare_faces"] = max(1, int(min(PRINT_TARGET_FACES, cap) * 0.95))
     return settings
 
 
@@ -179,7 +188,10 @@ def _refine_key_candidates(settings: dict, inputs: list[str]) -> list[str]:
     """
     keys = [_refine_key(settings, inputs)]
     stripped = {k: v for k, v in settings.items() if k not in {"prepare", "prepare_faces", "target_mm"}}
-    for variant in (stripped, settings):
+    # The release before prepare_faces was sent hashed every other key, including
+    # prepare and target_mm, so that shape has to keep matching too.
+    without_faces = {k: v for k, v in settings.items() if k != "prepare_faces"}
+    for variant in (stripped, without_faces, settings):
         keys.append(_fingerprint("hi3d-refine", {"engine": "hi3d", "settings": variant}, inputs))
     return list(dict.fromkeys(keys))
 
@@ -545,13 +557,63 @@ def bake_front_colors(mesh: trimesh.Trimesh, front_path: str) -> None:
     mesh.visual.vertex_colors = np.hstack([colors, alpha])
 
 
+def _gpu_postprocess():
+    """Load docker-hi3d/postprocess.py, the mesh prep the GPU image ships.
+
+    It is not a host package, so it is loaded by path. It imports only numpy and
+    trimesh, and the host reuses its vectorised winding fix for meshes made before
+    the GPU started orienting them itself.
+    """
+    global _GPU_POSTPROCESS, _GPU_POSTPROCESS_LOADED
+    if _GPU_POSTPROCESS_LOADED:
+        return _GPU_POSTPROCESS
+    _GPU_POSTPROCESS_LOADED = True
+    path = os.path.join(ROOT, "docker-hi3d", "postprocess.py")
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("modefy_gpu_postprocess", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _GPU_POSTPROCESS = module
+    except Exception as exc:
+        print(f"GPU print postprocess unavailable ({exc})", file=sys.stderr, flush=True)
+    return _GPU_POSTPROCESS
+
+
+_GPU_POSTPROCESS = None
+_GPU_POSTPROCESS_LOADED = False
+
+
+def _fix_winding(mesh: trimesh.Trimesh) -> None:
+    """Orient the faces, without trimesh's per-face-pair traversal.
+
+    trimesh's own fix_normals walks the face graph in Python; the GPU prep now
+    returns an oriented mesh, so this is the safety net for an artifact made before
+    that. orient_faces also flips a solid that ended up inside out.
+    """
+    gpu = _gpu_postprocess()
+    if gpu is not None:
+        gpu.orient_faces(mesh)
+        return
+    if len(mesh.faces) <= WINDING_TRAVERSAL_FACE_LIMIT:
+        mesh.fix_normals()
+        return
+    print(
+        f"Winding repair skipped for {len(mesh.faces)} faces: trimesh's "
+        "traversal would take minutes on this host.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def clean_mesh(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     mesh = mesh.copy()
     mesh.merge_vertices()
     mesh.update_faces(mesh.nondegenerate_faces())
     mesh.update_faces(mesh.unique_faces())
     mesh.remove_unreferenced_vertices()
-    mesh.fix_normals()
+    _fix_winding(mesh)
     try:
         trimesh.repair.fill_holes(mesh)
     except Exception:
@@ -782,7 +844,7 @@ def process_hunyuan(
 
 
 def _finalize_export(
-    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None, precleaned=False
+    mesh, opts, outdir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, engine_label, files, views=None, high_style=False, extra=None, precleaned=False, skip_host_clean=False
 ):
     emit(82, "Preparing print geometry")
     raw_extent = mesh.extents
@@ -793,7 +855,11 @@ def _finalize_export(
     mb = mesh.bounds
     mesh.apply_translation([-(mb[0][0] + mb[1][0]) / 2, -(mb[0][1] + mb[1][1]) / 2, -mb[0][2]])
 
-    if precleaned:
+    if precleaned and skip_host_clean:
+        # The GPU already cleaned, filled and oriented this surface; running the
+        # host clean again is the last removable mesh pass.
+        mesh_print = mesh.copy()
+    elif precleaned:
         # The GPU already produced a watertight solid, so the voxel repair is
         # skipped; the exporter's own face cap still applies below.
         mesh_print = clean_mesh(mesh.copy())
@@ -1194,6 +1260,10 @@ def main() -> None:
                    "hi3dBoxJob": (out or {}).get("id") if not reused else None,
                    "gpuPrepare": prepared_report or {}},
             precleaned=precleaned,
+            skip_host_clean=bool(
+                prepared_report
+                and (prepared_report.get("hostClean") is False or prepared_report.get("windingConsistent"))
+            ),
         )
         return
 

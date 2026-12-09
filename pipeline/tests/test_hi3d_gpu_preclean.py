@@ -3,12 +3,53 @@ import os
 import sys
 
 import numpy as np
+import pytest
 import trimesh
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import run_job
+
+
+def _flipped_patch(mesh: trimesh.Trimesh, fraction: float = 0.02) -> trimesh.Trimesh:
+    out = mesh.copy()
+    count = max(1, int(len(out.faces) * fraction))
+    faces = np.array(out.faces, copy=True)
+    faces[:count] = faces[:count][:, ::-1]
+    out.faces = faces
+    return out
+
+
+def test_clean_mesh_orients_a_flipped_patch():
+    body = _flipped_patch(trimesh.creation.icosphere(subdivisions=3))
+    assert body.is_winding_consistent is False
+
+    cleaned = run_job.clean_mesh(body)
+
+    assert cleaned.is_winding_consistent is True
+    assert cleaned.is_watertight is True
+    assert abs(float(cleaned.volume)) == pytest.approx(
+        abs(float(trimesh.creation.icosphere(subdivisions=3).volume))
+    )
+
+
+def test_clean_mesh_never_runs_the_slow_traversal_on_a_big_mesh(monkeypatch, capsys):
+    """Without the GPU helper, a large mesh must not burn minutes in trimesh."""
+    monkeypatch.setattr(run_job, "_gpu_postprocess", lambda: None)
+    monkeypatch.setattr(run_job, "WINDING_TRAVERSAL_FACE_LIMIT", 10)
+    body = _flipped_patch(trimesh.creation.icosphere(subdivisions=3))
+    called = {"count": 0}
+
+    def boom(self, *args, **kwargs):
+        called["count"] += 1
+
+    monkeypatch.setattr(trimesh.Trimesh, "fix_normals", boom)
+
+    run_job.clean_mesh(body)
+
+    assert called["count"] == 0
+    assert "Winding repair skipped" in capsys.readouterr().err
 
 
 def _job_dir(tmp_path, options):
@@ -71,6 +112,15 @@ def test_watertight_gpu_report_skips_host_repair(monkeypatch, tmp_path):
     assert ckpt["hi3d-refine"]["file"] == "hi3d_refined.glb"
     assert os.path.exists(os.path.join(job_dir, "model.stl"))
     assert os.path.exists(os.path.join(job_dir, "model.glb"))
+
+
+def test_settings_ask_the_gpu_for_the_host_print_cap():
+    settings = run_job.hi3d_settings({"quality": "fine", "heightMm": 220})
+    assert settings["prepare"] is True
+    assert 0.9 * run_job.PRINT_TARGET_FACES <= settings["prepare_faces"] <= run_job.PRINT_TARGET_FACES
+    # A smaller explicit cap is honoured, and no cap is requested without prep.
+    assert run_job.hi3d_settings({"quality": "fine", "hi3dTargetFaces": 100000})["prepare_faces"] <= 100000
+    assert "prepare_faces" not in run_job.hi3d_settings({"quality": "fine", "hi3dPrepare": False})
 
 
 def test_settings_carry_scheduler_prepare_and_target_mm():

@@ -23,7 +23,10 @@ def test_checkpoint_survives_a_new_presentation_setting(monkeypatch, tmp_path):
     job_dir = _setup(tmp_path)
     image = os.path.join(job_dir, "input.png")
     current = run_job.hi3d_settings({"engine": "hi3d", "quality": "fine"})
-    old = {k: v for k, v in current.items() if k not in ("prepare", "target_mm")}
+    # The release before prepare_faces existed hashed every key it sent, so a
+    # checkpoint from that release must still be found by the candidate keys.
+    old = {k: v for k, v in current.items() if k != "prepare_faces"}
+    assert old != current
 
     body = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
     glb = tmp_path / "hi3d_refined.glb"
