@@ -512,7 +512,7 @@ class GpuPool:
                             client,
                             instance_id,
                             token,
-                            image=want_image if image_changed else None,
+                            image=want_image or vast._instance_image(row),
                             emit=self._log,
                         )
                     except Exception as exc:

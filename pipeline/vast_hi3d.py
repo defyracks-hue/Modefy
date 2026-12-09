@@ -989,7 +989,7 @@ def apply_instance_template(
     client: Any,
     instance_id: str | int,
     token: str,
-    image: str | None = None,
+    image: str,
     emit: Emit | None = None,
 ) -> None:
     """Bind a stopped instance's next container start to ``token`` (and ``image``).
@@ -997,8 +997,11 @@ def apply_instance_template(
     Vast rewrites the contract's template here, so the container comes up with
     exactly the token Modefy will send. Doing this before the start is what keeps
     a stop/start, a state wipe and a rebuilt image from desynchronising the two
-    sides.
+    sides. Vast rejects a template update without an image, so the current (or
+    desired) image is always sent even when only the token changed.
     """
+    if not image:
+        raise ValueError("an image is required to rewrite a GPU instance template")
     _emit(emit, "step", "Applying the GPU API token before start", f"id={instance_id}")
     client.update_instance_template(
         id=instance_id,
@@ -1036,7 +1039,7 @@ def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: E
             client,
             instance_id,
             token,
-            image=want_image if image_changed else None,
+            image=want_image or have_image,
             emit=emit,
         )
     except Exception as exc:
