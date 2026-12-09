@@ -41,7 +41,7 @@ def _request(
     payload: dict[str, Any] | None = None,
     method: str | None = None,
     timeout: float = 60,
-) -> dict[str, Any]:
+) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     verb = method or ("POST" if data is not None else "GET")
     request = urllib.request.Request(
@@ -144,6 +144,24 @@ def heartbeat(job_id: str) -> dict[str, Any]:
 
 def status() -> dict[str, Any]:
     return _request("/status", timeout=30)
+
+
+def actions(limit: int = 50) -> list[dict[str, Any]]:
+    """Recent GPU actions, newest first.
+
+    An older daemon without the route, or one whose state DB is missing, answers
+    with nothing usable; that is an empty list here, not a job failure.
+    """
+    try:
+        payload = _request(f"/actions?limit={int(limit)}", timeout=30)
+    except GpuManagerUnreachable:
+        raise
+    except GpuManagerError:
+        return []
+    rows = payload.get("actions") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def settings() -> dict[str, Any]:

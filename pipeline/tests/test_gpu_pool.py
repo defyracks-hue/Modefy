@@ -20,6 +20,8 @@ class FakeVast:
         self.created: list[dict] = []
         self.destroyed: list = []
         self.state_changes: list[tuple] = []
+        self.template_updates: list[dict] = []
+        self.recycled: list = []
         self.offers = [
             {"id": 55, "gpu_name": "GB10", "dph_total": 0.31, "inet_down": 5000},
             {"id": 77, "gpu_name": "RTX 5090", "dph_total": 0.54, "inet_down": 5000},
@@ -47,6 +49,18 @@ class FakeVast:
 
     def set_instance_state(self, id=None, new_state="stopped"):
         self.state_changes.append((id, new_state))
+        for item in self.instances:
+            if str(item.get("id")) == str(id):
+                item["actual_status"] = new_state
+                item.setdefault("public_url", f"http://fake/{id}")
+        return {"success": True}
+
+    def update_instance_template(self, **kwargs):
+        self.template_updates.append(kwargs)
+        return {"success": True}
+
+    def recycle_instance(self, id=None):
+        self.recycled.append(id)
         return {"success": True}
 
     def destroy_instance(self, id=None):
@@ -229,3 +243,41 @@ def test_at_the_total_cap_the_waiter_stays_waiting_and_nothing_is_rented(pool_en
     assert pool.queue() == [
         {"job_id": "job-wait", "gpu": "5090d", "requested_at": pool.assignment("job-wait").requested_at}
     ]
+
+
+def test_a_pool_rent_records_a_managed_action(pool_env):
+    pool, _, _ = pool_env
+    pool.update_settings({"max_instances": 2, "max_per_card": 1, "max_hourly_dph": 0})
+
+    payload = pool.acquire("job-rent-action", "5090d", timeout_s=10)
+
+    rent = next(row for row in gpu_manager.list_actions(20) if row["action"] == "rent")
+    assert rent["instance_id"] == str(payload["instanceId"])
+    assert rent["via"] == "pool"
+    assert rent["managed"] == 1
+    assert "offer=77" in rent["detail"]
+
+
+def test_pool_start_and_stop_record_actions_newest_first(pool_env):
+    pool, fake, manager = pool_env
+    fake.instances.append(
+        {"id": "gb10-stopped", "actual_status": "stopped", "public_url": "http://fake/gb10-stopped"}
+    )
+    _seed_instance(manager, "gb10-stopped", "gb10", "stopped", dph=0.31, stopped_at=time.time())
+
+    pool._start_worker("gb10-stopped")
+    pool._stop_worker("gb10-stopped")
+
+    rows = gpu_manager.list_actions(20)
+    start = next(row for row in rows if row["action"] == "start")
+    stop = next(row for row in rows if row["action"] == "stop")
+    assert start["instance_id"] == "gb10-stopped"
+    assert start["via"] == "pool"
+    assert start["managed"] == 1
+    assert stop["instance_id"] == "gb10-stopped"
+    assert stop["via"] == "pool"
+    assert rows.index(stop) < rows.index(start)
+    assert fake.recycled == ["gb10-stopped"]
+    template = next(row for row in rows if row["action"] == "template")
+    assert template["instance_id"] == "gb10-stopped"
+    assert template["managed"] == 1

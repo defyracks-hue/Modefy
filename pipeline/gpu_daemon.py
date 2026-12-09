@@ -13,7 +13,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import vast_hi3d as vast
 from gpu_pool import GpuPool
@@ -59,11 +59,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path.rstrip("/") or "/"
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
         if path == "/health":
             self._send(HTTPStatus.OK, {"ok": True})
         elif path == "/status":
             self._run(self.pool.status)
+        elif path == "/actions":
+            raw = (parse_qs(parsed.query).get("limit") or ["50"])[0]
+            try:
+                limit = int(raw)
+            except ValueError:
+                limit = 50
+            self._run(lambda: self.pool.actions(limit))
         elif path == "/settings":
             self._run(lambda: self.pool.settings().as_dict())
         elif path == "/gpu-options":

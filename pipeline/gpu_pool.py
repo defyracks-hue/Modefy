@@ -17,7 +17,7 @@ from dataclasses import dataclass, fields
 from typing import Any, Callable
 
 import vast_hi3d as vast
-from gpu_manager import GpuManager, manager as default_manager
+from gpu_manager import GpuManager, list_actions, manager as default_manager, record_action
 
 BILLING_STATUSES = {"provisioning", "starting", "running", "stopping"}
 LIVE_STATUSES = {"provisioning", "starting", "running", "stopping", "stopped", "error"}
@@ -205,6 +205,10 @@ class GpuPool:
             {"job_id": a.job_id, "gpu": a.gpu, "requested_at": a.requested_at}
             for a in self.assignments("waiting")
         ]
+
+    def actions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Recent GPU actions, newest first; empty when the state DB is missing."""
+        return list_actions(limit)
 
     def _active_instance_ids(self, conn: Any) -> set[str]:
         rows = conn.execute("SELECT instance_id FROM gpu_assignments WHERE status='active' AND instance_id IS NOT NULL")
@@ -546,7 +550,12 @@ class GpuPool:
             if template_changed:
                 # A plain start resumes the old container; the rewritten env and
                 # image only reach the server when the container is re-created.
-                client.recycle_instance(id=instance_id)
+                try:
+                    client.recycle_instance(id=instance_id)
+                except Exception as exc:
+                    record_action("recycle", via="pool", instance_id=instance_id, status="error", detail=str(exc)[:300])
+                    raise
+                record_action("recycle", via="pool", instance_id=instance_id)
                 try:
                     client.set_instance_state(id=instance_id, new_state="running")
                 except Exception as exc:
@@ -561,7 +570,9 @@ class GpuPool:
                         (url, time.time(), time.time(), instance_id),
                     )
                 self._tick_locked()
+            record_action("start", via="pool", instance_id=instance_id, detail=url)
         except Exception as exc:
+            record_action("start", via="pool", instance_id=instance_id, status="error", detail=str(exc)[:300])
             with self._cv:
                 with self.manager.connection(write=True) as conn:
                     conn.execute(
@@ -574,6 +585,7 @@ class GpuPool:
         client = self._client()
         settings = self.settings()
         placeholder = f"pending-{uuid.uuid4().hex[:10]}"
+        instance_id: str | None = None
         try:
             offer = vast._select_offer(client, None, gpu)
             offer_id = offer.get("id", offer.get("offer_id"))
@@ -629,6 +641,7 @@ class GpuPool:
                         (str(instance_id), gpu, token, str(offer_id), dph, image, time.time(), time.time()),
                     )
                 self._cv.notify_all()
+            record_action("rent", via="pool", instance_id=instance_id, detail=f"offer={offer_id} image={image}")
             url = self._wait_url(client, str(instance_id), settings.start_timeout_seconds)
             with self._cv:
                 with self.manager.connection(write=True) as conn:
@@ -638,6 +651,7 @@ class GpuPool:
                     )
                 self._tick_locked()
         except Exception as exc:
+            record_action("rent", via="pool", instance_id=instance_id, status="error", detail=str(exc)[:300])
             with self._cv:
                 with self.manager.connection(write=True) as conn:
                     conn.execute("DELETE FROM gpu_instances WHERE instance_id=?", (placeholder,))
@@ -658,7 +672,9 @@ class GpuPool:
                         (time.time(), time.time(), instance_id),
                     )
                 self._cv.notify_all()
+            record_action("stop", via="pool", instance_id=instance_id)
         except Exception as exc:
+            record_action("stop", via="pool", instance_id=instance_id, status="error", detail=str(exc)[:300])
             with self._cv:
                 with self.manager.connection(write=True) as conn:
                     conn.execute("UPDATE gpu_instances SET last_error=? WHERE instance_id=?", (str(exc)[:500], instance_id))
@@ -670,14 +686,18 @@ class GpuPool:
             busy = instance_id in {str(a.instance_id) for a in self.assignments("active") if a.instance_id}
             if busy:
                 return
+        already_gone = False
         try:
             client.destroy_instance(id=instance_id)
         except Exception as exc:
             if "no_such_instance" not in str(exc) and "not found" not in str(exc).lower():
+                record_action("destroy", via="pool", instance_id=instance_id, status="error", detail=str(exc)[:300])
                 with self._cv:
                     with self.manager.connection(write=True) as conn:
                         conn.execute("UPDATE gpu_instances SET last_error=? WHERE instance_id=?", (str(exc)[:500], instance_id))
                 return
+            already_gone = True
+        record_action("destroy", via="pool", instance_id=instance_id, detail="already gone" if already_gone else "")
         with self._cv:
             with self.manager.connection(write=True) as conn:
                 conn.execute("DELETE FROM gpu_instances WHERE instance_id=?", (instance_id,))
@@ -722,6 +742,7 @@ class GpuPool:
             "settings": settings.as_dict(),
             "instances": [i.as_dict() for i in instances],
             "assignments": [a.as_dict() for a in assignments if a.status in {"waiting", "active"}],
+            "queue": self.queue(),
             "hourlySpend": self.spend(instances),
             "available": {
                 gpu: len([
