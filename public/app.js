@@ -15,6 +15,7 @@ const state = {
   model: null,
   hunyuanReady: false,
   hi3dReady: false,
+  hi3dOnDemand: false,
   fluxReady: false,
   flux: null,
   chatOpen: false,
@@ -557,6 +558,7 @@ async function generate() {
     fd.append("hi3dScheduler", $("hi3d-scheduler").value);
     fd.append("hi3dUpAxis", $("hi3d-upaxis").value);
     fd.append("hi3dPrepare", $("hi3d-prepare").value);
+    fd.append("hi3dGpu", document.querySelector('input[name="hi3d-gpu"]:checked')?.value || "gb10");
     fd.append("hi3dCoarseSteps", $("hi3d-coarse-steps").value);
     fd.append("hi3dCoarseOctree", $("hi3d-coarse-octree").value);
     fd.append("hi3dTargetFaces", String(hi3dFaceMap[Number($("hi3d-faces").value)] ?? 0));
@@ -703,6 +705,7 @@ function showReview(job, scroll = false) {
     $("review-hi3d-steps-out").textContent = String($("review-hi3d-steps").value);
     setRangeFill($("review-hi3d-steps"));
     $("review-hi3d-scheduler").value = job.options?.hi3dScheduler === "euler" ? "euler" : "heun";
+    $("review-hi3d-gpu").value = job.options?.hi3dGpu === "5090d" ? "5090d" : "gb10";
     $("review-hi3d-upaxis").value = job.options?.hi3dUpAxis === "y" ? "y" : "z";
     $("review-hi3d-prepare").value = job.options?.hi3dPrepare === false ? "off" : "on";
   }
@@ -796,6 +799,7 @@ async function confirmReview() {
     patch.hi3dScheduler = $("review-hi3d-scheduler").value;
     patch.hi3dUpAxis = $("review-hi3d-upaxis").value;
     patch.hi3dPrepare = $("review-hi3d-prepare").value === "on";
+    patch.hi3dGpu = $("review-hi3d-gpu").value;
   }
   await saveReview(patch);
   try {
@@ -1053,14 +1057,16 @@ function bind() {
       hi3dScheduler: $("review-hi3d-scheduler").value,
       hi3dUpAxis: $("review-hi3d-upaxis").value,
       hi3dPrepare: $("review-hi3d-prepare").value === "on",
+      hi3dGpu: $("review-hi3d-gpu").value,
     });
   });
-  for (const id of ["review-hi3d-scheduler", "review-hi3d-upaxis", "review-hi3d-prepare"]) {
+  for (const id of ["review-hi3d-scheduler", "review-hi3d-upaxis", "review-hi3d-prepare", "review-hi3d-gpu"]) {
     $(id).addEventListener("change", () =>
       saveReview({
         hi3dScheduler: $("review-hi3d-scheduler").value,
         hi3dUpAxis: $("review-hi3d-upaxis").value,
         hi3dPrepare: $("review-hi3d-prepare").value === "on",
+        hi3dGpu: $("review-hi3d-gpu").value,
       }),
     );
   }
@@ -1203,10 +1209,11 @@ function updateEngineUI() {
   const isHi3d = !pathMulti && $("engine").value === "hi3d";
   const pill = $("engine-pill");
   if (pill) pill.innerHTML = `<i></i> ${isHi3d ? "Hi3D · Kaggle API" : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
-  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
+  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
   }
+  if ($("hi3d-gpu-field")) $("hi3d-gpu-field").hidden = !isHi3d || !state.hi3dOnDemand;
   $("texture-note").textContent = isHi3d
     ? "Hi3D v1.0 outputs geometry only — no texture pass is run."
     : hunyuan
@@ -1243,6 +1250,7 @@ function renderVastSettings(data) {
   const comfy = data.vastComfyUrl || {};
   const hi3d = data.hi3dApiUrl || {};
   const image = data.vastImage || {};
+  const image5090d = data.vastImage5090d || {};
   $("vast-key").value = "";
   $("vast-key").placeholder = key.set
     ? `Saved ${key.hint || "••••"} — paste a new key to replace`
@@ -1254,6 +1262,7 @@ function renderVastSettings(data) {
   $("vast-comfy-url").value = comfy.value || "";
   $("vast-hi3d-url").value = hi3d.value || "";
   $("vast-image").value = image.value || "";
+  $("vast-image-5090d").value = image5090d.value || "";
   const onDemand = key.set && Boolean(image.value);
   $("vast-status").textContent = onDemand ? "on-demand ready" : key.set ? "image needed" : "key needed";
   renderBflSettings(data);
@@ -1367,7 +1376,7 @@ async function loadVastSettings() {
 async function saveVastSettings(override) {
   let body = override;
   if (!body) {
-    body = { vastComfyUrl: $("vast-comfy-url").value.trim(), hi3dApiUrl: $("vast-hi3d-url").value.trim(), vastImage: $("vast-image").value.trim() };
+    body = { vastComfyUrl: $("vast-comfy-url").value.trim(), hi3dApiUrl: $("vast-hi3d-url").value.trim(), vastImage: $("vast-image").value.trim(), vastImage5090d: $("vast-image-5090d").value.trim() };
     // An empty key field means "keep the saved key"; only a typed value replaces it.
     const typedKey = $("vast-key").value.trim();
     if (typedKey) body.vastApiKey = typedKey;
@@ -1387,6 +1396,22 @@ async function saveVastSettings(override) {
   } catch (err) {
     vastMessage(err.message || "Could not save.", "err");
   }
+}
+
+async function loadGpuOptions() {
+  try {
+    const res = await fetch(`${BASE}api/vast/gpu-options`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    document.querySelectorAll("[data-gpu-cost]").forEach((el) => {
+      const entry = data[el.dataset.gpuCost];
+      if (!entry || typeof entry.dph !== "number") return;
+      el.textContent = `$${entry.dph.toFixed(2)}/h${entry.live ? "" : " est."}`;
+      el.title = entry.error
+        ? `Live price unavailable: ${entry.error}`
+        : `Cheapest usable ${entry.marketGpuName || entry.gpuName} offer`;
+    });
+  } catch {}
 }
 
 async function loadConfig() {
@@ -1412,6 +1437,7 @@ async function loadConfig() {
     if (!state.hunyuanReady && $("engine").value === "hunyuan") $("engine").value = "triposr";
     const hi = data.hi3d || {};
     state.hi3dReady = Boolean(hi.configured);
+    state.hi3dOnDemand = Boolean(hi.vast?.configured);
     const hi3dOption = document.querySelector('#engine option[value="hi3d"]');
     if (hi3dOption) {
       hi3dOption.disabled = !state.hi3dReady;
@@ -1449,6 +1475,7 @@ async function loadConfig() {
 }
 
 loadConfig();
+loadGpuOptions();
 refreshJobs().then(() => {
   const latest = state.jobs.find((j) => j.status === "review") || state.jobs.find((j) => j.status === "done");
   if (latest) showJob(latest);

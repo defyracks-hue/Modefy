@@ -286,6 +286,11 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
 .restyle-foot .ghost { padding: 8px 14px; }
 .review-inline { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #c9cfd7; }
 .review-inline select { width: auto; min-width: 178px; }
+.gpu-options { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px; }
+.gpu-option { display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); cursor: pointer; font-size: 12px; }
+.gpu-option:has(input:checked) { border-color: var(--accent); }
+.gpu-option input { accent-color: var(--accent); }
+.gpu-cost { color: var(--muted); font-variant-numeric: tabular-nums; }
 .review-actions .primary { width: auto; padding: 11px 18px; margin-left: auto; }
 .review-empty { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; padding: 18px; border: 1px dashed var(--line); border-radius: 10px; text-align: center; }
 

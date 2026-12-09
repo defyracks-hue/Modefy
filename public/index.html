@@ -133,6 +133,22 @@
             </select>
             <p class="tip">Euler is first-order and roughly halves the diffusion passes. GPU print prep cleans and de-planes the mesh on the rental so the 4-core host skips its voxel repair.</p>
           </div>
+          <div class="field" id="hi3d-gpu-field" hidden>
+            <label>GPU for this job</label>
+            <div class="gpu-options">
+              <label class="gpu-option">
+                <input type="radio" name="hi3d-gpu" value="gb10" checked />
+                <span class="gpu-name">GB10</span>
+                <span class="gpu-cost" data-gpu-cost="gb10">$0.31/h est.</span>
+              </label>
+              <label class="gpu-option">
+                <input type="radio" name="hi3d-gpu" value="5090d" />
+                <span class="gpu-name">RTX 5090D</span>
+                <span class="gpu-cost" data-gpu-cost="5090d">$0.54/h est.</span>
+              </label>
+            </div>
+            <p class="tip">The GPU this job rents on Vast. Prices are the cheapest usable offers (live when the API answers); billing is per second. Switching cards replaces the current GPU instance. Vast lists the 5090D as RTX 5090; the sm_120 image supports both.</p>
+          </div>
           <div class="field" id="hi3d-seed-field" hidden>
             <label for="hi3d-seed">Seed</label>
             <div class="field-row">
@@ -216,6 +232,11 @@
               <label for="vast-image">Hi3D Docker image <span class="hint">for on-demand</span></label>
               <input id="vast-image" type="text" spellcheck="false" placeholder="ghcr.io/you/modefy-hi3d:latest" />
               <p class="tip">The GPU image Vast runs for Hi3D. Needed with the API key to rent an instance on demand.</p>
+            </div>
+            <div class="field">
+              <label for="vast-image-5090d">Hi3D Docker image (5090D) <span class="hint">optional</span></label>
+              <input id="vast-image-5090d" type="text" spellcheck="false" placeholder="ghcr.io/you/modefy-hi3d:sm120" />
+              <p class="tip">The sm_120 image used when a job picks the RTX 5090D. Defaults to the :sm120 tag of the image above.</p>
             </div>
             <div class="settings-actions">
               <button class="ghost" type="submit" id="vast-save">Save</button>
@@ -334,6 +355,12 @@
               <div class="review-field" id="review-hi3d-field" hidden>
                 <div class="field-row"><label for="review-hi3d-steps">Refinement steps</label><output id="review-hi3d-steps-out">25</output></div>
                 <input id="review-hi3d-steps" type="range" min="10" max="50" step="5" value="25" />
+                <label class="review-inline" for="review-hi3d-gpu">GPU
+                  <select id="review-hi3d-gpu">
+                    <option value="gb10">GB10</option>
+                    <option value="5090d">RTX 5090D</option>
+                  </select>
+                </label>
                 <label class="review-inline" for="review-hi3d-scheduler">Sampler
                   <select id="review-hi3d-scheduler">
                     <option value="heun">Heun · best quality</option>
