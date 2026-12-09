@@ -214,6 +214,144 @@ function daemonUrl() {
     : `http://127.0.0.1:${process.env.HI3D_GPU_DAEMON_PORT || "7691"}`;
 }
 
+// The pool owns rentals unless the operator explicitly rolls back. The legacy
+// vast_hi3d sweeper only runs with HI3D_GPU_POOL=0; it is never a fallback for a
+// daemon that is merely down.
+const gpuPoolEnabled = (process.env.HI3D_GPU_POOL || "1").trim().toLowerCase() !== "0";
+// Test seam: point the legacy sweep at a stub instead of pipeline/vast_hi3d.py.
+const legacySweepScript = (process.env.MODEFY_LEGACY_SWEEP_SCRIPT || "").trim();
+let gpuProbe: { enabled: boolean; reachable: boolean; url: string; at: number; error?: string } | null = null;
+
+async function probeGpuManager() {
+  const url = daemonUrl();
+  if (!gpuPoolEnabled) {
+    gpuProbe = { enabled: false, reachable: false, url, at: Date.now() };
+    console.log("GPU pool disabled (HI3D_GPU_POOL=0); the legacy Vast sweeper owns rentals.");
+    return;
+  }
+  try {
+    const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2_500) });
+    if (!res.ok) throw new Error(`/health answered ${res.status}`);
+    gpuProbe = { enabled: true, reachable: true, url, at: Date.now() };
+    console.log(`GPU manager reachable at ${url}`);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    gpuProbe = { enabled: true, reachable: false, url, at: Date.now(), error: detail };
+    console.error(`GPU manager unreachable at ${url}: ${detail}`);
+    console.error("Pool mode keeps the legacy renter/sweeper off; start modefy-gpu, or set HI3D_GPU_POOL=0 to roll back.");
+  }
+}
+
+const GPU_MANAGER_DOWN = "GPU manager unreachable";
+const GPU_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const INSTANCE_ACTIONS = new Set(["start", "stop", "destroy"]);
+const POOL_ACTIONS = new Set(["stop-idle", "start-all", "destroy-all"]);
+const GPU_SETTING_RANGES: Record<string, [number, number]> = {
+  idle_stop_seconds: [30, Number.POSITIVE_INFINITY],
+  stopped_keep_seconds: [0, Number.POSITIVE_INFINITY],
+  max_instances: [1, 8],
+  max_per_card: [1, 4],
+  max_parallel_jobs: [1, 8],
+  max_hourly_dph: [0, Number.POSITIVE_INFINITY],
+  sweep_seconds: [10, 3600],
+  acquire_timeout_seconds: [60, 7200],
+  start_timeout_seconds: [60, 3600],
+  heartbeat_ttl_seconds: [30, 3600],
+};
+
+// Mirrors GpuSettings.validate; the daemon still has the final say on a merged
+// value (for example max_parallel_jobs against the saved max_instances).
+function validateGpuSettings(body: Record<string, unknown>): string | null {
+  for (const [key, value] of Object.entries(body)) {
+    const range = GPU_SETTING_RANGES[key];
+    if (!range) return `Unknown GPU setting: ${key}`;
+    if (typeof value !== "number" || !Number.isFinite(value)) return `${key} must be a number.`;
+    if (value < range[0] || value > range[1]) return `${key} must be between ${range[0]} and ${range[1]}.`;
+  }
+  if (typeof body.max_instances === "number" && typeof body.max_parallel_jobs === "number") {
+    if (body.max_parallel_jobs > body.max_instances) return "max_parallel_jobs cannot exceed max_instances.";
+  }
+  return null;
+}
+
+type DaemonAnswer = { ok: true; status: number; body: unknown } | { ok: false; response: Response };
+
+// Fixed paths only: callers build them from validated ids and allow-listed
+// actions, so the daemon never sees a caller-supplied path or token.
+async function daemonJson(path: string, init: RequestInit = {}, timeoutMs = 10_000): Promise<DaemonAnswer> {
+  let res: Response;
+  try {
+    res = await fetch(daemonUrl() + path, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const url = daemonUrl();
+    if (gpuPoolEnabled) gpuProbe = { enabled: true, reachable: false, url, at: Date.now(), error: detail };
+    return {
+      ok: false,
+      response: json({ error: GPU_MANAGER_DOWN, detail: `No answer from ${url}: ${detail}` }, 503),
+    };
+  }
+  if (gpuPoolEnabled) gpuProbe = { enabled: true, reachable: true, url: daemonUrl(), at: Date.now() };
+  const text = await res.text();
+  let body: unknown = {};
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = { error: text.trim().slice(0, 500) };
+    }
+  }
+  return { ok: true, status: res.status, body };
+}
+
+function daemonError(body: unknown, fallback: string): string {
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const value = (body as { error?: unknown }).error;
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 500);
+  }
+  return fallback;
+}
+
+// The legacy vast_hi3d state carries its own instance token. Mask it on the
+// way out so /api/vast cannot leak what /api/gpu/status masks.
+function maskLegacyVastState(state: unknown): Record<string, unknown> {
+  const copy =
+    state && typeof state === "object" && !Array.isArray(state) ? { ...(state as Record<string, unknown>) } : {};
+  if (copy.api_token) copy.api_token = "••••";
+  return copy;
+}
+
+// The daemon already masks tokens; this keeps a stale or older daemon from
+// leaking one through the proxy response.
+function maskGpuTokens(status: Record<string, unknown>): Record<string, unknown> {
+  const rows = status.instances;
+  if (!Array.isArray(rows)) return status;
+  return {
+    ...status,
+    instances: rows.map((row) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) return row;
+      const copy = { ...(row as Record<string, unknown>) };
+      if (copy.api_token) copy.api_token = "••••";
+      return copy;
+    }),
+  };
+}
+
+function actionRows(body: unknown): unknown[] {
+  if (Array.isArray(body)) return body;
+  if (body && typeof body === "object" && Array.isArray((body as { actions?: unknown }).actions)) {
+    return (body as { actions: unknown[] }).actions;
+  }
+  return [];
+}
+
+function daemonFailure(status: number, body: unknown): Response {
+  const message = daemonError(body, `GPU manager answered ${status}`);
+  // 400/409 are the daemon refusing the input; anything else means the two
+  // processes disagree, which the caller should see as a bad gateway.
+  return json({ error: message }, status === 400 || status === 409 ? status : 502);
+}
+
 let maxParallelCache: { at: number; value: number } | null = null;
 let maxParallelPending: Promise<number> | null = null;
 
@@ -911,6 +1049,8 @@ function handleChat(job: Job, message: string): string {
   return `Style prompt set to \"${text.slice(0, 200)}\". Ask me to regenerate the views to apply it, or confirm to send the current images.`;
 }
 
+await probeGpuManager();
+
 const server = Bun.serve({
   port: PORT,
   hostname: "127.0.0.1",
@@ -937,6 +1077,7 @@ const server = Bun.serve({
           activeIds: [...active.keys()],
           activeCount: active.size,
           queued: queue.length,
+          gpu: gpuProbe,
           vast: lastSweep.at ? lastSweep : null,
         });
       if (path === "/api/vast") {
@@ -963,7 +1104,7 @@ const server = Bun.serve({
           gpu: status.gpu ?? null,
           gpuLabel: status.gpu_label ?? null,
           leases: status.leases ?? [],
-          state: status.state ?? {},
+          state: maskLegacyVastState(status.state),
           actions: status.actions ?? [],
           sweep: lastSweep.at ? lastSweep : null,
         });
@@ -995,6 +1136,89 @@ const server = Bun.serve({
         const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         const code = await proc.exited;
         return json({ ok: code === 0, action: flag, output: out.trim().slice(0, 2000), error: err.trim().slice(0, 2000) }, code === 0 ? 200 : 500);
+      }
+      if (path === "/api/gpu/status" && req.method === "GET") {
+        const [answer, actionsAnswer] = await Promise.all([
+          daemonJson("/status"),
+          daemonJson("/actions?limit=50"),
+        ]);
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        const status =
+          answer.body && typeof answer.body === "object" && !Array.isArray(answer.body)
+            ? (answer.body as Record<string, unknown>)
+            : {};
+        const actions = actionsAnswer.ok && actionsAnswer.status < 400 ? actionRows(actionsAnswer.body) : [];
+        return json({
+          ...maskGpuTokens(status),
+          actions,
+          activeIds: [...active.keys()],
+          queuedIds: [...queue],
+          activeCount: active.size,
+          queuedCount: queue.length,
+        });
+      }
+      if (path === "/api/gpu/settings" && req.method === "GET") {
+        const answer = await daemonJson("/settings");
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        return json(answer.body);
+      }
+      if (path === "/api/gpu/settings" && req.method === "PUT") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return json({ error: "Send a JSON object of GPU settings." }, 400);
+        }
+        const invalid = validateGpuSettings(body);
+        if (invalid) return json({ error: invalid }, 400);
+        const answer = await daemonJson("/settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        return json(answer.body);
+      }
+      if (path === "/api/gpu/actions" && req.method === "GET") {
+        const raw = url.searchParams.get("limit") ?? "50";
+        const limit = Number(raw);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+          return json({ error: "limit must be an integer between 1 and 500." }, 400);
+        }
+        const answer = await daemonJson(`/actions?limit=${limit}`);
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        return json({ actions: actionRows(answer.body) });
+      }
+      const gpuInstanceMatch = path.match(/^\/api\/gpu\/instances\/([^/]+)\/([^/]+)$/);
+      if (gpuInstanceMatch) {
+        if (req.method !== "POST") return json({ error: "POST required" }, 405);
+        const [, id, action] = gpuInstanceMatch;
+        if (!GPU_INSTANCE_ID.test(id)) return json({ error: "Invalid GPU instance id." }, 400);
+        if (!INSTANCE_ACTIONS.has(action)) return json({ error: `Unknown GPU instance action: ${action}` }, 400);
+        const answer = await daemonJson(`/instances/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        const payload =
+          answer.body && typeof answer.body === "object" && !Array.isArray(answer.body)
+            ? (answer.body as Record<string, unknown>)
+            : {};
+        if (payload.ok === false) {
+          const message = daemonError(payload, "The GPU manager refused the action.");
+          return json({ error: message }, /not found/i.test(message) ? 404 : 400);
+        }
+        return json(payload);
+      }
+      const gpuPoolMatch = path.match(/^\/api\/gpu\/pool\/([^/]+)$/);
+      if (gpuPoolMatch) {
+        if (req.method !== "POST") return json({ error: "POST required" }, 405);
+        const action = gpuPoolMatch[1];
+        if (!POOL_ACTIONS.has(action)) return json({ error: `Unknown GPU pool action: ${action}` }, 400);
+        const answer = await daemonJson(`/pool/${action}`, { method: "POST" });
+        if (!answer.ok) return answer.response;
+        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
+        return json(answer.body);
       }
       if (path === "/api/config") {
         const cf = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
@@ -1415,7 +1639,9 @@ const server = Bun.serve({
   },
 });
 
-const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
+// The legacy sweeper may only run when the pool is explicitly disabled. A test
+// override also allows a short interval so the gate can be proved end to end.
+const hi3dVastSweepMs = Math.max(legacySweepScript ? 50 : 30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
 // Reap idle Vast instances. Checked each tick rather than once at boot so a key
 // saved from Settings takes effect without a restart.
 //
@@ -1428,7 +1654,7 @@ async function sweepVast() {
   if (!(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE)) return;
   const idle = active.size === 0 && queue.length === 0;
   try {
-    const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
+    const proc = Bun.spawn([PY, legacySweepScript || join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
       cwd: ROOT,
       env: { ...process.env },
       stdout: "pipe",
@@ -1442,6 +1668,10 @@ async function sweepVast() {
     lastSweep = { at: Date.now(), result: `sweep failed: ${String(e)}` };
   }
 }
-setInterval(() => void sweepVast(), hi3dVastSweepMs);
+if (gpuPoolEnabled) {
+  console.log("Legacy Vast sweeper disabled while the GPU pool owns rentals (HI3D_GPU_POOL=0 re-enables it).");
+} else {
+  setInterval(() => void sweepVast(), hi3dVastSweepMs);
+}
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);
