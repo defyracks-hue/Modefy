@@ -197,3 +197,54 @@ def test_finalize_export_writes_exports(tmp_path):
     assert stats["heightMm"] == pytest.approx(100.0, abs=1.0)
     assert stats["watertight"] is True
     assert stats["resolution"] == 128
+
+def test_generate_attaches_to_a_finished_remote_job_instead_of_regenerating(tmp_path, monkeypatch):
+    """A GPU job that already finished must be downloaded, not paid for twice.
+
+    This is the crash case: the container was stopped after it produced the GLB
+    but before the host copied it, so the artifact is on the GPU disk and the
+    Mesh has to come across with no new generation.
+    """
+    submitted = []
+    monkeypatch.setenv("HI3D_API_URL", "")
+    monkeypatch.setenv("HI3D_API_URL", "http://gpu.test")
+    monkeypatch.setattr(hi3d_api, "_existing", lambda jid: {"status": "done", "progress": 100, "prepare": {}})
+    monkeypatch.setattr(hi3d_api, "_submit", lambda *a, **k: submitted.append(a) or "regenerated")
+
+    def fake_download(url, dest):
+        with open(dest, "wb") as fh:
+            fh.write(b"GLBDATA")
+
+    monkeypatch.setattr(hi3d_api, "_download", fake_download)
+    image = tmp_path / "in.png"
+    image.write_bytes(b"PNG")
+
+    out = hi3d_api.generate(str(image), str(tmp_path), lambda *a, **k: None, "mxjob1", settings={})
+
+    assert submitted == []
+    assert open(out["glb"], "rb").read() == b"GLBDATA"
+    linkage = json.loads((tmp_path / "hi3d_remote.json").read_text())
+    assert linkage["remote_id"] == "mxjob1"
+    assert linkage["status"] == "done"
+
+
+def test_generate_resubmits_under_the_same_id_when_the_remote_job_was_interrupted(tmp_path, monkeypatch):
+    """An interrupted job cannot continue, so the same id is resubmitted."""
+    submitted = []
+    monkeypatch.setenv("HI3D_API_URL", "http://gpu.test")
+    monkeypatch.setattr(hi3d_api, "_existing", lambda jid: {"status": "interrupted"})
+    monkeypatch.setattr(hi3d_api, "_submit", lambda image, settings, job_id="": submitted.append(job_id) or "mxjob1")
+    monkeypatch.setattr(hi3d_api, "_json", lambda url: {"status": "done", "progress": 100})
+
+    def fake_download(url, dest):
+        with open(dest, "wb") as fh:
+            fh.write(b"GLB")
+
+    monkeypatch.setattr(hi3d_api, "_download", fake_download)
+    image = tmp_path / "in.png"
+    image.write_bytes(b"PNG")
+
+    out = hi3d_api.generate(str(image), str(tmp_path), lambda *a, **k: None, "mxjob1", settings={})
+
+    assert submitted == ["mxjob1"]
+    assert out["glb"].endswith("hi3d_refined.glb")

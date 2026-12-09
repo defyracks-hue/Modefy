@@ -5,12 +5,15 @@ import argparse
 import json
 import os
 import re
+import secrets
+import socket
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -40,12 +43,97 @@ def vast_api_key() -> str:
     return _env("VAST_API_KEY", "")
 
 
-def vast_image() -> str:
+GPU_CHOICES = ("gb10", "5090d")
+# Vast lists the 5090D class as "RTX 5090" (there is no separate 5090D offer name),
+# so both cards match that prefix. The sm120 image supports either.
+GPU_PROFILES: dict[str, dict[str, Any]] = {
+    "gb10": {"label": "GB10", "gpu_name": "GB10", "dph": 0.31},
+    "5090d": {"label": "RTX 5090D", "gpu_name": "RTX 5090", "dph": 0.54},
+}
+DEFAULT_5090D_IMAGE = "ghcr.io/defyracks-hue/modefy-hi3d:sm120"
+
+
+def gpu_choice() -> str:
+    raw = _env("HI3D_VAST_GPU", "gb10").strip().lower()
+    return "5090d" if raw in {"5090d", "5090", "rtx5090", "rtx 5090", "sm120"} else "gb10"
+
+
+def gpu_profile(choice: str | None = None) -> dict[str, Any]:
+    return GPU_PROFILES[choice or gpu_choice()]
+
+
+def gpu_label(choice: str | None = None) -> str:
+    return str(gpu_profile(choice)["label"])
+
+
+def gpu_market_name(choice: str | None = None) -> str:
+    return str(gpu_profile(choice)["gpu_name"])
+
+
+def _retag(ref: str, tag: str) -> str:
+    text = (ref or "").split("@", 1)[0]
+    slash = text.rfind("/")
+    colon = text.rfind(":")
+    repo = text[:colon] if colon > slash else text
+    return f"{repo}:{tag}" if repo else ""
+
+
+def vast_image(choice: str | None = None) -> str:
+    """The image for a GPU profile: the configured one, or the sm120 sibling."""
+    choice = choice or gpu_choice()
+    if choice == "5090d":
+        explicit = _env("HI3D_VAST_IMAGE_5090D", "")
+        if explicit:
+            return explicit
+        return _retag(_env("HI3D_VAST_IMAGE", ""), "sm120") or DEFAULT_5090D_IMAGE
     return _env("HI3D_VAST_IMAGE", "")
 
 
 def idle_seconds() -> int:
     return max(30, _int_env("HI3D_VAST_IDLE_SECONDS", 300))
+
+
+def stop_after_seconds() -> float:
+    """How long the instance may sit idle before it is stopped.
+
+    This is the only place a running instance should give the GPU back. It falls
+    back to the legacy ``HI3D_VAST_IDLE_SECONDS`` knob so an operator who tuned
+    that keeps the same grace window.
+    """
+    raw = os.environ.get("HI3D_VAST_STOP_AFTER_S")
+    if raw is None or raw.strip() == "":
+        return float(idle_seconds())
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return float(idle_seconds())
+
+
+def keep_stopped_seconds() -> float:
+    """How long a stopped instance keeps its disk before it is destroyed.
+
+    A stopped instance still bills storage, but its disk holds the 16.9 GB image
+    and the Triton cache, so a restart skips the ~11 min pull. Destroying it
+    trades that storage charge for a full cold start.
+    """
+    raw = os.environ.get("HI3D_VAST_KEEP_STOPPED_S")
+    if raw is None or raw.strip() == "":
+        return 86400.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 86400.0
+
+
+def lease_max_seconds() -> float:
+    """Hard cap on a job lease, so a reused pid cannot pin the GPU forever."""
+    raw = os.environ.get("HI3D_VAST_LEASE_MAX_S")
+    if raw is None or raw.strip() == "":
+        return 21600.0
+    try:
+        return max(300.0, float(raw))
+    except ValueError:
+        return 21600.0
 
 
 def start_timeout_seconds() -> int:
@@ -67,6 +155,24 @@ def configured() -> bool:
     return bool(static_url() or (vast_api_key() and vast_image()))
 
 
+def tunnel_enabled() -> bool:
+    """Reach the API over an SSH tunnel instead of a published port.
+
+    Off by default: a tunnel that fails to come up would fail every rental, and
+    the bearer token already closes the API. When on, the API port is not
+    published at all and the container binds 127.0.0.1, so SSH is the only way in.
+    """
+    return os.environ.get("HI3D_VAST_TUNNEL", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def tunnel_port() -> int:
+    return _int_env("HI3D_VAST_TUNNEL_PORT", 18080)
+
+
+def ssh_key_path() -> str:
+    return _env("HI3D_VAST_SSH_KEY", os.path.expanduser("~/.ssh/id_ed25519"))
+
+
 @dataclass
 class VastState:
     instance_id: str | int | None = None
@@ -77,6 +183,19 @@ class VastState:
     image: str | None = None
     offer_id: str | int | None = None
     last_error: str | None = None
+    # When the instance was stopped, so the disk can be reaped after
+    # HI3D_VAST_KEEP_STOPPED_S instead of holding storage for ever.
+    stopped_at: float | None = None
+    # The per-rental shared secret the GPU API expects. Recovered from the
+    # instance's own env when the state file was lost, so adoption still works.
+    api_token: str | None = None
+    # Only used in tunnel mode: the background ssh process and its local port.
+    tunnel_pid: int | None = None
+    tunnel_port: int | None = None
+    # job_id -> {pid, boot, at, beat}. A job holds a lease for as long as it is
+    # using the GPU, and sweep never stops an instance under a live lease. This
+    # is what ties a GPU to the Modefy job that paid for it.
+    leases: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _default_state() -> VastState:
@@ -375,6 +494,20 @@ class VastRestClient:
         result = self._request("DELETE", f"/instances/{id}/", json_data={})
         return result if isinstance(result, dict) else {"result": result}
 
+    def set_instance_state(self, id: str | int | None = None, new_state: str = "stopped") -> dict[str, Any]:
+        """Stop or start a contract without destroying it.
+
+        A stopped instance keeps its disk, so the pulled image and the Triton
+        cache survive and the next start skips the ~11 min image pull. Only the
+        GPU charge ends; storage keeps billing.
+        """
+        if id is None:
+            raise ValueError("Vast instance id is required")
+        if new_state not in {"stopped", "running"}:
+            raise ValueError(f"Unsupported Vast instance state: {new_state!r}")
+        result = self._request("PUT", f"/instances/{id}/", json_data={"state": new_state})
+        return result if isinstance(result, dict) else {"result": result}
+
 
 def _vast_client() -> VastRestClient:
     key = vast_api_key()
@@ -391,16 +524,20 @@ def _offer_dph_total(offer: Any) -> float:
         return float("inf")
 
 
-def _gb10_offers(client: Any, query: dict[str, Any]) -> list[dict[str, Any]]:
+def _gpu_name_matches(offer: dict[str, Any], choice: str | None = None) -> bool:
+    name = str(offer.get("gpu_name") or "").upper()
+    if (choice or gpu_choice()) == "5090d":
+        return name.startswith("RTX 5090")
+    return name == "GB10"
+
+
+def _gpu_offers(client: Any, query: dict[str, Any], choice: str | None = None) -> list[dict[str, Any]]:
     offers = client.search_offers(query=query)
     if isinstance(offers, dict):
         offers = offers.get("offers", offers.get("results", []))
     if not isinstance(offers, list):
         raise RuntimeError("Vast.ai offer search returned no offers list")
-    return [
-        offer for offer in offers
-        if isinstance(offer, dict) and str(offer.get("gpu_name") or "").upper() == "GB10"
-    ]
+    return [offer for offer in offers if isinstance(offer, dict) and _gpu_name_matches(offer, choice)]
 
 
 def _has_bandwidth(offer: dict[str, Any]) -> bool:
@@ -428,9 +565,12 @@ def _fast_enough_offers(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return offers
 
 
-def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, int | None]:
+def _select_offer(client: Any, emit: Emit | None = None, choice: str | None = None) -> dict[str, Any]:
+    choice = choice or gpu_choice()
+    market = gpu_market_name(choice)
+    label = gpu_label(choice)
     extra_query = _env("HI3D_VAST_GPU_QUERY", "").strip()
-    detail = extra_query or "gpu_name=GB10 num_gpus=1 cheapest"
+    detail = extra_query or f"gpu_name={market} num_gpus=1 cheapest"
     _emit(emit, "step", "Searching Vast.ai offers", detail)
     base: dict[str, Any] = {
         "verified": {"eq": True},
@@ -442,20 +582,25 @@ def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, in
         try:
             base = _parse_offer_query(extra_query, base)
         except Exception:
-            # Ignore malformed operator query; hard GB10/cheapest constraints below still apply.
+            # Ignore malformed operator query; the hard GPU/cheapest constraints below still apply.
             pass
-    # Hard constraint: only GB10, single-GPU, cheapest by total $/hr.
-    base["gpu_name"] = {"eq": "GB10"}
+    base["gpu_name"] = {"eq": market}
     base["num_gpus"] = {"eq": 1}
     base["order"] = [["dph_total", "asc"]]
     base["type"] = "on-demand"
-    gb10_offers = _gb10_offers(client, base)
-    if not gb10_offers:
-        raise RuntimeError("No Vast.ai GB10 offers matched the required constraints")
-    selected = min(_fast_enough_offers(gb10_offers), key=_offer_dph_total)
+    offers = _gpu_offers(client, base, choice)
+    if not offers:
+        raise RuntimeError(f"No Vast.ai {label} offers matched the required constraints")
+    selected = min(_fast_enough_offers(offers), key=_offer_dph_total)
+    if selected.get("id", selected.get("offer_id")) is None:
+        raise RuntimeError(f"Vast.ai {label} offer missing id")
+    return selected
+
+
+def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, int | None]:
+    choice = gpu_choice()
+    selected = _select_offer(client, emit, choice)
     offer_id = selected.get("id", selected.get("offer_id"))
-    if offer_id is None:
-        raise RuntimeError("Vast.ai GB10 offer missing id")
     machine_id = selected.get("machine_id")
     try:
         machine_id = int(machine_id) if machine_id is not None else None
@@ -465,7 +610,7 @@ def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, in
     _emit(
         emit,
         "step",
-        "Selected Vast.ai GB10 offer",
+        f"Selected Vast.ai {gpu_label(choice)} offer",
         f"id={offer_id} machine={machine_id} dph_total={dph}",
     )
     return offer_id, machine_id
@@ -473,6 +618,39 @@ def _search_offer_details(client: Any, emit: Emit | None) -> tuple[int | str, in
 
 def _search_offer(client: Any, emit: Emit | None) -> int | str:
     return _search_offer_details(client, emit)[0]
+
+
+def _estimate_dph(choice: str) -> float:
+    raw = os.environ.get(f"HI3D_{choice.upper()}_DPH_ESTIMATE")
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return float(GPU_PROFILES[choice]["dph"])
+
+
+def gpu_option_estimates(client: Any = None) -> dict[str, Any]:
+    """Per-GPU label, image and cheapest usable $/h, for the submit form."""
+    out: dict[str, Any] = {}
+    for choice in GPU_CHOICES:
+        entry: dict[str, Any] = {
+            "label": gpu_label(choice),
+            "gpuName": gpu_market_name(choice),
+            "image": vast_image(choice),
+            "dph": round(_estimate_dph(choice), 3),
+            "live": False,
+        }
+        try:
+            offer = _select_offer(client or _vast_client(), None, choice)
+            entry["dph"] = round(_offer_dph_total(offer), 3)
+            entry["live"] = True
+            entry["marketGpuName"] = offer.get("gpu_name")
+            entry["inetDown"] = offer.get("inet_down")
+        except Exception as exc:
+            entry["error"] = str(exc)[:200]
+        out[choice] = entry
+    return out
 
 
 
@@ -524,7 +702,14 @@ def _list_instances(client: Any) -> list[dict[str, Any]] | None:
     return [item for item in instances if isinstance(item, dict)]
 
 
-_VANISHED_STATUSES = {"exited", "destroyed", "stopped", "error", "offline"}
+# A stopped contract is not a lost one: Vast keeps the disk and starts it again on
+# request, so 'stopped' and 'exited' must be treated as paused, never as gone.
+# Only these cannot be brought back, and they still bill storage.
+_DEAD_STATUSES = {"destroyed", "error", "offline", "unknown"}
+_PAUSED_STATUSES = {"stopped", "exited"}
+# Statuses that cannot serve a request right now, whether paused or dead. Used
+# where the caller only cares "is it answering".
+_VANISHED_STATUSES = _DEAD_STATUSES | _PAUSED_STATUSES
 
 
 def _instance_status(instance: dict[str, Any]) -> str:
@@ -549,6 +734,123 @@ def _instance_image(instance: dict[str, Any]) -> str:
     return str(instance.get("image_uuid") or instance.get("image") or "")
 
 
+def _instance_env_token(instance: dict[str, Any]) -> str | None:
+    """The API token this instance was rented with, from its own container env.
+
+    Vast reports the docker env back in the listing, so a wiped state file does
+    not lock us out of an instance that is already paid for.
+    """
+    env = instance.get("extra_env")
+    if isinstance(env, list):
+        env = {str(pair[0]): pair[1] for pair in env if isinstance(pair, (list, tuple)) and len(pair) >= 2}
+    if isinstance(env, dict):
+        value = env.get("HI3D_API_TOKEN")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _host_port(instance: dict[str, Any], container_port: int) -> int | None:
+    ports = instance.get("ports") or {}
+    if not isinstance(ports, dict):
+        return None
+    mapping = ports.get(f"{container_port}/tcp") or ports.get(str(container_port))
+    if isinstance(mapping, list) and mapping:
+        first = mapping[0]
+        mapping = (first.get("HostPort") or first.get("host_port")) if isinstance(first, dict) else first
+    elif isinstance(mapping, dict):
+        mapping = mapping.get("HostPort") or mapping.get("host_port")
+    try:
+        return int(mapping) if mapping is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _port_open(port: int, host: str = "127.0.0.1", timeout_s: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _stop_tunnel(state: VastState) -> None:
+    if state.tunnel_pid:
+        try:
+            os.kill(int(state.tunnel_pid), 15)
+        except OSError:
+            pass
+    state.tunnel_pid = None
+    state.tunnel_port = None
+
+
+def _ensure_tunnel(state: VastState, instance: dict[str, Any], emit: Emit | None = None) -> str:
+    """Keep an ``ssh -L`` forward to the container's loopback API alive.
+
+    In tunnel mode the API is never published, so this is the only path to it,
+    and it carries the traffic encrypted.
+    """
+    port = int(state.tunnel_port or tunnel_port())
+    if state.tunnel_pid and _pid_alive(int(state.tunnel_pid)) and _port_open(port):
+        return f"http://127.0.0.1:{port}"
+    _stop_tunnel(state)
+    ip = instance.get("public_ipaddr") or instance.get("public_ip")
+    ssh_port = _host_port(instance, 22)
+    key = ssh_key_path()
+    if not ip or not ssh_port:
+        raise RuntimeError("Cannot tunnel: the instance has no SSH address yet")
+    if not os.path.exists(key):
+        raise RuntimeError(f"Cannot tunnel: SSH key {key} is missing")
+    log = state_path().parent / "vast-tunnel.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(log, "ab")
+    proc = subprocess.Popen(
+        [
+            "ssh", "-N",
+            "-L", f"127.0.0.1:{port}:127.0.0.1:8080",
+            "-p", str(ssh_port),
+            "-i", key,
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            f"root@{ip}",
+        ],
+        stdout=handle,
+        stderr=handle,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"SSH tunnel exited early; see {log}")
+        if _port_open(port):
+            state.tunnel_pid = proc.pid
+            state.tunnel_port = port
+            save_state(state)
+            _emit(emit, "step", "SSH tunnel to the Hi3D API is up", f"127.0.0.1:{port}")
+            return f"http://127.0.0.1:{port}"
+        time.sleep(1)
+    proc.terminate()
+    raise RuntimeError(f"SSH tunnel did not come up; see {log}")
+
+
+def _instance_profile_matches(instance: dict[str, Any], choice: str | None = None) -> bool:
+    """Does this instance run the image (or GPU) a job for ``choice`` needs?"""
+    choice = choice or gpu_choice()
+    want = _image_ref(vast_image(choice))
+    have = _image_ref(_instance_image(instance))
+    if want[0] and want == have:
+        return True
+    gpu = str(instance.get("gpu_name") or "").strip()
+    if gpu:
+        return _gpu_name_matches({"gpu_name": gpu}, choice)
+    # No GPU name: a known but different image is the other profile. Only a
+    # completely unknown instance is trusted on its Modefy label.
+    return not have[0]
+
+
 def _labelled_instance(instance: dict[str, Any]) -> bool:
     """True when this instance looks like one Modefy rented, from any earlier run.
 
@@ -560,18 +862,28 @@ def _labelled_instance(instance: dict[str, Any]) -> bool:
     label = str(instance.get("label") or "").strip()
     if label and label == _env("HI3D_VAST_LABEL", "modefy-hi3d"):
         return True
-    want_repo, want_tag = _image_ref(vast_image())
     have_repo, have_tag = _image_ref(_instance_image(instance))
-    return bool(want_repo) and (want_repo, want_tag) == (have_repo, have_tag)
+    for choice in GPU_CHOICES:
+        want_repo, want_tag = _image_ref(vast_image(choice))
+        if want_repo and (want_repo, want_tag) == (have_repo, have_tag):
+            return True
+    return False
 
 
 def _live_instances(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [row for row in rows if _instance_status(row) not in _VANISHED_STATUSES]
+    """Instances that can serve now or after a start, so paused ones count."""
+    return [row for row in rows if _instance_status(row) not in _DEAD_STATUSES]
 
 
-def _adoptable_instances(rows: list[dict[str, Any]], tracked_id: str | int | None) -> list[dict[str, Any]]:
-    """Modefy-owned instances, ordered ready-first, then newest, then the tracked one."""
-    want_repo, want_tag = _image_ref(vast_image())
+def _adoptable_instances(
+    rows: list[dict[str, Any]], tracked_id: str | int | None, choice: str | None = None
+) -> list[dict[str, Any]]:
+    """Modefy-owned instances, ordered ready-first, then newest, then the tracked one.
+
+    ``choice`` limits adoption to one GPU profile; the sweeper passes none so it
+    still reconciles an instance of either profile.
+    """
+    want_repo, want_tag = _image_ref(vast_image(choice) if choice else vast_image())
 
     def rank(row: dict[str, Any]) -> tuple[int, int, int, float]:
         status = _instance_status(row)
@@ -586,26 +898,39 @@ def _adoptable_instances(rows: list[dict[str, Any]], tracked_id: str | int | Non
             started = 0.0
         return (ready, 0 if same_image else 1, 0 if is_tracked else 1, -started)
 
-    owned = [row for row in _live_instances(rows) if _labelled_instance(row)]
+    owned = [
+        row for row in _live_instances(rows)
+        if _labelled_instance(row) and (choice is None or _instance_profile_matches(row, choice))
+    ]
     return sorted(owned, key=rank)
 
 
 def _record_instance(
-    state: VastState, instance: dict[str, Any], url: str | None, now: float
+    state: VastState,
+    instance: dict[str, Any],
+    url: str | None,
+    now: float,
+    in_use: bool = True,
 ) -> VastState:
     try:
         created = float(instance.get("start_date") or 0) or state.created_at or now
     except (TypeError, ValueError):
         created = state.created_at or now
+    paused = _instance_status(instance) in _PAUSED_STATUSES
     adopted = VastState(
         instance_id=instance.get("id", instance.get("instance_id")),
         public_url=url,
         created_at=created,
         last_activity=now,
-        in_use=True,
+        in_use=in_use and not paused,
         image=_instance_image(instance) or state.image,
         offer_id=instance.get("bundle_id", state.offer_id),
         last_error=None,
+        # Adopting an instance that was already stopped must not restart its
+        # keep-warm clock, or the disk would be held for another full TTL.
+        stopped_at=now if paused else None,
+        leases=dict(state.leases or {}),
+        api_token=_instance_env_token(instance) or state.api_token,
     )
     save_state(adopted)
     return adopted
@@ -618,7 +943,9 @@ def _find_instance(client: Any, instance_id: str | int) -> dict[str, Any] | None
     return None
 
 
-def _vast_env(env: str, port: int, ssh_port: int = 2222) -> dict[str, str]:
+def _vast_env(env: str, port: int, ssh_port: int = 2222, token: str = "", publish_api: bool | None = None) -> dict[str, str]:
+    if publish_api is None:
+        publish_api = not tunnel_enabled()
     # The Vast REST API takes env as a dict: KEY=VALUE pairs plus port
     # mappings whose key is the docker "-p HOST:CONTAINER" string. Operator
     # HI3D_VAST_ENV still uses the docker CLI form ("-e K=V -p 80:80").
@@ -638,7 +965,16 @@ def _vast_env(env: str, port: int, ssh_port: int = 2222) -> dict[str, str]:
             i += 2
             continue
         i += 1
-    result.setdefault(f"-p {port}:{port}", "1")
+    if publish_api:
+        result.setdefault(f"-p {port}:{port}", "1")
+    else:
+        # Tunnel-only: nothing outside the box may reach the API, so it binds
+        # loopback and the port is not published at all.
+        result.setdefault("HI3D_HOST", "127.0.0.1")
+    if token:
+        # The GPU server rejects every request without this, so publishing a
+        # port is no longer an open door.
+        result.setdefault("HI3D_API_TOKEN", token)
     if ssh_port:
         # Expose SSH on the requested container port for direct access.
         result.setdefault(f"-p {ssh_port}:{ssh_port}", "1")
@@ -669,12 +1005,13 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
     env = _env("HI3D_VAST_ENV", "")
     onstart = _env("HI3D_VAST_ONSTART_CMD", "") or _default_onstart_cmd(ssh_port)
     label = _env("HI3D_VAST_LABEL", "modefy-hi3d")
+    token = secrets.token_urlsafe(32)
     args: dict[str, Any] = {
         "id": offer_id,
         "image": image,
         "disk": disk,
         "label": label,
-        "env": _vast_env(env, port, ssh_port=ssh_port),
+        "env": _vast_env(env, port, ssh_port=ssh_port, token=token, publish_api=not tunnel_enabled()),
         "onstart_cmd": onstart,
         "runtype": "args",
     }
@@ -696,6 +1033,7 @@ def _create_instance(client: Any, emit: Emit | None) -> VastState:
         image=image,
         offer_id=offer_id,
         last_error=None,
+        api_token=token,
     )
     save_state(state)
     return state
@@ -725,7 +1063,14 @@ def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: i
                 last_status = status
             if status in _VANISHED_STATUSES:
                 raise RuntimeError(f"Vast.ai instance {state.instance_id} ended ({status})")
-            url = _instance_public_url(inst)
+            if tunnel_enabled():
+                try:
+                    url = _ensure_tunnel(state, inst, emit)
+                except Exception as exc:
+                    _emit(emit, "warn", "SSH tunnel not ready", str(exc))
+                    url = None
+            else:
+                url = _instance_public_url(inst)
             if url:
                 state.public_url = url
                 save_state(state)
@@ -742,8 +1087,11 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
     static = static_url()
     if static:
         return static
-    if not vast_api_key() or not vast_image():
-        raise RuntimeError("Set HI3D_API_URL, or set VAST_API_KEY and HI3D_VAST_IMAGE for on-demand Vast.ai Hi3D")
+    choice = gpu_choice()
+    if not vast_api_key() or not vast_image(choice):
+        raise RuntimeError(
+            "Set HI3D_API_URL, or set VAST_API_KEY and HI3D_VAST_IMAGE for on-demand Vast.ai Hi3D"
+        )
 
     client = _vast_client()
     state = load_state()
@@ -775,7 +1123,48 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             # one instead of reusing a URL that will never answer again.
             _emit(emit, "warn", "Releasing Vast state for an instance that no longer exists", str(stale_id))
             state = clear_state()
-        elif _instance_status(inst) not in _VANISHED_STATUSES:
+        elif not _instance_profile_matches(inst, choice):
+            leases = live_leases(state, now)
+            if leases:
+                raise RuntimeError(
+                    f"Vast Hi3D instance {stale_id} is serving job(s) {', '.join(sorted(leases))}; "
+                    f"cannot switch to {gpu_label(choice)}"
+                )
+            _emit(emit, "step", f"Switching Vast Hi3D GPU to {gpu_label(choice)}", f"destroying {stale_id}")
+            destroy_current(emit)
+            state = load_state()
+            rows = _list_instances(client) or []
+        elif _instance_status(inst) in _PAUSED_STATUSES:
+            # A stopped instance is the cheap path: its disk already holds the
+            # image and the Triton cache, so starting it skips the ~11 min pull a
+            # fresh rental pays.
+            _emit(emit, "step", "Waking the stopped Vast Hi3D instance", str(stale_id))
+            try:
+                return start_current(emit, timeout_s)
+            except Exception as exc:
+                # Vast can refuse to restart when the machine's GPU is gone. The
+                # contract is useless then and still bills storage, so destroy it
+                # rather than rent beside it.
+                _emit(emit, "warn", "Stopped instance would not restart; replacing it", str(exc))
+                try:
+                    destroy_current(emit)
+                except Exception as destroy_exc:
+                    _emit(emit, "warn", "Could not destroy the stuck instance", str(destroy_exc))
+                    clear_state()
+                state = load_state()
+                # The listing still holds the row this branch just destroyed;
+                # re-read it so adoption cannot pick a contract that is gone.
+                rows = _list_instances(client) or []
+        elif _instance_status(inst) in _DEAD_STATUSES:
+            _emit(emit, "warn", "Vast Hi3D instance ended; destroying it before renting", str(stale_id))
+            try:
+                destroy_current(emit)
+            except Exception as exc:
+                _emit(emit, "warn", "Could not destroy the ended instance", str(exc))
+                clear_state()
+            state = load_state()
+            rows = _list_instances(client) or []
+        else:
             status = _instance_status(inst)
             url = state.public_url or _instance_public_url(inst)
             if url and _http_reachable(url):
@@ -799,8 +1188,6 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
                 except Exception:
                     pass
             _emit(emit, "warn", "Existing Vast Hi3D instance unusable, creating a new one", str(stale_id))
-        elif inst is not None:
-            _emit(emit, "warn", "Vast Hi3D instance ended; renting a fresh one", str(stale_id))
     # The state file only knows about instances this checkout rented. Before renting,
     # ask Vast whether a Modefy instance is already running (another checkout, a
     # cleared state file, or a restart must not pay for a second GPU).
@@ -809,7 +1196,29 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             "Could not list Vast.ai instances, so a new rental cannot be ruled out. "
             "Retry once the API answers."
         )
-    for candidate in _adoptable_instances(rows, state.instance_id):
+    # One GPU at a time: an instance of the other profile cannot serve this job.
+    others = [
+        row for row in _live_instances(rows)
+        if _labelled_instance(row) and not _instance_profile_matches(row, choice)
+    ]
+    if others:
+        leases = live_leases(state, now)
+        if leases:
+            raise RuntimeError(
+                f"Another Vast Hi3D instance is serving job(s) {', '.join(sorted(leases))}; "
+                f"cannot rent {gpu_label(choice)} beside it"
+            )
+        for other in others:
+            other_id = other.get("id", other.get("instance_id"))
+            _emit(emit, "step", "Destroying the Vast Hi3D instance for the other GPU", str(other_id))
+            try:
+                client.destroy_instance(id=other_id)
+            except Exception as exc:
+                if "no_such_instance" in str(exc) or "not found" in str(exc).lower():
+                    continue
+                raise RuntimeError(f"Could not destroy Vast instance {other_id}: {exc}") from exc
+        rows = _list_instances(client) or []
+    for candidate in _adoptable_instances(rows, state.instance_id, choice):
         candidate_id = candidate.get("id", candidate.get("instance_id"))
         url = _instance_public_url(candidate)
         adopted = _record_instance(state, candidate, url, now)
@@ -852,6 +1261,96 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
     return url
 
 
+def _boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def live_leases(state: VastState | None = None, now: float | None = None) -> dict[str, dict[str, Any]]:
+    """Leases still held by a live job process.
+
+    A lease is what keeps the GPU up: sweep never stops an instance under one.
+    It records the owning pid and boot id so a crashed job cannot pin the GPU for
+    ever, and a hard age cap covers a pid that the kernel has since reused.
+    """
+    state = state or load_state()
+    now = time.time() if now is None else now
+    boot = _boot_id()
+    cap = lease_max_seconds()
+    live: dict[str, dict[str, Any]] = {}
+    for job_id, lease in (state.leases or {}).items():
+        if not isinstance(lease, dict):
+            continue
+        try:
+            beat = float(lease.get("beat") or lease.get("at") or 0)
+        except (TypeError, ValueError):
+            beat = 0.0
+        if now - beat > cap:
+            continue
+        if lease.get("boot") and boot and lease.get("boot") != boot:
+            continue  # the host rebooted, so nothing from that boot is running
+        try:
+            pid = int(lease.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid and not _pid_alive(pid):
+            continue
+        live[str(job_id)] = dict(lease)
+    return live
+
+
+def lease_acquire(job_id: str) -> VastState:
+    """Tie the GPU to this job id until the job releases it or its pid dies."""
+    state = load_state()
+    now = time.time()
+    leases = dict(state.leases or {})
+    leases[str(job_id)] = {"pid": os.getpid(), "boot": _boot_id(), "at": now, "beat": now}
+    state.leases = leases
+    state.in_use = True
+    state.last_activity = now
+    save_state(state)
+    return state
+
+
+def lease_heartbeat(job_id: str) -> VastState:
+    state = load_state()
+    now = time.time()
+    leases = dict(state.leases or {})
+    if str(job_id) in leases:
+        leases[str(job_id)] = {**leases[str(job_id)], "beat": now}
+        state.leases = leases
+    state.in_use = True
+    state.last_activity = now
+    save_state(state)
+    return state
+
+
+def lease_release(job_id: str) -> VastState:
+    state = load_state()
+    leases = dict(state.leases or {})
+    leases.pop(str(job_id), None)
+    state.leases = leases
+    # Still in use while another job holds a lease; the grace timer starts now.
+    state.in_use = bool(leases)
+    state.last_activity = time.time()
+    save_state(state)
+    return state
+
+
 def mark_active() -> VastState:
     state = load_state()
     state.in_use = True
@@ -868,6 +1367,61 @@ def mark_idle() -> VastState:
     return state
 
 
+def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str:
+    """Start the tracked stopped instance and return its new public URL."""
+    if timeout_s is None:
+        timeout_s = start_timeout_seconds()
+    state = load_state()
+    if state.instance_id is None:
+        raise RuntimeError("No Vast instance is tracked")
+    client = _vast_client()
+    # The forward dies with the container, and Vast may hand out a new SSH port.
+    _stop_tunnel(state)
+    # Ports are re-assigned by Vast on every start, so the old URL must never be
+    # reused; _wait_for_url reads the new mapping from the listing.
+    state.public_url = None
+    state.stopped_at = None
+    save_state(state)
+    _emit(emit, "step", "Starting Vast.ai Hi3D instance", str(state.instance_id))
+    client.set_instance_state(id=state.instance_id, new_state="running")
+    url = _wait_for_url(client, state, emit, timeout_s)
+    state.public_url = url
+    state.last_activity = time.time()
+    state.in_use = True
+    state.last_error = None
+    save_state(state)
+    _emit(emit, "step", "Hi3D Vast API reachable", url)
+    return url
+
+
+def stop_current(emit: Emit | None = None) -> VastState:
+    """Stop the tracked instance: the GPU charge ends, the disk survives."""
+    state = load_state()
+    if state.instance_id is None:
+        return state
+    if not vast_api_key():
+        raise RuntimeError("VAST_API_KEY is not set")
+    client = _vast_client()
+    _emit(emit, "step", "Stopping Vast.ai Hi3D instance", str(state.instance_id))
+    try:
+        client.set_instance_state(id=state.instance_id, new_state="stopped")
+    except Exception as exc:
+        if "no_such_instance" in str(exc) or "not found" in str(exc).lower():
+            _emit(emit, "warn", "Vast instance already gone; clearing state", str(state.instance_id))
+            return clear_state()
+        state.last_error = str(exc)
+        save_state(state)
+        raise
+    now = time.time()
+    _stop_tunnel(state)
+    state.public_url = None
+    state.stopped_at = now
+    state.last_activity = now
+    state.in_use = False
+    save_state(state)
+    return state
+
+
 def destroy_current(emit: Emit | None = None) -> VastState:
     state = load_state()
     if state.instance_id is None:
@@ -877,6 +1431,7 @@ def destroy_current(emit: Emit | None = None) -> VastState:
         return clear_state()
     client = _vast_client()
     _emit(emit, "step", "Destroying Vast.ai Hi3D instance", str(state.instance_id))
+    _stop_tunnel(state)
     try:
         client.destroy_instance(id=state.instance_id)
     except Exception as exc:
@@ -890,12 +1445,33 @@ def destroy_current(emit: Emit | None = None) -> VastState:
     return clear_state()
 
 
-def sweep(emit: Emit | None = None) -> dict[str, Any]:
+def sweep(emit: Emit | None = None, queue_empty: bool = True) -> dict[str, Any]:
+    """Stop, destroy or adopt Modefy instances without ever losing one.
+
+    The state file is only a hint: it is emptied whenever an instance dies, so a
+    sweep that trusts it alone leaves the old contract billing storage for ever.
+    Every sweep therefore starts from the account listing and reconciles, then
+    applies the policy:
+
+      a job holds a lease   -> keep running
+      server queue busy     -> keep running
+      running and idle      -> stop    (GPU billing ends, disk survives)
+      stopped past the TTL  -> destroy (storage billing ends)
+      dead status           -> destroy (cannot be restarted, still billed)
+    """
+    now = time.time()
     state = load_state()
-    if state.instance_id is None:
-        return {"action": "none", "reason": "no-instance"}
-    last = float(state.last_activity or state.created_at or 0)
-    age = time.time() - last
+
+    leases = live_leases(state, now)
+    if leases:
+        # A job is using the GPU. Refresh the activity stamp so the grace window
+        # starts when the last lease is released, not while it is still held.
+        state.in_use = True
+        state.last_activity = now
+        save_state(state)
+        return {"action": "none", "reason": "leased", "leases": sorted(leases), "instance_id": state.instance_id}
+
+    age = now - float(state.last_activity or state.created_at or now)
     if state.in_use:
         stale_after = max(idle_seconds() * 6, 1800)
         if age < stale_after:
@@ -903,10 +1479,121 @@ def sweep(emit: Emit | None = None) -> dict[str, Any]:
         _emit(emit, "warn", "Clearing stale in-use Hi3D Vast state", str(state.instance_id))
         state.in_use = False
         save_state(state)
-    if age < idle_seconds():
-        return {"action": "none", "reason": "idle-wait", "idle_seconds": age, "instance_id": state.instance_id}
-    destroy_current(emit)
-    return {"action": "destroyed", "instance_id": state.instance_id, "idle_seconds": age}
+
+    if state.instance_id is None and not vast_api_key():
+        return {"action": "none", "reason": "no-instance"}
+    if state.instance_id is not None and state.stopped_at is None and age < stop_after_seconds():
+        # Too early to act, and no API call is needed to know that.
+        return {
+            "action": "none",
+            "reason": "idle-wait",
+            "idle_seconds": round(age),
+            "instance_id": state.instance_id,
+        }
+    if not vast_api_key():
+        return {"action": "none", "reason": "no-api-key", "instance_id": state.instance_id}
+
+    client = _vast_client()
+    rows = _list_instances(client)
+    if rows is None:
+        # Never act on a guess: a failed listing must not stop or destroy a live
+        # instance, and must not be read as "no instances".
+        return {"action": "none", "reason": "listing-failed", "instance_id": state.instance_id}
+
+    # 1. Reap dead Modefy instances. They cannot serve, they still bill storage,
+    #    and an emptied state file would hide them from every later sweep.
+    destroyed: list[str] = []
+    for row in rows:
+        row_id = str(row.get("id", row.get("instance_id")))
+        if row_id == str(state.instance_id) or not _labelled_instance(row):
+            continue
+        if _instance_status(row) not in _DEAD_STATUSES:
+            continue
+        _emit(emit, "warn", "Destroying a dead Modefy instance", f"id={row_id} status={_instance_status(row)}")
+        try:
+            client.destroy_instance(id=row.get("id", row.get("instance_id")))
+            destroyed.append(row_id)
+        except Exception as exc:
+            _emit(emit, "warn", "Could not destroy a dead Modefy instance", f"id={row_id}: {exc}")
+    rows = [row for row in rows if str(row.get("id", row.get("instance_id"))) not in destroyed]
+
+    # 2. Find the instance this checkout should act on, adopting one the state
+    #    file lost (state wipe, second checkout, a manual console action).
+    tracked = next(
+        (row for row in rows if str(row.get("id", row.get("instance_id"))) == str(state.instance_id)),
+        None,
+    )
+    if tracked is None:
+        candidates = _adoptable_instances(rows, None)
+        if not candidates:
+            if state.instance_id is not None:
+                _emit(emit, "warn", "Releasing Vast state for an instance that no longer exists", str(state.instance_id))
+            clear_state()
+            return {
+                "action": "destroyed" if destroyed else "none",
+                "reason": "no-instance",
+                "destroyed": destroyed,
+            }
+        tracked = candidates[0]
+        tracked_id = tracked.get("id", tracked.get("instance_id"))
+        state = _record_instance(state, tracked, _instance_public_url(tracked), now, in_use=False)
+        _emit(emit, "step", "Tracked a Modefy instance the state file had lost", f"id={tracked_id}")
+
+    instance_id = tracked.get("id", tracked.get("instance_id"))
+    status = _instance_status(tracked)
+
+    if not queue_empty:
+        # Another Modefy job is waiting; stopping now would only pay a cold start.
+        save_state(state)
+        return {"action": "none", "reason": "queue", "instance_id": instance_id, "destroyed": destroyed}
+
+    if status == "running":
+        grace = stop_after_seconds()
+        if age < grace:
+            return {
+                "action": "none",
+                "reason": "idle-wait",
+                "idle_seconds": round(age),
+                "instance_id": instance_id,
+                "destroyed": destroyed,
+            }
+        stop_current(emit)
+        state = load_state()
+        # A paused instance we just stopped is fresh; keep it for the TTL.
+        state.last_activity = now
+        save_state(state)
+        return {
+            "action": "stopped",
+            "instance_id": instance_id,
+            "idle_seconds": round(age),
+            "destroyed": destroyed,
+        }
+
+    if status in _PAUSED_STATUSES:
+        since = float(state.stopped_at or state.last_activity or now)
+        stopped_for = now - since
+        if stopped_for < keep_stopped_seconds():
+            return {
+                "action": "none",
+                "reason": "stopped-keep",
+                "instance_id": instance_id,
+                "stopped_for": round(stopped_for),
+                "destroyed": destroyed,
+            }
+        destroy_current(emit)
+        return {
+            "action": "destroyed",
+            "instance_id": instance_id,
+            "stopped_for": round(stopped_for),
+            "destroyed": destroyed,
+        }
+
+    return {
+        "action": "none",
+        "reason": f"status-{status or 'unknown'}",
+        "instance_id": instance_id,
+        "destroyed": destroyed,
+    }
 
 
 def status_payload() -> dict[str, Any]:
@@ -915,7 +1602,13 @@ def status_payload() -> dict[str, Any]:
         "configured": configured(),
         "static_url": static_url() or None,
         "vast_configured": bool(vast_api_key() and vast_image()),
+        "gpu": gpu_choice(),
+        "gpu_label": gpu_label(),
+        "gpu_image": vast_image(),
         "idle_seconds": idle_seconds(),
+        "stop_after_seconds": stop_after_seconds(),
+        "keep_stopped_seconds": keep_stopped_seconds(),
+        "leases": sorted(live_leases(state)),
         "state": asdict(state),
     }
 
@@ -923,14 +1616,39 @@ def status_payload() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Modefy Hi3D Vast.ai lifecycle manager")
     parser.add_argument("--ensure", action="store_true", help="Ensure a Hi3D Vast instance is ready and print its URL")
-    parser.add_argument("--sweep", action="store_true", help="Destroy the instance if idle past timeout")
+    parser.add_argument("--sweep", action="store_true", help="Stop the instance when idle, destroy it past the keep window")
     parser.add_argument("--mark-active", action="store_true")
     parser.add_argument("--mark-idle", action="store_true")
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--gpu-options", action="store_true", help="Print the GPU choices with their estimated $/h")
+    parser.add_argument("--gpu", choices=GPU_CHOICES, default=None, help="GPU profile for this command")
     parser.add_argument("--destroy", action="store_true")
+    parser.add_argument("--stop", action="store_true", help="Stop the instance, keeping its disk and image")
+    parser.add_argument("--start", action="store_true", help="Start the stopped instance and print its URL")
+    parser.add_argument("--lease-acquire", metavar="JOB", help="Tie the GPU to this job id")
+    parser.add_argument("--lease-release", metavar="JOB", help="Release this job id's hold on the GPU")
+    parser.add_argument("--queue-busy", action="store_true", help="A Modefy job is queued, so do not stop")
     parser.add_argument("--timeout-s", type=int, default=start_timeout_seconds())
     args = parser.parse_args(argv)
 
+    if args.gpu:
+        os.environ["HI3D_VAST_GPU"] = args.gpu
+
+    if args.gpu_options:
+        print(json.dumps(gpu_option_estimates()))
+        return 0
+    if args.lease_acquire:
+        print(json.dumps(asdict(lease_acquire(args.lease_acquire))))
+        return 0
+    if args.lease_release:
+        print(json.dumps(asdict(lease_release(args.lease_release))))
+        return 0
+    if args.start:
+        print(start_current(timeout_s=args.timeout_s))
+        return 0
+    if args.stop:
+        print(json.dumps(asdict(stop_current())))
+        return 0
     if args.mark_active:
         print(json.dumps(asdict(mark_active())))
         return 0
@@ -938,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(asdict(mark_idle())))
         return 0
     if args.sweep:
-        print(json.dumps(sweep()))
+        print(json.dumps(sweep(queue_empty=not args.queue_busy)))
         return 0
     if args.status:
         print(json.dumps(status_payload()))

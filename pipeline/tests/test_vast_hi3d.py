@@ -19,9 +19,24 @@ class FakeVast:
         self.instances = []
         self.created = []
         self.destroyed = []
+        self.state_changes = []
         self.searches = []
         self._next_id = 100
         self.offers = [{"id": 55, "gpu_name": "GB10", "dph_total": 0.31}]
+
+    def set_instance_state(self, id=None, new_state="stopped"):
+        self.state_changes.append((id, new_state))
+        for inst in self.instances:
+            if str(inst.get("id")) != str(id):
+                continue
+            if new_state == "stopped":
+                inst["actual_status"] = "stopped"
+            else:
+                inst["actual_status"] = "running"
+                # Vast re-assigns ports on every start, so a stale URL is poison.
+                inst["ports"] = {"8080/tcp": [{"HostPort": "19090"}]}
+                inst.setdefault("public_ipaddr", "203.0.113.10")
+        return {"success": True}
 
     def search_offers(self, query=None):
         self.searches.append(query)
@@ -86,19 +101,128 @@ def test_sweep_respects_active_job(monkeypatch):
     assert result["reason"] == "in-use"
 
 
-def test_sweep_destroys_idle_instance(monkeypatch):
+def test_sweep_stops_an_idle_instance_instead_of_destroying_it(monkeypatch):
+    """An idle instance is stopped: GPU billing ends, the disk and image survive."""
     fake = FakeVast()
     fake.instances.append({"id": 1, "actual_status": "running"})
-    monkeypatch.setenv("VAST_API_KEY", "k")
-    monkeypatch.setenv("HI3D_VAST_IMAGE", "repo/hi3d:latest")
-    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    _enable_vast(monkeypatch, fake)
     now = time.time()
     state = vast_hi3d.VastState(instance_id=1, public_url="http://x", created_at=now - 600, last_activity=now - 600, in_use=False)
     vast_hi3d.save_state(state)
+
     result = vast_hi3d.sweep()
+
+    assert result["action"] == "stopped"
+    assert fake.state_changes == [(1, "stopped")]
+    assert fake.destroyed == []
+    saved = vast_hi3d.load_state()
+    assert saved.instance_id == 1
+    assert saved.public_url is None
+    assert saved.stopped_at is not None
+
+
+def test_sweep_never_stops_while_a_job_holds_a_lease(monkeypatch):
+    fake = FakeVast()
+    fake.instances.append({"id": 1, "actual_status": "running"})
+    _enable_vast(monkeypatch, fake)
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=1, created_at=now - 600, last_activity=now - 600))
+    vast_hi3d.lease_acquire("mxjob1")
+
+    result = vast_hi3d.sweep()
+
+    assert result["action"] == "none"
+    assert result["reason"] == "leased"
+    assert result["leases"] == ["mxjob1"]
+    assert fake.state_changes == []
+
+
+def test_sweep_never_stops_while_the_queue_is_busy(monkeypatch):
+    fake = FakeVast()
+    fake.instances.append({"id": 1, "actual_status": "running"})
+    _enable_vast(monkeypatch, fake)
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=1, last_activity=now - 600))
+
+    result = vast_hi3d.sweep(queue_empty=False)
+
+    assert result["reason"] == "queue"
+    assert fake.state_changes == []
+
+
+def test_sweep_keeps_a_stopped_instance_until_the_ttl(monkeypatch):
+    fake = FakeVast()
+    fake.instances.append({"id": 1, "actual_status": "stopped"})
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_KEEP_STOPPED_S", "3600")
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=1, stopped_at=now - 60, last_activity=now - 60))
+
+    result = vast_hi3d.sweep()
+
+    assert result["reason"] == "stopped-keep"
+    assert fake.destroyed == []
+
+
+def test_sweep_destroys_a_stopped_instance_past_the_ttl(monkeypatch):
+    fake = FakeVast()
+    fake.instances.append({"id": 1, "actual_status": "stopped"})
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_KEEP_STOPPED_S", "60")
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=1, stopped_at=now - 600, last_activity=now - 600))
+
+    result = vast_hi3d.sweep()
+
     assert result["action"] == "destroyed"
     assert fake.destroyed == [1]
     assert vast_hi3d.load_state().instance_id is None
+
+
+def test_sweep_destroys_a_dead_orphan_the_state_file_never_knew(monkeypatch):
+    """A dead contract still bills storage; an emptied state file must not hide it."""
+    fake = FakeVast()
+    fake.instances.append({"id": 64859860, "actual_status": "error", "label": "modefy-hi3d"})
+    _enable_vast(monkeypatch, fake)
+
+    result = vast_hi3d.sweep()
+
+    assert fake.destroyed == [64859860]
+    assert result["destroyed"] == ["64859860"]
+
+
+def test_sweep_adopts_an_orphan_instead_of_losing_it(monkeypatch):
+    fake = FakeVast()
+    fake.instances.append({
+        "id": 7,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "public_ipaddr": "203.0.113.99",
+        "ports": {"8080/tcp": [{"HostPort": "19090"}]},
+    })
+    _enable_vast(monkeypatch, fake)
+
+    result = vast_hi3d.sweep()
+
+    assert result["reason"] == "stopped-keep"
+    assert vast_hi3d.load_state().instance_id == 7
+    assert fake.destroyed == []
+
+
+def test_live_leases_drops_a_lease_whose_process_died():
+    state = vast_hi3d.VastState(
+        leases={
+            "dead": {"pid": 999_999, "boot": vast_hi3d._boot_id(), "at": time.time(), "beat": time.time()},
+        }
+    )
+    assert vast_hi3d.live_leases(state) == {}
+
+
+def test_live_leases_drops_a_lease_from_an_earlier_boot():
+    state = vast_hi3d.VastState(
+        leases={"old": {"pid": os.getpid(), "boot": "not-this-boot", "at": time.time(), "beat": time.time()}}
+    )
+    assert vast_hi3d.live_leases(state) == {}
 
 
 def test_sweep_waits_within_idle_window(monkeypatch):
@@ -540,15 +664,22 @@ def test_destroy_current_clears_state_when_instance_already_gone(monkeypatch):
 
 
 def test_sweep_still_raises_for_real_destroy_failures(monkeypatch):
+    """A refused destroy must surface, not be swallowed as "nothing to do"."""
     fake = FakeVast()
+    fake.instances.append({"id": 5, "actual_status": "stopped", "label": "modefy-hi3d"})
 
     def denied(id=None):
         raise RuntimeError("Vast.ai API DELETE /instances/5/ failed (403): forbidden")
 
     fake.destroy_instance = denied
     _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_KEEP_STOPPED_S", "0")
     now = time.time()
-    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=5, created_at=now - 5000, last_activity=now - 5000, in_use=False))
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(
+            instance_id=5, created_at=now - 5000, last_activity=now - 5000, stopped_at=now - 5000, in_use=False
+        )
+    )
 
     with pytest.raises(RuntimeError, match="forbidden"):
         vast_hi3d.sweep()
@@ -563,6 +694,7 @@ def test_ensure_ready_adopts_a_running_instance_without_renting(monkeypatch):
     """
     fake = FakeVast()
     _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "ghcr.io/defyracks-hue/modefy-hi3d:arm64")
     monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
     fake.instances.append({
         "id": 64749445,
@@ -581,6 +713,57 @@ def test_ensure_ready_adopts_a_running_instance_without_renting(monkeypatch):
     state = vast_hi3d.load_state()
     assert state.instance_id == 64749445
     assert state.in_use is True
+
+
+def test_ensure_ready_starts_a_stopped_instance_and_uses_its_new_port(monkeypatch):
+    """A stopped contract keeps its disk, so starting it beats an 11 min pull."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 42,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "public_ipaddr": "203.0.113.10",
+        "ports": {"8080/tcp": [{"HostPort": "18080"}]},
+    })
+    now = time.time()
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(instance_id=42, public_url="http://stale:18080", stopped_at=now - 60, last_activity=now - 60)
+    )
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    # The stale port must not survive the restart: Vast re-assigns it.
+    assert url == "http://203.0.113.10:19090"
+    assert fake.state_changes == [(42, "running")]
+    assert fake.created == []
+    state = vast_hi3d.load_state()
+    assert state.instance_id == 42
+    assert state.stopped_at is None
+    assert state.in_use is True
+
+
+def test_ensure_ready_replaces_a_stopped_instance_that_will_not_start(monkeypatch):
+    """A contract Vast cannot restart is useless and still billed: destroy it."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("machine no longer has a free GPU")
+
+    monkeypatch.setattr(fake, "set_instance_state", refuse)
+    fake.instances.append({"id": 42, "actual_status": "stopped", "label": "modefy-hi3d"})
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=42, stopped_at=now - 60, last_activity=now - 60))
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert fake.destroyed == [42]
+    assert len(fake.created) == 1
+    assert vast_hi3d.load_state().instance_id == 100
+    assert url.startswith("http://")
 
 
 def test_ensure_ready_prefers_the_instance_running_the_configured_image(monkeypatch):
@@ -812,3 +995,125 @@ def test_wait_for_url_tolerates_an_unlisted_instance_before_the_first_sighting(m
 
     assert vast_hi3d._wait_for_url(fake, state, None, 60) == "http://203.0.113.9:9001"
     assert len(polls) == 3
+
+
+def test_gpu_choice_defaults_to_gb10_and_reads_5090d(monkeypatch):
+    monkeypatch.delenv("HI3D_VAST_GPU", raising=False)
+    assert vast_hi3d.gpu_choice() == "gb10"
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    assert vast_hi3d.gpu_choice() == "5090d"
+    assert vast_hi3d.gpu_label() == "RTX 5090D"
+    assert vast_hi3d.gpu_market_name() == "RTX 5090"
+
+
+def test_vast_image_uses_the_sm120_sibling_for_5090d(monkeypatch):
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "ghcr.io/me/modefy-hi3d:arm64")
+    monkeypatch.delenv("HI3D_VAST_IMAGE_5090D", raising=False)
+    assert vast_hi3d.vast_image("gb10") == "ghcr.io/me/modefy-hi3d:arm64"
+    assert vast_hi3d.vast_image("5090d") == "ghcr.io/me/modefy-hi3d:sm120"
+    monkeypatch.setenv("HI3D_VAST_IMAGE_5090D", "ghcr.io/me/other:sm120")
+    assert vast_hi3d.vast_image("5090d") == "ghcr.io/me/other:sm120"
+
+
+def test_search_offers_picks_cheapest_5090d(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 3, "gpu_name": "RTX 5090", "dph_total": 0.62, "inet_down": 5000},
+        {"id": 4, "gpu_name": "RTX 5090 D", "dph_total": 0.48, "inet_down": 5000},
+        {"id": 5, "gpu_name": "RTX 5090", "dph_total": 0.55, "inet_down": 1600},
+        {"id": 9, "gpu_name": "GB10", "dph_total": 0.20},
+    ]
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    assert vast_hi3d._search_offer(fake, emit=None) == 4
+    assert fake.searches[0]["gpu_name"] == {"eq": "RTX 5090"}
+
+
+def test_gpu_option_estimates_reports_both_profiles(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "GB10", "dph_total": 0.30, "inet_down": 5000},
+        {"id": 2, "gpu_name": "RTX 5090", "dph_total": 0.50, "inet_down": 5000},
+    ]
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "repo/hi3d:arm64")
+    monkeypatch.setattr(vast_hi3d, "_vast_client", lambda: fake)
+    out = vast_hi3d.gpu_option_estimates()
+    assert out["gb10"]["dph"] == 0.30
+    assert out["gb10"]["live"] is True
+    assert out["5090d"]["dph"] == 0.50
+    assert out["5090d"]["image"] == "repo/hi3d:sm120"
+
+
+def test_adoptable_instances_are_filtered_by_profile(monkeypatch):
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "repo/hi3d:arm64")
+    rows = [
+        {"id": 1, "actual_status": "running", "label": "modefy-hi3d", "image_uuid": "repo/hi3d:arm64"},
+        {"id": 2, "actual_status": "running", "label": "modefy-hi3d", "image_uuid": "repo/hi3d:sm120"},
+    ]
+    assert [row["id"] for row in vast_hi3d._adoptable_instances(rows, None, "gb10")] == [1]
+    assert [row["id"] for row in vast_hi3d._adoptable_instances(rows, None, "5090d")] == [2]
+    assert len(vast_hi3d._adoptable_instances(rows, None)) == 2
+
+
+def test_ensure_ready_switches_profiles_by_replacing_the_other_instance(monkeypatch):
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "repo/hi3d:arm64")
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({"id": 42, "actual_status": "stopped", "label": "modefy-hi3d", "image_uuid": "repo/hi3d:arm64"})
+    fake.offers = [{"id": 55, "gpu_name": "RTX 5090", "dph_total": 0.50, "inet_down": 5000}]
+    now = time.time()
+    vast_hi3d.save_state(vast_hi3d.VastState(instance_id=42, stopped_at=now - 60, last_activity=now - 60))
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert fake.destroyed == [42]
+    assert len(fake.created) == 1
+    assert fake.created[0]["image"] == "repo/hi3d:sm120"
+    assert url.startswith("http://")
+
+
+def test_create_instance_passes_a_bearer_token_and_publishes_the_api(monkeypatch):
+    """The published API port is only safe because the server now requires a token."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+
+    vast_hi3d.ensure_ready()
+
+    env = fake.created[0]["env"]
+    assert env["-p 8080:8080"] == "1"
+    token = env["HI3D_API_TOKEN"]
+    assert len(token) >= 32
+    assert vast_hi3d.load_state().api_token == token
+    assert "HI3D_HOST" not in env
+
+
+def test_tunnel_mode_stops_publishing_the_api(monkeypatch):
+    monkeypatch.setenv("HI3D_VAST_TUNNEL", "1")
+    env = vast_hi3d._vast_env("", 8080, token="t")
+    assert "-p 8080:8080" not in env
+    assert env["HI3D_HOST"] == "127.0.0.1"
+    assert env["HI3D_API_TOKEN"] == "t"
+    assert env["-p 2222:2222"] == "1"
+
+
+def test_adoption_recovers_the_token_from_the_instance_env(monkeypatch):
+    """A wiped state file must not lock us out of an instance we are paying for."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 64749445,
+        "actual_status": "running",
+        "label": "modefy-hi3d",
+        "start_date": time.time() - 120,
+        "public_ipaddr": "203.0.113.50",
+        "ports": {"8080/tcp": [{"HostPort": "21703"}]},
+        "extra_env": [["HI3D_API_TOKEN", "recovered-secret"], ["PYTORCH_CUDA_ALLOC_CONF", "x"]],
+    })
+
+    vast_hi3d.ensure_ready()
+
+    assert fake.created == []
+    assert vast_hi3d.load_state().api_token == "recovered-secret"

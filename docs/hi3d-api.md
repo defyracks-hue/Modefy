@@ -17,7 +17,7 @@ floor, so the workspace needs a supported card. Modefy is geometry-only for this
 
 ## HTTP API
 
-Base URL: `HI3D_API_URL`. Optional `HI3D_API_TOKEN` is sent as `Authorization: Bearer <token>`.
+Base URL: `HI3D_API_URL`. `HI3D_API_TOKEN` is sent as `Authorization: Bearer <token>`, and the GPU server rejects every request except `/health` without it: Modefy generates one token per rental and passes it to the container, so a published Vast port is not an open door. An instance started without a token refuses requests unless `HI3D_ALLOW_NO_TOKEN=1` is set.
 Only `multipart/form-data` and JSON are used; responses are JSON unless noted.
 
 ### `POST {base}/jobs` — submit
@@ -102,7 +102,7 @@ All configuration lives in `/etc/modefy/modefy.env` (mode `0600`).
 | Variable | Purpose |
 | --- | --- |
 | `HI3D_API_URL` | base URL of the workspace API (required; enables the engine) |
-| `HI3D_API_TOKEN` | optional Bearer token |
+| `HI3D_API_TOKEN` | Bearer token; the GPU server requires it (generated per rental) |
 | `HI3D_STEPS` | default `num_inference_steps` when the job does not set the slider (default 25) |
 | `HI3D_SEED` | fallback fixed seed when the job does not set one |
 | `HI3D_UP_AXIS` | `z` (default) or `y` to flip meshes to Z-up |

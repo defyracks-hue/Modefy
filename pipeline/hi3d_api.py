@@ -88,7 +88,7 @@ def _multipart(fields, files):
     return body.getvalue(), "multipart/form-data; boundary=" + boundary
 
 
-def _submit(image, settings):
+def _submit(image, settings, job_id: str = ""):
     fields = [
         ("resolution", str(settings["resolution"])),
         ("num_inference_steps", str(settings["num_inference_steps"])),
@@ -117,6 +117,11 @@ def _submit(image, settings):
     if settings.get("target_mm"):
         fields.append(("target_mm", str(float(settings["target_mm"]))))
     payload, ctype = _multipart(fields, {"image": (image, os.path.basename(image))})
+    if job_id:
+        # Send our own id so the GPU job is the same object as the Modefy job and
+        # a restart can re-attach to it instead of generating a second mesh.
+        fields.append(("job_id", job_id))
+        payload, ctype = _multipart(fields, {"image": (image, os.path.basename(image))})
     try:
         with _request(_base() + "/jobs", method="POST", headers={"Content-Type": ctype}, data=payload) as resp:
             body = json.loads(resp.read().decode("utf-8"))
@@ -127,6 +132,25 @@ def _submit(image, settings):
     if not rid:
         raise Hi3DError("Hi3D submit response had no job id")
     return rid
+
+
+def _existing(job_id: str):
+    """The GPU's record for this job id, or None when it has never seen it."""
+    if not job_id:
+        return None
+    try:
+        return _json(_base() + "/jobs/" + job_id)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+
+
+def list_jobs():
+    """Every job record on the GPU box, for reconciling against Modefy jobs."""
+    body = _json(_base() + "/jobs")
+    jobs = body.get("jobs") if isinstance(body, dict) else None
+    return [job for job in jobs or [] if isinstance(job, dict)]
 
 
 def _download(url, dest):
@@ -149,13 +173,38 @@ def generate(image, job_dir, emit, job_id, settings=None):
     steps = int(settings.get("num_inference_steps", DEFAULT_STEPS))
     seed = settings.get("seed")
 
-    emit(28, "Submitting to Hi3D Kaggle API")
-    job = _submit(image, {**settings, "resolution": resolution, "num_inference_steps": steps})
+    emit(28, "Submitting to Hi3D GPU")
+    status: dict = {}
+    state = ""
+    try:
+        status = _existing(job_id) or {}
+        state = str(status.get("status") or "").lower()
+    except Exception as exc:
+        print(f"Could not read GPU job {job_id}: {exc}", file=sys.stderr, flush=True)
+        status, state = {}, ""
+
+    if state == "done":
+        # The GPU already produced this mesh (a previous attempt died during the
+        # download, or the instance was stopped before the file came across).
+        # Fetching it costs a few MB and no GPU time.
+        job = job_id
+        emit(88, "Fetching the mesh this job already finished on the GPU")
+    elif state in {"queued", "running"}:
+        job = job_id
+        emit(30, "Re-attaching to the job already running on the GPU")
+    else:
+        if state in {"interrupted", "failed"}:
+            emit(28, f"Replacing the GPU job that {state} before finishing")
+        job = _submit(
+            image,
+            {**settings, "resolution": resolution, "num_inference_steps": steps},
+            job_id=job_id,
+        )
+        status, state = {}, ""
 
     started = time.time()
     last = -1
-    status = {}
-    while True:
+    while state != "done":
         status = _json(_base() + "/jobs/" + job)
         state = str(status.get("status") or "running").lower()
         pct = int(status.get("progress") or 0)
@@ -165,8 +214,8 @@ def generate(image, job_dir, emit, job_id, settings=None):
             last = em_pct
         if state == "done":
             break
-        if state == "failed":
-            raise Hi3DError(str(status.get("error") or "Hi3D job failed"))
+        if state in {"failed", "interrupted"}:
+            raise Hi3DError(str(status.get("error") or f"Hi3D job {state}"))
         if time.time() - started > _timeout():
             raise Hi3DError("Hi3D job timed out")
         time.sleep(_poll())
@@ -195,6 +244,24 @@ def generate(image, job_dir, emit, job_id, settings=None):
             json.dump(meta, fh)
     except OSError as exc:
         print(f"Could not write {glb}.json: {exc}", file=sys.stderr, flush=True)
+    # The linkage between this Modefy job and the GPU job, kept with the job so a
+    # resume can find the remote artifact even without the checkpoint table.
+    try:
+        with open(os.path.join(job_dir, "hi3d_remote.json"), "w") as fh:
+            json.dump(
+                {
+                    "remote_id": job,
+                    "url": _base() + "/jobs/" + job,
+                    "base": _base(),
+                    "status": "done",
+                    "updated": time.time(),
+                },
+                fh,
+                indent=2,
+                sort_keys=True,
+            )
+    except OSError as exc:
+        print(f"Could not write hi3d_remote.json: {exc}", file=sys.stderr, flush=True)
     return {
         "glb": glb,
         "id": job,

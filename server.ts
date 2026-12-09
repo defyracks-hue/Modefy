@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, normalize, resolve } from "node:path";
 
 const ROOT = import.meta.dir;
@@ -23,6 +23,7 @@ const SETTING_KEYS = [
   "HI3D_API_URL",
   "MODEFY_VAST_COMFY_URL",
   "HI3D_VAST_IMAGE",
+  "HI3D_VAST_IMAGE_5090D",
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_API_TOKEN",
   "BFL_API_KEY",
@@ -35,6 +36,7 @@ const bootEnv: Record<SettingKey, string | undefined> = {
   HI3D_API_URL: process.env.HI3D_API_URL,
   MODEFY_VAST_COMFY_URL: process.env.MODEFY_VAST_COMFY_URL,
   HI3D_VAST_IMAGE: process.env.HI3D_VAST_IMAGE,
+  HI3D_VAST_IMAGE_5090D: process.env.HI3D_VAST_IMAGE_5090D,
   CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
   CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
   BFL_API_KEY: process.env.BFL_API_KEY,
@@ -44,6 +46,7 @@ const settingSource: Record<SettingKey, SettingSource> = {
   HI3D_API_URL: null,
   MODEFY_VAST_COMFY_URL: null,
   HI3D_VAST_IMAGE: null,
+  HI3D_VAST_IMAGE_5090D: null,
   CLOUDFLARE_ACCOUNT_ID: null,
   CLOUDFLARE_API_TOKEN: null,
   BFL_API_KEY: null,
@@ -115,6 +118,7 @@ function settingsView() {
     hi3dApiUrl: { value: process.env.HI3D_API_URL || null, source: settingSource.HI3D_API_URL },
     vastComfyUrl: { value: process.env.MODEFY_VAST_COMFY_URL || null, source: settingSource.MODEFY_VAST_COMFY_URL },
     vastImage: { value: process.env.HI3D_VAST_IMAGE || null, source: settingSource.HI3D_VAST_IMAGE },
+    vastImage5090d: { value: process.env.HI3D_VAST_IMAGE_5090D || null, source: settingSource.HI3D_VAST_IMAGE_5090D },
     hi3dOnDemand: { imageSet: Boolean(process.env.HI3D_VAST_IMAGE) },
     cloudflare: {
       accountId: { value: process.env.CLOUDFLARE_ACCOUNT_ID || null, source: settingSource.CLOUDFLARE_ACCOUNT_ID },
@@ -192,6 +196,8 @@ const queue: string[] = [];
 const cancelled = new Set<string>();
 const resuming = new Set<string>();
 let active: { id: string; proc: ReturnType<typeof Bun.spawn> } | null = null;
+let gpuOptionsCache: { at: number; data: unknown } | null = null;
+const GPU_OPTIONS_TTL_MS = 5 * 60_000;
 
 function jobDir(id: string) {
   return join(JOBS, id);
@@ -615,6 +621,7 @@ function parseOptions(form: FormData) {
     hi3dTargetFaces: num(form.get("hi3dTargetFaces"), 0, 0, 5_000_000),
     hi3dScheduler: (() => { const v = String(form.get("hi3dScheduler") || "heun"); return v === "euler" ? "euler" : "heun"; })(),
     hi3dPrepare: String(form.get("hi3dPrepare") || "on") !== "off",
+    hi3dGpu: String(form.get("hi3dGpu") || "gb10") === "5090d" ? "5090d" : "gb10",
     hi3dUpAxis: (() => { const v = String(form.get("hi3dUpAxis") || "z"); return v === "y" ? "y" : "z"; })(),
   };
 }
@@ -847,7 +854,50 @@ const server = Bun.serve({
     }
 
     try {
-      if (path === "/healthz") return json({ ok: true, active: active?.id ?? null, queued: queue.length });
+      if (path === "/healthz") return json({ ok: true, active: active?.id ?? null, queued: queue.length, vast: lastSweep.at ? lastSweep : null });
+      if (path === "/api/vast") {
+        // One place to see what the GPU is doing and what it has cost so far.
+        const stateFile = process.env.HI3D_VAST_STATE_PATH || "/var/lib/modefy/hi3d-vast.json";
+        let state: Record<string, unknown> = {};
+        try {
+          state = JSON.parse(readFileSync(stateFile, "utf8"));
+        } catch {}
+        return json({
+          configured: Boolean(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE),
+          active: active?.id ?? null,
+          queued: queue.length,
+          leases: Object.keys((state.leases as Record<string, unknown>) || {}),
+          state,
+          sweep: lastSweep.at ? lastSweep : null,
+        });
+      }
+      if (path === "/api/vast/gpu-options" && req.method === "GET") {
+        const now = Date.now();
+        if (!gpuOptionsCache || now - gpuOptionsCache.at > GPU_OPTIONS_TTL_MS) {
+          const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--gpu-options"], {
+            cwd: ROOT,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+          const code = await proc.exited;
+          if (code !== 0) return json({ error: "Could not estimate GPU costs.", detail: (err || out).trim().slice(0, 1000) }, 500);
+          try {
+            gpuOptionsCache = { at: now, data: JSON.parse(out) };
+          } catch {
+            return json({ error: "Could not parse the GPU estimates.", detail: out.trim().slice(0, 500) }, 500);
+          }
+        }
+        return json(gpuOptionsCache.data);
+      }
+      if (path === "/api/vast/stop" || path === "/api/vast/start" || path === "/api/vast/destroy") {
+        if (req.method !== "POST") return json({ error: "POST required" }, 405);
+        const flag = path.slice("/api/vast/".length);
+        const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), `--${flag}`], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+        const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        const code = await proc.exited;
+        return json({ ok: code === 0, action: flag, output: out.trim().slice(0, 2000), error: err.trim().slice(0, 2000) }, code === 0 ? 200 : 500);
+      }
       if (path === "/api/config") {
         const cf = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
         const bfl = Boolean(process.env.BFL_API_KEY);
@@ -971,6 +1021,14 @@ const server = Bun.serve({
             else if (image.includes("://")) throw new Error("Use an image reference like ghcr.io/you/modefy-hi3d:latest, not a URL.");
             else if (image.length > 255) throw new Error("That image reference is too long.");
             else patch.HI3D_VAST_IMAGE = image;
+          }
+          const image5090d = readText("vastImage5090d");
+          if (image5090d !== undefined) {
+            if (!image5090d) patch.HI3D_VAST_IMAGE_5090D = null;
+            else if (/\s/.test(image5090d)) throw new Error("An image reference cannot contain spaces.");
+            else if (image5090d.includes("://")) throw new Error("Use an image reference like ghcr.io/you/modefy-hi3d:sm120, not a URL.");
+            else if (image5090d.length > 255) throw new Error("That image reference is too long.");
+            else patch.HI3D_VAST_IMAGE_5090D = image5090d;
           }
         } catch (err) {
           return json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1160,6 +1218,7 @@ const server = Bun.serve({
             job.options.hi3dScheduler = body.hi3dScheduler === "euler" ? "euler" : "heun";
           }
           if (body.hi3dPrepare !== undefined) job.options.hi3dPrepare = Boolean(body.hi3dPrepare);
+          if (body.hi3dGpu !== undefined) job.options.hi3dGpu = body.hi3dGpu === "5090d" ? "5090d" : "gb10";
           if (body.hi3dUpAxis !== undefined) {
             job.options.hi3dUpAxis = body.hi3dUpAxis === "y" ? "y" : "z";
           }
@@ -1258,13 +1317,29 @@ const server = Bun.serve({
 const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
 // Reap idle Vast instances. Checked each tick rather than once at boot so a key
 // saved from Settings takes effect without a restart.
-setInterval(() => {
+//
+// The sweep is told whether the queue is empty: it must never stop an instance
+// that a queued job is about to use, and it must never destroy one that a running
+// job holds a lease on (the lease lives in the Vast state file and dies with the
+// job's process, so a crashed pipeline cannot pin the GPU).
+let lastSweep: { at: number; result: string } = { at: 0, result: "" };
+async function sweepVast() {
   if (!(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE)) return;
-  Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep"], {
-    cwd: ROOT,
-    stdout: "ignore",
-    stderr: "ignore",
-  });
-}, hi3dVastSweepMs);
+  const idle = active === null && queue.length === 0;
+  try {
+    const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    lastSweep = { at: Date.now(), result: (out || err).trim().slice(0, 400) };
+    // A silent sweeper is how a rented GPU once billed for hours unnoticed.
+    if (err.trim()) appendFileSync(join(DATA, "vast-sweep.log"), `${new Date().toISOString()} ${err.trim()}\n`);
+  } catch (e) {
+    lastSweep = { at: Date.now(), result: `sweep failed: ${String(e)}` };
+  }
+}
+setInterval(() => void sweepVast(), hi3dVastSweepMs);
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);

@@ -86,7 +86,7 @@ HY3D_WEIGHTS_DIR=/opt/modefy/weights-hunyuan
 
 # Hi3D v1.0 engine via a Kaggle workspace's HTTP API
 HI3D_API_URL=https://...       # enables the Hi3D engine
-HI3D_API_TOKEN=...             # optional Bearer token
+HI3D_API_TOKEN=...             # Bearer token the GPU server requires (per-rental)
 HI3D_STEPS=25                  # num_inference_steps sent to the workspace
 HI3D_SCHEDULER=heun            # heun (default) or euler; euler is ~2x faster on refinement
 HI3D_UP_AXIS=z                 # z (default) or y: Hi3D's GLB measures Y-up (see docs/hi3d-api.md)

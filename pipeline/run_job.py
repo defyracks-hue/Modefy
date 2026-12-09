@@ -1150,11 +1150,15 @@ def main() -> None:
         from vast_hi3d import (
             configured as vast_hi3d_configured,
             ensure_ready as vast_hi3d_ensure_ready,
-            mark_active as vast_hi3d_mark_active,
-            mark_idle as vast_hi3d_mark_idle,
+            lease_acquire as vast_hi3d_lease_acquire,
+            lease_release as vast_hi3d_lease_release,
+            load_state as vast_hi3d_load_state,
         )
 
         settings = hi3d_settings(opts)
+        # The GPU choice is a rental decision, not a generation setting: it must
+        # not enter the refine key. vast_hi3d reads it per call.
+        os.environ["HI3D_VAST_GPU"] = "5090d" if str(opts.get("hi3dGpu") or "").lower() == "5090d" else "gb10"
         # The refine GLB is the expensive half of the job (the GPU rental). Reuse a
         # finished one when the source photo and the generation settings are the
         # same, so a job killed during local export resumes without a new rental.
@@ -1191,22 +1195,29 @@ def main() -> None:
             if args.resume:
                 emit(26, "The refined mesh is gone; running the GPU again")
             emit(20, "Ensuring Hi3D GPU is ready")
+            # Hold a lease for the whole GPU section: start, submit, poll, download.
+            # Sweep never stops an instance while a lease is held, and the lease
+            # dies with this process, so a crashed job cannot pin the GPU.
+            lease_job = job.get("id", os.path.basename(args.dir))
+            vast_hi3d_lease_acquire(lease_job)
             try:
-                hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
-            except Exception as exc:
-                fail(f"Hi3D GPU unavailable: {exc}")
-            os.environ["HI3D_API_URL"] = hi3d_url
-            vast_hi3d_mark_active()
-            emit(26, "Submitting to Hi3D GPU")
-            try:
-                out = hi3d_generate(
-                    mesh_input, args.dir, emit, job.get("id", os.path.basename(args.dir)), settings=settings
-                )
-            except Exception as exc:
-                vast_hi3d_mark_idle()
-                fail(f"Hi3D generation failed: {exc}")
+                try:
+                    hi3d_url = vast_hi3d_ensure_ready(emit=lambda level, msg, detail=None: emit(22, msg))
+                except Exception as exc:
+                    fail(f"Hi3D GPU unavailable: {exc}")
+                os.environ["HI3D_API_URL"] = hi3d_url
+                # The GPU API rejects anything without the per-rental token, so the
+                # client has to carry it too.
+                _token = vast_hi3d_load_state().api_token
+                if _token:
+                    os.environ["HI3D_API_TOKEN"] = _token
+                emit(26, "Submitting to Hi3D GPU")
+                try:
+                    out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)
+                except Exception as exc:
+                    fail(f"Hi3D generation failed: {exc}")
             finally:
-                vast_hi3d_mark_idle()
+                vast_hi3d_lease_release(lease_job)
             refined_glb = out["glb"]
             hi3d_url = str(out.get("url") or "")
             _checkpoint_put(

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import hmac
 import os
 import queue
+import re
 import shutil
 import threading
 import time
@@ -40,6 +42,96 @@ FORCE_OFFLOAD = os.environ.get("HI3D_FORCE_SEQUENTIAL_CPU_OFFLOAD", "0").lower()
 
 def _log(message: str) -> None:
     print(f"[hi3d-api] {message}", flush=True)
+
+
+FORCE_OFFLOAD = os.environ.get("HI3D_FORCE_SEQUENTIAL_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}
+
+# Shared secret the caller must present. Modefy generates one per rental and
+# passes it in the container env, so a published port is not an open door.
+API_TOKEN = (os.environ.get("HI3D_API_TOKEN") or "").strip()
+# Fail closed: an unauthenticated API is the default only when someone opts in
+# explicitly (local docker runs), never by forgetting to set the token.
+ALLOW_NO_TOKEN = os.environ.get("HI3D_ALLOW_NO_TOKEN", "0").lower() in {"1", "true", "yes"}
+# Bounds so one caller cannot fill the disk or monopolise the GPU.
+MAX_ACTIVE_JOBS = int(os.environ.get("HI3D_MAX_ACTIVE_JOBS", "4") or 4)
+MAX_DATA_BYTES = int(float(os.environ.get("HI3D_MAX_DATA_GB", "64") or 64) * 2**30)
+RATE_PER_MINUTE = int(os.environ.get("HI3D_RATE_PER_MIN", "30") or 30)
+KEEP_JOBS = int(os.environ.get("HI3D_KEEP_JOBS", "20") or 20)
+JOB_TTL_HOURS = float(os.environ.get("HI3D_JOB_TTL_H", "72") or 72)
+
+
+def _token_ok(header: str | None) -> bool:
+    """Constant-time check of the caller's Bearer token."""
+    if not API_TOKEN:
+        return ALLOW_NO_TOKEN
+    if not header:
+        return False
+    return hmac.compare_digest(header.strip(), "Bearer " + API_TOKEN)
+
+
+class _RateLimiter:
+    def __init__(self, per_minute: int):
+        self.per_minute = per_minute
+        self._hits: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        if self.per_minute <= 0:
+            return True
+        now = time.time() if now is None else now
+        with self._lock:
+            window = [stamp for stamp in self._hits.get(key, []) if now - stamp < 60.0]
+            if len(window) >= self.per_minute:
+                self._hits[key] = window
+                return False
+            window.append(now)
+            self._hits[key] = window
+            return True
+
+
+_rate = _RateLimiter(RATE_PER_MINUTE)
+
+
+def _data_usage_bytes() -> int:
+    try:
+        return int(shutil.disk_usage(DATA_DIR).used)
+    except OSError:
+        return 0
+
+
+def _prune_jobs(keep: int | None = None, ttl_hours: float | None = None) -> list[str]:
+    """Delete old job dirs, never a queued/running job and never the Triton cache.
+
+    The disk is fixed at creation and cannot be resized, so an unbounded job
+    history eventually wedges the box. The Triton cache lives under the same
+    volume and is the one directory that must survive: it is what keeps the
+    GB10 voxelizer from recompiling on every start.
+    """
+    keep = KEEP_JOBS if keep is None else keep
+    ttl_hours = JOB_TTL_HOURS if ttl_hours is None else ttl_hours
+    now = time.time()
+    with _jobs_lock:
+        active = {job.id for job in _jobs.values() if job.status in {"queued", "running"}}
+    try:
+        entries = [p for p in DATA_DIR.iterdir() if p.is_dir() and p.name not in active and p.name != "triton-cache"]
+    except OSError:
+        return []
+    entries.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    removed: list[str] = []
+    for index, path in enumerate(entries):
+        try:
+            age_h = (now - path.stat().st_mtime) / 3600.0
+        except OSError:
+            continue
+        if index < keep and age_h <= ttl_hours:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path.name)
+        with _jobs_lock:
+            _jobs.pop(path.name, None)
+    if removed:
+        _log(f"pruned {len(removed)} old job dirs: {', '.join(removed[:5])}")
+    return removed
 
 
 def _resolve_offload() -> bool:
@@ -120,12 +212,21 @@ def _job_dir(job_id: str) -> Path:
 
 
 def _set_job(job_id: str, **updates: Any) -> None:
+    snapshot: Job | None = None
     with _jobs_lock:
         job = _jobs.get(job_id)
         if not job:
             return
         for key, value in updates.items():
             setattr(job, key, value)
+        snapshot = Job(**job.__dict__)
+    if snapshot is not None:
+        _persist_job(snapshot)
+
+
+def _all_jobs() -> list[Job]:
+    with _jobs_lock:
+        return [Job(**job.__dict__) for job in _jobs.values()]
 
 
 def _get_job(job_id: str) -> Job | None:
@@ -134,6 +235,74 @@ def _get_job(job_id: str) -> Job | None:
         if not job:
             return None
         return Job(**job.__dict__)
+
+
+def _job_record(job: Job) -> dict[str, Any]:
+    """The job as JSON, with artifact paths kept as names inside the job dir."""
+    data = {
+        key: value
+        for key, value in job.__dict__.items()
+        if key not in {"glb_path", "input_path"}
+    }
+    data["glb"] = job.glb_path.name if job.glb_path else None
+    data["input"] = job.input_path.name if job.input_path else None
+    return data
+
+
+def _persist_job(job: Job) -> None:
+    """Write the job record beside its artifacts on the data volume.
+
+    The container is stopped between Modefy jobs, so an in-memory-only record
+    would vanish with it and a finished GLB on /data could never be matched back
+    to the job that paid for it. Everything needed to re-attach lives here.
+    """
+    try:
+        path = _job_dir(job.id) / "job.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(_job_record(job), sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        _log(f"could not persist job {job.id}: {exc}")
+
+
+def _load_jobs() -> None:
+    """Recover job records after a container restart (stop/start, crash, eviction).
+
+    A job interrupted mid-diffusion cannot continue, so it is marked
+    ``interrupted`` and keeps whatever it wrote: a finished ``refined.glb`` stays
+    downloadable, and the caller can resubmit under the same id.
+    """
+    try:
+        entries = [p for p in DATA_DIR.iterdir() if p.is_dir()]
+    except OSError:
+        return
+    for path in entries:
+        try:
+            raw = json.loads((path / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        allowed = set(Job.__dataclass_fields__) - {"glb_path", "input_path"}
+        try:
+            job = Job(**{k: v for k, v in raw.items() if k in allowed})
+        except TypeError:
+            continue
+        glb = raw.get("glb")
+        if glb and (path / str(glb)).exists():
+            job.glb_path = path / str(glb)
+        inp = raw.get("input")
+        if inp and (path / str(inp)).exists():
+            job.input_path = path / str(inp)
+        if job.status in {"queued", "running"}:
+            job.status = "interrupted"
+            job.error = "The GPU container restarted before this job finished"
+        with _jobs_lock:
+            _jobs[job.id] = job
+        _log(f"recovered job={job.id} status={job.status} output={bool(job.glb_path)}")
+
+
+_load_jobs()
 
 
 def _job_log(job_id: str, message: str) -> None:
@@ -475,6 +644,10 @@ def _worker() -> None:
             _process_job(job_id)
         finally:
             _queue.task_done()
+            try:
+                _prune_jobs()
+            except Exception as exc:  # pruning must never kill the worker
+                _log(f"prune failed: {exc}")
 
 
 _worker_thread = threading.Thread(target=_worker, daemon=True, name="hi3d-worker")
@@ -509,10 +682,37 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         return self.rfile.read(length) if length > 0 else b""
 
+    def _authorized(self) -> bool:
+        if _token_ok(self.headers.get("Authorization")):
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return False
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "model": MODEL_ID})
+            return
+        if not self._authorized():
+            return
+        if path == "/jobs":
+            # Lets the host reconcile every artifact on this disk against the jobs
+            # it believes are running, so nothing is left orphaned.
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "jobs": [
+                        {
+                            "id": job.id,
+                            "status": job.status,
+                            "progress": job.progress,
+                            "created_at": job.created_at,
+                            "has_output": bool(job.glb_path and job.glb_path.exists()),
+                        }
+                        for job in _all_jobs()
+                    ]
+                },
+            )
             return
         if path.startswith("/jobs/") and path.endswith("/output"):
             job_id = path[len("/jobs/") : -len("/output")]
@@ -552,6 +752,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path.rstrip("/") or "/"
+        if not self._authorized():
+            return
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path[len("/jobs/") : -len("/cancel")]
             if not _get_job(job_id):
@@ -564,6 +766,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path != "/jobs":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        if not _rate.allow(self.client_address[0]):
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": f"more than {RATE_PER_MINUTE} submissions per minute"},
+            )
+            return
+        active_jobs = [job for job in _all_jobs() if job.status in {"queued", "running"}]
+        if len(active_jobs) >= MAX_ACTIVE_JOBS:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": f"{len(active_jobs)} jobs already queued or running", "active": len(active_jobs)},
+            )
+            return
+        used = _data_usage_bytes()
+        if used > MAX_DATA_BYTES:
+            self._send_json(
+                HTTPStatus.INSUFFICIENT_STORAGE,
+                {"error": f"data volume is full ({used / 2**30:.1f} GB used)"},
+            )
             return
         content_type = self.headers.get("Content-Type", "")
         if "multipart/form-data" not in content_type:
@@ -630,7 +852,30 @@ class Handler(BaseHTTPRequestHandler):
             target_mm = 225.0
         target_mm = max(20.0, min(300.0, target_mm))
 
-        job_id = uuid.uuid4().hex[:12]
+        # The caller's job id is used verbatim when it is safe, so the GPU job and
+        # the Modefy job that paid for it share one identity across a restart.
+        client_id = (fields.get("job_id") or "").strip()
+        if client_id and not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", client_id):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "job_id must match [A-Za-z0-9._-]{1,80}"},
+            )
+            return
+        if client_id:
+            existing = _get_job(client_id)
+            if existing and existing.status == "done" and existing.glb_path and existing.glb_path.exists():
+                # Re-attach: the work is already on this disk, so never spend the
+                # GPU (or the download) on it twice.
+                _log(f"re-attach job={client_id} status=done")
+                self._send_json(HTTPStatus.OK, {"id": client_id, "status": "done", "existing": True})
+                return
+            if existing and existing.status in {"queued", "running"}:
+                _log(f"re-attach job={client_id} status={existing.status}")
+                self._send_json(HTTPStatus.OK, {"id": client_id, "status": existing.status, "existing": True})
+                return
+            if existing:
+                _job_log(client_id, f"resubmitted after status={existing.status}")
+        job_id = client_id or uuid.uuid4().hex[:12]
         job_dir = _job_dir(job_id)
         filename = image[0] or "input.png"
         suffix = Path(filename).suffix or ".png"
@@ -655,6 +900,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         with _jobs_lock:
             _jobs[job_id] = job
+        _persist_job(job)
         ensure_worker_started()
         _queue.put(job_id)
         self._send_json(HTTPStatus.OK, {"id": job_id})
@@ -662,6 +908,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if API_TOKEN:
+        _log("auth: bearer token required")
+    elif ALLOW_NO_TOKEN:
+        _log("auth: DISABLED by HI3D_ALLOW_NO_TOKEN")
+    else:
+        _log("auth: no HI3D_API_TOKEN, so every request except /health is rejected")
+    try:
+        _prune_jobs()
+    except Exception as exc:
+        _log(f"prune at startup failed: {exc}")
     ensure_worker_started()
     try:
         import torch

@@ -24,6 +24,11 @@ import server  # noqa: E402
 def _reset_server_state(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "DATA_DIR", tmp_path / "jobs")
     server.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # These tests exercise job handling on a local box, not the auth boundary
+    # (test_hi3d_server_auth.py covers that), so run the server in its
+    # documented local mode instead of minting a token per request.
+    monkeypatch.setattr(server, "API_TOKEN", "")
+    monkeypatch.setattr(server, "ALLOW_NO_TOKEN", True)
     with server._jobs_lock:
         server._jobs.clear()
     while not server._queue.empty():

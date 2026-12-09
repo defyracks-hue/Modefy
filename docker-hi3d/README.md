@@ -169,6 +169,13 @@ Implements the contract in `../docs/hi3d-api.md`:
 - `HI3D_COARSE_SUBFOLDER` default `hunyuan3d-dit-v2-mini-turbo`
 - `HI3D_DEVICE` default `cuda`
 - `HI3D_PORT` default `8080`
+- `HI3D_HOST` default `0.0.0.0`; set `127.0.0.1` when the API is reached over an SSH tunnel
+- `HI3D_API_TOKEN` shared secret required as `Authorization: Bearer …` on every route except `/health`; no token means all requests are rejected
+- `HI3D_ALLOW_NO_TOKEN=1` accepts unauthenticated requests (local runs only)
+- `HI3D_MAX_ACTIVE_JOBS` default `4` queued+running jobs before `POST /jobs` answers 429
+- `HI3D_MAX_DATA_GB` default `64` data volume budget before `POST /jobs` answers 507
+- `HI3D_RATE_PER_MIN` default `30` submissions per minute per caller
+- `HI3D_KEEP_JOBS` / `HI3D_JOB_TTL_H` default `20` / `72` job dirs kept, never the Triton cache
 - `HI3D_DATA_DIR` default `/data/hi3d-jobs`
 - `HI3D_REMOVE_BACKGROUND=1` removes image background before generation
 - `HY3DGEN_MODELS` default `/root/.cache/hy3dgen` (baked coarse weights live here)
