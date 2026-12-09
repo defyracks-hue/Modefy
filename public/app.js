@@ -20,7 +20,15 @@ const state = {
   flux: null,
   chatOpen: false,
   reviewKey: "",
+  gpuOpen: false,
+  gpuSettingsDirty: false,
+  gpuConfirm: null,
+  gpuStatus: null,
 };
+
+const gpuActionBusy = new Set();
+let gpuStatusBusy = false;
+let gpuSettingsBusy = false;
 
 const detailMap = [
   { label: "Draft", quality: "draft", detail: 0.35 },
@@ -1120,6 +1128,52 @@ function bind() {
   setInterval(() => {
     if (document.visibilityState === "visible") loadVastActions();
   }, 15000);
+  $("gpu-open").addEventListener("click", openGpu);
+  $("gpu-close").addEventListener("click", closeGpu);
+  $("gpu-modal").addEventListener("click", (event) => {
+    if (event.target === $("gpu-modal")) closeGpu();
+  });
+  $("gpu-refresh").addEventListener("click", () => {
+    loadGpuSettings();
+    loadGpuStatus();
+  });
+  $("gpu-settings-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveGpuSettings();
+  });
+  $("gpu-settings-form").addEventListener("input", () => {
+    state.gpuSettingsDirty = true;
+    gpuSettingsMessage("");
+  });
+  $("gpu-instances").addEventListener("click", (event) => {
+    const confirmButton = event.target.closest("[data-gpu-confirm]");
+    if (confirmButton) {
+      runGpuAction(confirmButton.dataset.gpuId, confirmButton.dataset.gpuConfirm);
+      return;
+    }
+    const cancelButton = event.target.closest("[data-gpu-cancel]");
+    if (cancelButton) {
+      state.gpuConfirm = null;
+      renderGpuInstances(state.gpuStatus?.instances || [], state.gpuStatus?.assignments || []);
+      return;
+    }
+    const actionButton = event.target.closest("[data-gpu-action]");
+    if (!actionButton) return;
+    const id = actionButton.dataset.gpuId;
+    const action = actionButton.dataset.gpuAction;
+    if (action === "destroy" && state.gpuConfirm !== id) {
+      state.gpuConfirm = id;
+      renderGpuInstances(state.gpuStatus?.instances || [], state.gpuStatus?.assignments || []);
+      return;
+    }
+    runGpuAction(id, action);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.gpuOpen) closeGpu();
+  });
+  setInterval(() => {
+    if (state.gpuOpen && document.visibilityState === "visible") loadGpuStatus();
+  }, 3000);
   $("restyle-run").addEventListener("click", () => runRestyle());
   $("restyle-revert").addEventListener("click", () => runRestyle({ revert: true }));
   $("cf-form").addEventListener("submit", (event) => {
@@ -1292,6 +1346,318 @@ function renderVastActions(actions) {
       </li>`;
     })
     .join("");
+}
+
+// --- GPU manager ---------------------------------------------------------
+// The daemon is the source of record; this page only renders its status and
+// forwards allow-listed actions through the server proxy. Tokens stay masked.
+
+const GPU_LABELS = { gb10: "GB10", "5090d": "RTX 5090D" };
+const GPU_SETTING_FIELDS = [
+  ["gpu-max-instances", "max_instances"],
+  ["gpu-max-per-card", "max_per_card"],
+  ["gpu-max-parallel", "max_parallel_jobs"],
+  ["gpu-idle-stop", "idle_stop_seconds"],
+  ["gpu-stopped-keep", "stopped_keep_seconds"],
+  ["gpu-max-dph", "max_hourly_dph"],
+  ["gpu-heartbeat", "heartbeat_ttl_seconds"],
+];
+
+function gpuLabel(gpu) {
+  const key = String(gpu || "").toLowerCase();
+  return GPU_LABELS[key] || String(gpu || "GPU").toUpperCase();
+}
+
+function maskGpuToken(token) {
+  const value = token == null ? "" : String(token);
+  if (!value) return "—";
+  const chars = [...value];
+  return chars.length >= 12 ? `••••${chars.slice(-4).join("")}` : "••••";
+}
+
+function gpuWhen(at) {
+  const value = Number(at);
+  if (!value) return "";
+  return new Date(value * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function gpuShowError(message, detail) {
+  const alert = $("gpu-alert");
+  if (!alert) return;
+  const dot = $("gpu-dot");
+  if (!message) {
+    alert.hidden = true;
+    alert.innerHTML = "";
+    if (dot) {
+      dot.classList.remove("down");
+      dot.classList.add("ok");
+    }
+    return;
+  }
+  alert.hidden = false;
+  alert.innerHTML = `<strong>${escapeHtml(message)}</strong>${detail ? `<span>${escapeHtml(String(detail))}</span>` : ""}`;
+  if (dot) {
+    dot.classList.remove("ok");
+    dot.classList.add("down");
+  }
+  const summary = $("gpu-summary");
+  if (summary) summary.textContent = "GPU manager unreachable";
+}
+
+function renderGpuSettings(settings) {
+  if (!settings || typeof settings !== "object") return;
+  for (const [id, key] of GPU_SETTING_FIELDS) {
+    const el = $(id);
+    if (el && settings[key] != null) el.value = String(settings[key]);
+  }
+}
+
+function renderGpuInstances(instances, assignments) {
+  const list = $("gpu-instances");
+  if (!list) return;
+  instances = (Array.isArray(instances) ? instances : []).filter((row) => row && row.status !== "destroyed");
+  const active = new Map();
+  for (const row of Array.isArray(assignments) ? assignments : []) {
+    if (row && row.status === "active" && row.instance_id) active.set(String(row.instance_id), row);
+  }
+  const count = $("gpu-instance-count");
+  if (count) count.textContent = `${instances.length} card${instances.length === 1 ? "" : "s"}`;
+  if (!instances.length) {
+    list.innerHTML = `<p class="hint">No rented GPUs yet.</p>`;
+    return;
+  }
+  list.innerHTML = instances
+    .map((row) => {
+      const id = String(row.instance_id ?? "");
+      const status = String(row.status || "unknown");
+      const job = active.get(id);
+      const url = row.public_url
+        ? `<a href="${escapeHtml(String(row.public_url))}" target="_blank" rel="noreferrer">${escapeHtml(String(row.public_url))}</a>`
+        : "—";
+      const busy = gpuActionBusy.has(id);
+      const actions = [];
+      if (status === "stopped" || status === "error") {
+        actions.push(`<button type="button" data-gpu-action="start" data-gpu-id="${escapeHtml(id)}"${busy ? " disabled" : ""}>Start</button>`);
+      }
+      if (status === "running" || status === "starting" || status === "provisioning") {
+        actions.push(`<button type="button" data-gpu-action="stop" data-gpu-id="${escapeHtml(id)}"${busy ? " disabled" : ""}>Stop</button>`);
+      }
+      actions.push(`<button type="button" class="danger" data-gpu-action="destroy" data-gpu-id="${escapeHtml(id)}"${busy ? " disabled" : ""}>Destroy</button>`);
+      const confirm =
+        state.gpuConfirm === id
+          ? `<div class="gpu-confirm">
+        <span>Destroy ${escapeHtml(gpuLabel(row.gpu))} #${escapeHtml(id)}? A stopped card still bills storage; a running one is terminated.</span>
+        <button type="button" class="link danger" data-gpu-confirm="destroy" data-gpu-id="${escapeHtml(id)}">Destroy now</button>
+        <button type="button" class="link" data-gpu-cancel="${escapeHtml(id)}">Cancel</button>
+      </div>`
+          : "";
+      return `<article class="gpu-instance" data-gpu="${escapeHtml(String(row.gpu || ""))}" data-instance="${escapeHtml(id)}" data-status="${escapeHtml(status)}">
+        <div class="gpu-instance-top">
+          <span class="gpu-tag">${escapeHtml(gpuLabel(row.gpu))}</span>
+          <span class="gpu-state" data-state="${escapeHtml(status)}">${escapeHtml(status)}</span>
+          <span class="gpu-price">$${Number(row.dph || 0).toFixed(2)}/h</span>
+        </div>
+        <dl class="gpu-meta">
+          <div><dt>Instance</dt><dd>#${escapeHtml(id)}</dd></div>
+          <div><dt>URL</dt><dd>${url}</dd></div>
+          <div><dt>Current job</dt><dd>${job ? escapeHtml(String(job.job_id || "—")) : "—"}</dd></div>
+          <div><dt>Token</dt><dd><code>${escapeHtml(maskGpuToken(row.api_token))}</code></dd></div>
+        </dl>
+        ${row.last_error ? `<p class="error">${escapeHtml(String(row.last_error))}</p>` : ""}
+        <div class="gpu-instance-actions">${actions.join("")}</div>
+        ${confirm}
+      </article>`;
+    })
+    .join("");
+}
+
+function renderGpuQueue(data) {
+  const activeIds = Array.isArray(data.activeIds) ? data.activeIds : [];
+  const queuedIds = Array.isArray(data.queuedIds) ? data.queuedIds : [];
+  const waiting = Array.isArray(data.queue) ? data.queue : [];
+  const assignments = Array.isArray(data.assignments) ? data.assignments : [];
+  const chips = [
+    ...activeIds.map((id) => `<span class="gpu-chip active">${escapeHtml(String(id))} · running</span>`),
+    ...queuedIds.map((id) => `<span class="gpu-chip">${escapeHtml(String(id))} · waiting</span>`),
+  ];
+  $("gpu-server-jobs").innerHTML = chips.length ? chips.join("") : `<span class="hint">No server jobs.</span>`;
+  $("gpu-server-count").textContent = `${activeIds.length} active · ${queuedIds.length} queued`;
+  $("gpu-queue-count").textContent = `${activeIds.length + queuedIds.length} server · ${waiting.length} daemon waiting`;
+  $("gpu-daemon-count").textContent = `${waiting.length} waiting`;
+  $("gpu-daemon-queue").innerHTML = waiting.length
+    ? waiting
+        .map(
+          (row) =>
+            `<li><span class="gpu-queue-gpu">${escapeHtml(gpuLabel(row.gpu))}</span><span class="gpu-queue-job">${escapeHtml(String(row.job_id || "—"))}</span><span class="hint">since ${escapeHtml(gpuWhen(row.requested_at) || "—")}</span></li>`,
+        )
+        .join("")
+    : `<li class="hint">Nothing waiting.</li>`;
+  const shown = assignments.filter((row) => row && (row.status === "active" || row.status === "waiting"));
+  $("gpu-assignment-count").textContent = `${shown.length}`;
+  $("gpu-assignments").innerHTML = shown.length
+    ? shown
+        .map(
+          (row) =>
+            `<li><span class="gpu-queue-gpu">${escapeHtml(gpuLabel(row.gpu))}</span><span class="gpu-queue-job">${escapeHtml(String(row.job_id || "—"))}${row.instance_id ? ` · #${escapeHtml(String(row.instance_id))}` : ""}</span><span class="gpu-queue-state">${escapeHtml(String(row.status || ""))}</span></li>`,
+        )
+        .join("")
+    : `<li class="hint">No assignments.</li>`;
+}
+
+function renderGpuActions(rows) {
+  const list = $("gpu-actions-list");
+  if (!list) return;
+  if (!rows.length) {
+    list.innerHTML = `<li class="hint">No GPU actions yet.</li>`;
+    return;
+  }
+  list.innerHTML = rows
+    .map((row) => {
+      const managed = Number(row.managed) !== 0;
+      const detail = [row.instance_id ? `#${row.instance_id}` : "", row.status, row.detail].filter(Boolean).join(" · ");
+      return `<li class="gpu-action" data-managed="${managed ? "true" : "false"}">
+        <span class="when">${escapeHtml(gpuWhen(row.at) || "")}</span>
+        <strong>${escapeHtml(String(row.action || ""))}</strong>
+        <span class="badge">${managed ? escapeHtml(String(row.via || "manager")) : "job API"}</span>
+        <span class="detail">${escapeHtml(String(detail))}</span>
+      </li>`;
+    })
+    .join("");
+}
+
+function renderGpuStatus(data) {
+  state.gpuStatus = data;
+  if (!state.gpuSettingsDirty) renderGpuSettings(data.settings);
+  const rawInstances = Array.isArray(data.instances) ? data.instances : [];
+  const instances = rawInstances.filter((row) => row && row.status !== "destroyed");
+  const assignments = Array.isArray(data.assignments) ? data.assignments : [];
+  const running = instances.filter((row) => row.status === "running").length;
+  const waiting = (Array.isArray(data.queuedIds) ? data.queuedIds.length : 0) + (Array.isArray(data.queue) ? data.queue.length : 0);
+  $("gpu-summary").textContent = `${instances.length} rented · ${running} running · $${Number(data.hourlySpend || 0).toFixed(2)}/h · ${waiting} queued`;
+  renderGpuInstances(instances, assignments);
+  renderGpuQueue(data);
+  renderGpuActions(Array.isArray(data.actions) ? data.actions : []);
+}
+
+async function loadGpuStatus() {
+  if (gpuStatusBusy) return;
+  gpuStatusBusy = true;
+  try {
+    const res = await fetch(`${BASE}api/gpu/status`, { cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      gpuShowError(data.error || "GPU manager unreachable", data.detail || `Status ${res.status}`);
+      return;
+    }
+    gpuShowError(null);
+    renderGpuStatus(data);
+  } catch (err) {
+    gpuShowError("GPU manager unreachable", err && err.message ? err.message : String(err));
+  } finally {
+    gpuStatusBusy = false;
+  }
+}
+
+async function loadGpuSettings() {
+  if (gpuSettingsBusy) return;
+  gpuSettingsBusy = true;
+  try {
+    const res = await fetch(`${BASE}api/gpu/settings`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data && !state.gpuSettingsDirty) renderGpuSettings(data);
+  } catch {
+  } finally {
+    gpuSettingsBusy = false;
+  }
+}
+
+function openGpu() {
+  state.gpuOpen = true;
+  state.gpuConfirm = null;
+  $("gpu-modal").hidden = false;
+  $("gpu-close").focus();
+  loadGpuSettings();
+  loadGpuStatus();
+}
+
+function closeGpu() {
+  state.gpuOpen = false;
+  state.gpuConfirm = null;
+  state.gpuSettingsDirty = false;
+  $("gpu-modal").hidden = true;
+}
+
+function gpuSettingsMessage(text, kind) {
+  const el = $("gpu-settings-msg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("err", kind === "err");
+}
+
+function gpuSettingsPayload() {
+  const payload = {};
+  for (const [id, key] of GPU_SETTING_FIELDS) {
+    const raw = $(id).value.trim();
+    const value = Number(raw);
+    if (!raw || !Number.isFinite(value)) return { error: "Every GPU setting needs a number." };
+    payload[key] = value;
+  }
+  return { payload };
+}
+
+async function saveGpuSettings() {
+  const { payload, error } = gpuSettingsPayload();
+  if (error) {
+    gpuSettingsMessage(error, "err");
+    return;
+  }
+  const button = $("gpu-settings-save");
+  button.disabled = true;
+  gpuSettingsMessage("Saving…");
+  try {
+    const res = await fetch(`${BASE}api/gpu/settings`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      gpuSettingsMessage(data.error || "Could not save GPU settings.", "err");
+      return;
+    }
+    state.gpuSettingsDirty = false;
+    renderGpuSettings(data);
+    gpuSettingsMessage("Saved", "ok");
+    loadGpuStatus();
+  } catch {
+    gpuSettingsMessage("GPU manager unreachable", "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function runGpuAction(id, action) {
+  if (!id || !action) return;
+  gpuActionBusy.add(id);
+  state.gpuConfirm = null;
+  renderGpuInstances(state.gpuStatus?.instances || [], state.gpuStatus?.assignments || []);
+  try {
+    const res = await fetch(`${BASE}api/gpu/instances/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast(data.error || `Could not ${action} #${id}.`);
+      return;
+    }
+    toast(`${action[0].toUpperCase()}${action.slice(1)} requested for #${id}.`);
+    await loadGpuStatus();
+  } catch {
+    toast("GPU manager unreachable");
+  } finally {
+    gpuActionBusy.delete(id);
+    renderGpuInstances(state.gpuStatus?.instances || [], state.gpuStatus?.assignments || []);
+  }
 }
 
 function renderVastSettings(data) {  const key = data.vastApiKey || {};
@@ -1524,6 +1890,7 @@ async function loadConfig() {
 
 loadConfig();
 loadGpuOptions();
+loadGpuStatus();
 refreshJobs().then(() => {
   const latest = state.jobs.find((j) => j.status === "review") || state.jobs.find((j) => j.status === "done");
   if (latest) showJob(latest);

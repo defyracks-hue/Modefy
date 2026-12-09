@@ -1062,7 +1062,7 @@ const server = Bun.serve({
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=28`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=29`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }

@@ -26,6 +26,7 @@
         <span class="brand-text">Modefy<small>image → 3D print studio</small></span>
       </a>
       <div class="topbar-right">
+        <button class="ghost topbar-gpu" id="gpu-open" type="button" aria-haspopup="dialog"><span class="gpu-dot" id="gpu-dot" aria-hidden="true"></span>GPUs</button>
         <span class="pill" id="engine-pill"><i></i> TripoSR · local</span>
         <span class="pill subtle" id="js-status">JS loading</span>
       </div>
@@ -442,6 +443,58 @@
       </section>
     </main>
   </div>
+  <div class="gpu-modal" id="gpu-modal" hidden>
+    <div class="gpu-sheet" role="dialog" aria-modal="true" aria-labelledby="gpu-title">
+      <header class="gpu-head">
+        <div class="gpu-head-copy">
+          <h2 id="gpu-title">GPU manager</h2>
+          <span class="hint" id="gpu-summary">Connecting…</span>
+        </div>
+        <div class="gpu-head-actions">
+          <button class="link" type="button" id="gpu-refresh">Refresh</button>
+          <button class="ghost" type="button" id="gpu-close">Close</button>
+        </div>
+      </header>
+      <div class="gpu-alert" id="gpu-alert" role="alert" hidden></div>
+      <div class="gpu-grid">
+        <section class="gpu-block" aria-labelledby="gpu-settings-title">
+          <div class="gpu-block-head"><h3 id="gpu-settings-title">Settings</h3><span class="hint">Live caps</span></div>
+          <form id="gpu-settings-form" autocomplete="off">
+            <div class="gpu-fields">
+              <label class="gpu-field" for="gpu-max-instances"><span>Max rented</span><input id="gpu-max-instances" type="number" min="1" max="8" step="1" required /><small>Total cards, stopped included.</small></label>
+              <label class="gpu-field" for="gpu-max-per-card"><span>Max per card</span><input id="gpu-max-per-card" type="number" min="1" max="4" step="1" required /><small>One job per card.</small></label>
+              <label class="gpu-field" for="gpu-max-parallel"><span>Max parallel</span><input id="gpu-max-parallel" type="number" min="1" max="8" step="1" required /><small>Cannot exceed max rented.</small></label>
+              <label class="gpu-field" for="gpu-idle-stop"><span>Idle stop (s)</span><input id="gpu-idle-stop" type="number" min="30" step="30" required /><small>Stops an unused card.</small></label>
+              <label class="gpu-field" for="gpu-stopped-keep"><span>Stopped keep (s)</span><input id="gpu-stopped-keep" type="number" min="0" step="3600" required /><small>Stopped cards still bill storage.</small></label>
+              <label class="gpu-field" for="gpu-max-dph"><span>Max $/h</span><input id="gpu-max-dph" type="number" min="0" step="0.05" required /><small>0 means no limit.</small></label>
+              <label class="gpu-field" for="gpu-heartbeat"><span>Heartbeat (s)</span><input id="gpu-heartbeat" type="number" min="30" max="3600" step="30" required /><small>Lease expires after this.</small></label>
+            </div>
+            <div class="gpu-save-row">
+              <button class="ghost" type="submit" id="gpu-settings-save">Save</button>
+              <span class="hint" id="gpu-settings-msg"></span>
+            </div>
+          </form>
+        </section>
+        <section class="gpu-block" aria-labelledby="gpu-instances-title">
+          <div class="gpu-block-head"><h3 id="gpu-instances-title">Instances</h3><span class="hint" id="gpu-instance-count">—</span></div>
+          <div class="gpu-list" id="gpu-instances"><p class="hint">Loading…</p></div>
+        </section>
+        <section class="gpu-block" aria-labelledby="gpu-queue-title">
+          <div class="gpu-block-head"><h3 id="gpu-queue-title">Queue</h3><span class="hint" id="gpu-queue-count">—</span></div>
+          <div class="gpu-subhead"><span>Server jobs</span><span class="hint" id="gpu-server-count"></span></div>
+          <div class="gpu-chips" id="gpu-server-jobs"><span class="hint">—</span></div>
+          <div class="gpu-subhead"><span>Daemon waiting</span><span class="hint" id="gpu-daemon-count"></span></div>
+          <ul class="gpu-queue-list" id="gpu-daemon-queue"><li class="hint">—</li></ul>
+          <div class="gpu-subhead"><span>Assignments</span><span class="hint" id="gpu-assignment-count"></span></div>
+          <ul class="gpu-queue-list" id="gpu-assignments"><li class="hint">—</li></ul>
+        </section>
+        <section class="gpu-block" aria-labelledby="gpu-actions-title">
+          <div class="gpu-block-head"><h3 id="gpu-actions-title">Recent actions</h3><span class="hint">manager · job API</span></div>
+          <ul class="gpu-actions" id="gpu-actions-list"><li class="hint">No GPU actions yet.</li></ul>
+        </section>
+      </div>
+    </div>
+  </div>
   <div class="lightbox" id="lightbox" hidden>
     <div class="lightbox-panel" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
       <div class="lightbox-head">
@@ -452,6 +505,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v28.js"></script>
+  <script defer src="./dist/app.v29.js"></script>
 </body>
 </html>
