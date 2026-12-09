@@ -128,6 +128,16 @@ def _submit(image, settings, job_id: str = ""):
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
         raise Hi3DError(f"Hi3D submit failed ({exc.code}): {detail}") from exc
+    except urllib.error.URLError as exc:
+        # The server checks the Bearer token before it reads the multipart body,
+        # so a rejected token closes the socket mid-upload and urllib reports a
+        # broken pipe instead of the 401 that caused it.
+        if isinstance(exc.reason, (BrokenPipeError, ConnectionResetError)):
+            raise Hi3DError(
+                "Hi3D GPU closed the connection during upload; this is a token "
+                f"rejection or a half-started instance, not a network fault: {exc}"
+            ) from exc
+        raise 
     rid = str(body.get("id") or "")
     if not rid:
         raise Hi3DError("Hi3D submit response had no job id")
@@ -143,6 +153,13 @@ def _existing(job_id: str):
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
+        if exc.code == 401:
+            # Fail here with the real cause: submitting anyway ends in a broken
+            # pipe because the server drops the connection mid-upload.
+            raise Hi3DError(
+                "Hi3D GPU rejected the API token (401); the host token and the "
+                "container's HI3D_API_TOKEN do not match"
+            ) from exc
         raise
 
 
@@ -179,6 +196,10 @@ def generate(image, job_dir, emit, job_id, settings=None):
     try:
         status = _existing(job_id) or {}
         state = str(status.get("status") or "").lower()
+    except Hi3DError:
+        # A rejected token is not something a submit can work around: fail with
+        # the 401 instead of sending a body the server will drop.
+        raise
     except Exception as exc:
         print(f"Could not read GPU job {job_id}: {exc}", file=sys.stderr, flush=True)
         status, state = {}, ""

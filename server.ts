@@ -856,18 +856,27 @@ const server = Bun.serve({
     try {
       if (path === "/healthz") return json({ ok: true, active: active?.id ?? null, queued: queue.length, vast: lastSweep.at ? lastSweep : null });
       if (path === "/api/vast") {
-        // One place to see what the GPU is doing and what it has cost so far.
-        const stateFile = process.env.HI3D_VAST_STATE_PATH || "/var/lib/modefy/hi3d-vast.json";
-        let state: Record<string, unknown> = {};
+        // The GPU manager owns the state now; ask it instead of reading a file
+        // another process may be writing.
+        const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--status"], {
+          cwd: ROOT,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [out] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        await proc.exited;
+        let status: Record<string, unknown> = {};
         try {
-          state = JSON.parse(readFileSync(stateFile, "utf8"));
+          status = JSON.parse(out);
         } catch {}
         return json({
-          configured: Boolean(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE),
+          configured: Boolean(status.vast_configured),
           active: active?.id ?? null,
           queued: queue.length,
-          leases: Object.keys((state.leases as Record<string, unknown>) || {}),
-          state,
+          gpu: status.gpu ?? null,
+          gpuLabel: status.gpu_label ?? null,
+          leases: status.leases ?? [],
+          state: status.state ?? {},
           sweep: lastSweep.at ? lastSweep : null,
         });
       }

@@ -13,9 +13,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from gpu_manager import (
+    VastState,
+    best_effort_serialized,
+    clear_state,
+    load_state,
+    save_state,
+    serialized,
+    state_path,
+)
 
 Emit = Callable[[str, str, Optional[str]], None]
 
@@ -146,11 +156,6 @@ def start_timeout_seconds() -> int:
     return max(60, _int_env("HI3D_VAST_START_TIMEOUT_S", 1800))
 
 
-def state_path() -> Path:
-    raw = _env("HI3D_VAST_STATE_PATH", "/var/lib/modefy/hi3d-vast.json")
-    return Path(raw)
-
-
 def configured() -> bool:
     return bool(static_url() or (vast_api_key() and vast_image()))
 
@@ -171,64 +176,6 @@ def tunnel_port() -> int:
 
 def ssh_key_path() -> str:
     return _env("HI3D_VAST_SSH_KEY", os.path.expanduser("~/.ssh/id_ed25519"))
-
-
-@dataclass
-class VastState:
-    instance_id: str | int | None = None
-    public_url: str | None = None
-    created_at: float | None = None
-    last_activity: float | None = None
-    in_use: bool = False
-    image: str | None = None
-    offer_id: str | int | None = None
-    last_error: str | None = None
-    # When the instance was stopped, so the disk can be reaped after
-    # HI3D_VAST_KEEP_STOPPED_S instead of holding storage for ever.
-    stopped_at: float | None = None
-    # The per-rental shared secret the GPU API expects. Recovered from the
-    # instance's own env when the state file was lost, so adoption still works.
-    api_token: str | None = None
-    # Only used in tunnel mode: the background ssh process and its local port.
-    tunnel_pid: int | None = None
-    tunnel_port: int | None = None
-    # job_id -> {pid, boot, at, beat}. A job holds a lease for as long as it is
-    # using the GPU, and sweep never stops an instance under a live lease. This
-    # is what ties a GPU to the Modefy job that paid for it.
-    leases: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-
-def _default_state() -> VastState:
-    return VastState()
-
-
-def load_state(path: Path | None = None) -> VastState:
-    p = path or state_path()
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return _default_state()
-    if not isinstance(raw, dict):
-        return _default_state()
-    state = _default_state()
-    for key in state.__dict__.keys():
-        if key in raw:
-            setattr(state, key, raw[key])
-    return state
-
-
-def save_state(state: VastState, path: Path | None = None) -> None:
-    p = path or state_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(asdict(state), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(p)
-
-
-def clear_state(path: Path | None = None) -> VastState:
-    state = _default_state()
-    save_state(state, path)
-    return state
 
 
 def _emit(emit: Emit | None, level: str, message: str, detail: str | None = None) -> None:
@@ -506,6 +453,34 @@ class VastRestClient:
         if new_state not in {"stopped", "running"}:
             raise ValueError(f"Unsupported Vast instance state: {new_state!r}")
         result = self._request("PUT", f"/instances/{id}/", json_data={"state": new_state})
+        return result if isinstance(result, dict) else {"result": result}
+
+    def update_instance_template(
+        self,
+        id: str | int | None = None,
+        image: str | None = None,
+        env: dict[str, str] | None = None,
+        onstart: str | None = None,
+        args: str | None = None,
+    ) -> dict[str, Any]:
+        """Rewrite a stopped contract's template so its next start uses these values.
+
+        The container reads HI3D_API_TOKEN from this env at start, which is the
+        only point where a stale token or a rebuilt image can be corrected
+        without destroying the instance and re-pulling the image.
+        """
+        if id is None:
+            raise ValueError("Vast instance id is required")
+        payload: dict[str, Any] = {"id": id}
+        if image:
+            payload["image"] = image
+        if env is not None:
+            payload["env"] = env
+        if onstart is not None:
+            payload["onstart"] = onstart
+        if args is not None:
+            payload["args"] = args
+        result = self._request("PUT", f"/instances/update_template/{id}/", json_data=payload)
         return result if isinstance(result, dict) else {"result": result}
 
 
@@ -843,6 +818,10 @@ def _instance_profile_matches(instance: dict[str, Any], choice: str | None = Non
     have = _image_ref(_instance_image(instance))
     if want[0] and want == have:
         return True
+    if want[0] and have[0]:
+        # Same profile, different configured image: a rebuilt tag must replace
+        # the instance, or the GPU keeps running the old code forever.
+        return False
     gpu = str(instance.get("gpu_name") or "").strip()
     if gpu:
         return _gpu_name_matches({"gpu_name": gpu}, choice)
@@ -917,6 +896,7 @@ def _record_instance(
     except (TypeError, ValueError):
         created = state.created_at or now
     paused = _instance_status(instance) in _PAUSED_STATUSES
+    same_instance = str(instance.get("id", instance.get("instance_id"))) == str(state.instance_id)
     adopted = VastState(
         instance_id=instance.get("id", instance.get("instance_id")),
         public_url=url,
@@ -930,7 +910,8 @@ def _record_instance(
         # keep-warm clock, or the disk would be held for another full TTL.
         stopped_at=now if paused else None,
         leases=dict(state.leases or {}),
-        api_token=_instance_env_token(instance) or state.api_token,
+        # A token belongs to one instance; never carry another contract's token.
+        api_token=_instance_env_token(instance) or (state.api_token if same_instance else None),
     )
     save_state(adopted)
     return adopted
@@ -950,16 +931,19 @@ def _vast_env(env: str, port: int, ssh_port: int = 2222, token: str = "", publis
     # mappings whose key is the docker "-p HOST:CONTAINER" string. Operator
     # HI3D_VAST_ENV still uses the docker CLI form ("-e K=V -p 80:80").
     result: dict[str, str] = {}
-    tokens = env.split()
+    parts = env.split()
     i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if token == "-p" and i + 1 < len(tokens):
-            result[f"-p {tokens[i + 1]}"] = "1"
+    while i < len(parts):
+        # Never name this loop variable ``token``: it used to shadow the API
+        # token parameter, so a non-empty HI3D_VAST_ENV shipped HI3D_API_TOKEN
+        # as its last word ("-e") and every job then got a 401.
+        part = parts[i]
+        if part == "-p" and i + 1 < len(parts):
+            result[f"-p {parts[i + 1]}"] = "1"
             i += 2
             continue
-        if token == "-e" and i + 1 < len(tokens):
-            key, _, value = tokens[i + 1].partition("=")
+        if part == "-e" and i + 1 < len(parts):
+            key, _, value = parts[i + 1].partition("=")
             if key:
                 result[key] = value
             i += 2
@@ -984,6 +968,94 @@ def _vast_env(env: str, port: int, ssh_port: int = 2222, token: str = "", publis
     # Reduce fragmentation during post-diffusion decode/export on GPU workers.
     result.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     return result
+
+
+def instance_template_env(token: str) -> dict[str, str]:
+    """The docker env a Modefy GPU container must start with, token included."""
+    return _vast_env(
+        _env("HI3D_VAST_ENV", ""),
+        _int_env("HI3D_VAST_PORT", 8080),
+        ssh_port=_int_env("HI3D_VAST_SSH_PORT", 2222),
+        token=token,
+        publish_api=not tunnel_enabled(),
+    )
+
+
+def _instance_onstart() -> str:
+    return _env("HI3D_VAST_ONSTART_CMD", "") or _default_onstart_cmd(_int_env("HI3D_VAST_SSH_PORT", 2222))
+
+
+def apply_instance_template(
+    client: Any,
+    instance_id: str | int,
+    token: str,
+    image: str | None = None,
+    emit: Emit | None = None,
+) -> None:
+    """Bind a stopped instance's next container start to ``token`` (and ``image``).
+
+    Vast rewrites the contract's template here, so the container comes up with
+    exactly the token Modefy will send. Doing this before the start is what keeps
+    a stop/start, a state wipe and a rebuilt image from desynchronising the two
+    sides.
+    """
+    _emit(emit, "step", "Applying the GPU API token before start", f"id={instance_id}")
+    client.update_instance_template(
+        id=instance_id,
+        image=image,
+        env=instance_template_env(token),
+        onstart=_instance_onstart(),
+    )
+
+
+def _align_instance(client: Any, state: VastState, inst: dict[str, Any], emit: Emit | None) -> VastState:
+    """Reconcile a tracked instance's token/image before it is started.
+
+    The tracked token is authoritative. If the container still carries another
+    one, or the configured image changed, the contract's template is rewritten
+    so the next start agrees with Modefy. A failed token rewrite falls back to
+    the container's own token (the only one that can authenticate), but a failed
+    image switch is raised: starting the old image would silently run stale code.
+    """
+    instance_id = inst.get("id", inst.get("instance_id")) or state.instance_id
+    env_token = _instance_env_token(inst)
+    token = state.api_token or env_token or secrets.token_urlsafe(32)
+    want_image = vast_image()
+    have_image = _instance_image(inst)
+    image_changed = bool(
+        want_image and have_image and _image_ref(want_image) != _image_ref(have_image)
+    )
+    token_changed = token != env_token
+    if not image_changed and not token_changed:
+        if state.api_token != token:
+            state.api_token = token
+            save_state(state)
+        return state
+    try:
+        apply_instance_template(
+            client,
+            instance_id,
+            token,
+            image=want_image if image_changed else None,
+            emit=emit,
+        )
+    except Exception as exc:
+        if image_changed:
+            raise RuntimeError(
+                f"Could not switch Vast instance {instance_id} to {want_image}: {exc}"
+            ) from exc
+        if env_token:
+            _emit(emit, "warn", "Could not re-apply the API token; using the container's", str(exc))
+            token = env_token
+        else:
+            raise RuntimeError(
+                f"Vast instance {instance_id} has no API token and could not be given one: {exc}"
+            ) from exc
+    state.api_token = token
+    if want_image:
+        state.image = want_image
+    save_state(state)
+    return state
 
 
 def _default_onstart_cmd(ssh_port: int) -> str:
@@ -1081,6 +1153,7 @@ def _wait_for_url(client: Any, state: VastState, emit: Emit | None, timeout_s: i
     raise RuntimeError("Timed out waiting for Vast.ai Hi3D instance to become reachable")
 
 
+@serialized
 def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
     if timeout_s is None:
         timeout_s = start_timeout_seconds()
@@ -1118,6 +1191,18 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             (row for row in rows or [] if str(row.get("id", row.get("instance_id"))) == str(stale_id)),
             None,
         )
+        if inst is not None:
+            # A running container's env is the only token that can authenticate,
+            # so follow it. A stopped one is aligned to the tracked token by
+            # start_current before it is woken.
+            env_token = _instance_env_token(inst)
+            if (
+                env_token
+                and _instance_status(inst) not in _PAUSED_STATUSES
+                and env_token != state.api_token
+            ):
+                state.api_token = env_token
+                save_state(state)
         if inst is None:
             # The instance is gone but our state file still names it. Rent a fresh
             # one instead of reusing a URL that will never answer again.
@@ -1210,7 +1295,10 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
             )
         for other in others:
             other_id = other.get("id", other.get("instance_id"))
-            _emit(emit, "step", "Destroying the Vast Hi3D instance for the other GPU", str(other_id))
+            if _gpu_name_matches(other, choice):
+                _emit(emit, "step", "Replacing the Vast Hi3D instance for the new image", str(other_id))
+            else:
+                _emit(emit, "step", "Destroying the Vast Hi3D instance for the other GPU", str(other_id))
             try:
                 client.destroy_instance(id=other_id)
             except Exception as exc:
@@ -1223,6 +1311,20 @@ def ensure_ready(emit: Emit | None = None, timeout_s: int | None = None) -> str:
         url = _instance_public_url(candidate)
         adopted = _record_instance(state, candidate, url, now)
         _emit(emit, "step", "Reusing a running Vast Hi3D instance", f"id={candidate_id} url={url or 'pending'}")
+        if _instance_status(candidate) in _PAUSED_STATUSES:
+            # A stopped contract keeps its disk and image, so starting it skips
+            # the pull even when the state file no longer tracked it.
+            _emit(emit, "step", "Waking the stopped Vast Hi3D instance", str(candidate_id))
+            try:
+                return start_current(emit, timeout_s)
+            except Exception as exc:
+                _emit(emit, "warn", "Stopped instance would not restart; replacing it", str(exc))
+                try:
+                    destroy_current(emit)
+                except Exception as destroy_exc:
+                    _emit(emit, "warn", "Could not destroy the stuck instance", str(destroy_exc))
+                    clear_state()
+                continue
         if url and _http_reachable(url):
             return url
         try:
@@ -1313,6 +1415,7 @@ def live_leases(state: VastState | None = None, now: float | None = None) -> dic
     return live
 
 
+@serialized
 def lease_acquire(job_id: str) -> VastState:
     """Tie the GPU to this job id until the job releases it or its pid dies."""
     state = load_state()
@@ -1326,6 +1429,7 @@ def lease_acquire(job_id: str) -> VastState:
     return state
 
 
+@serialized
 def lease_heartbeat(job_id: str) -> VastState:
     state = load_state()
     now = time.time()
@@ -1339,6 +1443,7 @@ def lease_heartbeat(job_id: str) -> VastState:
     return state
 
 
+@serialized
 def lease_release(job_id: str) -> VastState:
     state = load_state()
     leases = dict(state.leases or {})
@@ -1351,6 +1456,7 @@ def lease_release(job_id: str) -> VastState:
     return state
 
 
+@serialized
 def mark_active() -> VastState:
     state = load_state()
     state.in_use = True
@@ -1359,6 +1465,7 @@ def mark_active() -> VastState:
     return state
 
 
+@serialized
 def mark_idle() -> VastState:
     state = load_state()
     state.in_use = False
@@ -1367,6 +1474,7 @@ def mark_idle() -> VastState:
     return state
 
 
+@serialized
 def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str:
     """Start the tracked stopped instance and return its new public URL."""
     if timeout_s is None:
@@ -1375,6 +1483,11 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
     if state.instance_id is None:
         raise RuntimeError("No Vast instance is tracked")
     client = _vast_client()
+    inst = _find_instance(client, state.instance_id)
+    if inst is not None:
+        # Rewrite the stopped contract's template so this start uses the tracked
+        # token (and the configured image) instead of whatever it was last run with.
+        state = _align_instance(client, state, inst, emit)
     # The forward dies with the container, and Vast may hand out a new SSH port.
     _stop_tunnel(state)
     # Ports are re-assigned by Vast on every start, so the old URL must never be
@@ -1394,6 +1507,7 @@ def start_current(emit: Emit | None = None, timeout_s: int | None = None) -> str
     return url
 
 
+@serialized
 def stop_current(emit: Emit | None = None) -> VastState:
     """Stop the tracked instance: the GPU charge ends, the disk survives."""
     state = load_state()
@@ -1422,6 +1536,7 @@ def stop_current(emit: Emit | None = None) -> VastState:
     return state
 
 
+@serialized
 def destroy_current(emit: Emit | None = None) -> VastState:
     state = load_state()
     if state.instance_id is None:
@@ -1445,6 +1560,7 @@ def destroy_current(emit: Emit | None = None) -> VastState:
     return clear_state()
 
 
+@best_effort_serialized
 def sweep(emit: Emit | None = None, queue_empty: bool = True) -> dict[str, Any]:
     """Stop, destroy or adopt Modefy instances without ever losing one.
 

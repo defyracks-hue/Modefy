@@ -20,9 +20,21 @@ class FakeVast:
         self.created = []
         self.destroyed = []
         self.state_changes = []
+        self.template_updates = []
         self.searches = []
         self._next_id = 100
         self.offers = [{"id": 55, "gpu_name": "GB10", "dph_total": 0.31}]
+
+    def update_instance_template(self, id=None, image=None, env=None, onstart=None, args=None):
+        self.template_updates.append({"id": id, "image": image, "env": env})
+        for inst in self.instances:
+            if str(inst.get("id")) != str(id):
+                continue
+            if image:
+                inst["image_uuid"] = image
+            if env is not None:
+                inst["extra_env"] = [[key, value] for key, value in env.items()]
+        return {"success": True}
 
     def set_instance_state(self, id=None, new_state="stopped"):
         self.state_changes.append((id, new_state))
@@ -283,6 +295,13 @@ def test_vast_env_parses_operator_docker_form():
     assert env["-p 8080:8080"] == "1"
     assert env["-p 2222:2222"] == "1"
     assert env["-p 22:22"] == "1"
+
+
+def test_vast_env_keeps_the_token_next_to_operator_env():
+    """The parse loop used to shadow the token, shipping the env's last word."""
+    env = vast_hi3d._vast_env("-e FOO=bar -p 9000:9000", 8080, token="s3cret")
+
+    assert env["HI3D_API_TOKEN"] == "s3cret"
 
 
 def test_vast_env_allows_custom_ssh_port():
@@ -838,14 +857,17 @@ def test_ensure_ready_rents_when_no_modefy_instance_exists(monkeypatch):
     assert vast_hi3d.load_state().instance_id == 100
 
 
-def test_ensure_ready_ignores_finished_instances(monkeypatch):
+def test_ensure_ready_restarts_an_exited_instance_instead_of_renting(monkeypatch):
     fake = FakeVast()
     _enable_vast(monkeypatch, fake)
     monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
     fake.instances.append({"id": 8, "actual_status": "exited", "label": "modefy-hi3d"})
 
-    assert vast_hi3d.ensure_ready() == "http://203.0.113.10:18080"
-    assert len(fake.created) == 1
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert url == "http://203.0.113.10:19090"
+    assert fake.state_changes == [(8, "running")]
+    assert fake.created == []
 
 
 def test_ensure_ready_refuses_to_rent_when_the_listing_fails(monkeypatch):
@@ -1073,6 +1095,20 @@ def test_ensure_ready_switches_profiles_by_replacing_the_other_instance(monkeypa
     assert url.startswith("http://")
 
 
+def test_ensure_ready_starts_an_untracked_stopped_instance(monkeypatch):
+    """A wiped state file must not turn a stopped contract into a second rental."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({"id": 42, "actual_status": "stopped", "label": "modefy-hi3d"})
+
+    url = vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert fake.state_changes == [(42, "running")]
+    assert fake.created == []
+    assert url == "http://203.0.113.10:19090"
+
+
 def test_create_instance_passes_a_bearer_token_and_publishes_the_api(monkeypatch):
     """The published API port is only safe because the server now requires a token."""
     fake = FakeVast()
@@ -1117,3 +1153,133 @@ def test_adoption_recovers_the_token_from_the_instance_env(monkeypatch):
 
     assert fake.created == []
     assert vast_hi3d.load_state().api_token == "recovered-secret"
+
+
+def test_vast_env_keeps_the_generated_token_with_operator_env():
+    """The token must not be replaced by the last word of HI3D_VAST_ENV."""
+    env = vast_hi3d._vast_env("-e HI3D_SEQUENTIAL_CPU_OFFLOAD=0", 8080, token="real-token")
+
+    assert env["HI3D_API_TOKEN"] == "real-token"
+    assert env["HI3D_SEQUENTIAL_CPU_OFFLOAD"] == "0"
+    assert env["-p 8080:8080"] == "1"
+
+
+def test_start_current_writes_the_tracked_token_before_start(monkeypatch):
+    """A stop/start must use the token Modefy holds, not one left in the container."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 42,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "image_uuid": "repo/hi3d:latest",
+        "extra_env": [["HI3D_API_TOKEN", "stale-container-token"]],
+    })
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(
+            instance_id=42,
+            created_at=time.time(),
+            last_activity=time.time(),
+            api_token="tracked-token",
+        )
+    )
+
+    vast_hi3d.start_current(timeout_s=5)
+
+    assert fake.template_updates[0]["id"] == 42
+    assert fake.template_updates[0]["env"]["HI3D_API_TOKEN"] == "tracked-token"
+    assert fake.state_changes == [(42, "running")]
+    assert vast_hi3d.load_state().api_token == "tracked-token"
+
+
+def test_start_current_repairs_a_mangled_container_token(monkeypatch):
+    """The -e token bug: the start must overwrite it with the tracked token."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 43,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "image_uuid": "repo/hi3d:latest",
+        "extra_env": [["HI3D_API_TOKEN", "-e"], ["-p 8080:8080", "1"]],
+    })
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(
+            instance_id=43,
+            created_at=time.time(),
+            last_activity=time.time(),
+            api_token="c6gRJsTeC0c_z-Cx69tQmSEiJxuVSnQg4px4GnJv9GQ",
+        )
+    )
+
+    vast_hi3d.start_current(timeout_s=5)
+
+    env = fake.template_updates[0]["env"]
+    assert env["HI3D_API_TOKEN"] == "c6gRJsTeC0c_z-Cx69tQmSEiJxuVSnQg4px4GnJv9GQ"
+    assert env["HI3D_API_TOKEN"] != "-e"
+
+
+def test_destroy_current_clears_the_instances_token(monkeypatch):
+    """A token belongs to one contract; destroying it must forget the token."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    fake.instances.append({"id": 44, "actual_status": "stopped"})
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(instance_id=44, created_at=time.time(), last_activity=time.time(), api_token="secret")
+    )
+
+    vast_hi3d.destroy_current()
+
+    saved = vast_hi3d.load_state()
+    assert saved.instance_id is None
+    assert saved.api_token is None
+
+
+def test_a_new_image_replaces_the_stopped_instance_with_a_fresh_token(monkeypatch):
+    """Changing the configured image must start the new image with a stored token."""
+    fake = FakeVast()
+    _enable_vast(monkeypatch, fake)
+    monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url, timeout_s=5.0: True)
+    fake.instances.append({
+        "id": 45,
+        "actual_status": "stopped",
+        "label": "modefy-hi3d",
+        "image_uuid": "repo/hi3d:old",
+        "extra_env": [["HI3D_API_TOKEN", "old-token"]],
+    })
+    vast_hi3d.save_state(
+        vast_hi3d.VastState(
+            instance_id=45,
+            created_at=time.time(),
+            last_activity=time.time(),
+            api_token="old-token",
+            image="repo/hi3d:old",
+        )
+    )
+
+    vast_hi3d.ensure_ready(timeout_s=5)
+
+    assert fake.destroyed == [45]
+    assert len(fake.created) == 1
+    new_token = fake.created[0]["env"]["HI3D_API_TOKEN"]
+    assert new_token and new_token != "old-token"
+    saved = vast_hi3d.load_state()
+    assert saved.api_token == new_token
+    assert saved.image == "repo/hi3d:latest"
+
+
+def test_adoption_does_not_carry_the_previous_instances_token():
+    """Adopting a different contract must not authenticate it with an old token."""
+    state = vast_hi3d.VastState(instance_id=1, api_token="previous-token")
+
+    adopted = vast_hi3d._record_instance(
+        state,
+        {"id": 2, "actual_status": "running", "image_uuid": "repo/hi3d:latest"},
+        "http://203.0.113.9:1",
+        time.time(),
+    )
+
+    assert adopted.instance_id == 2
+    assert adopted.api_token is None
