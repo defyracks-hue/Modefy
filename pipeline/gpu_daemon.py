@@ -132,7 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=int(os.environ.get("HI3D_GPU_DAEMON_PORT", "7691")))
     args = parser.parse_args(argv)
 
-    pool = GpuPool()
+    pool = GpuPool(
+        emit=lambda level, message, detail=None: print(
+            f"[gpu-pool] {level}: {message}" + (f" ({detail})" if detail else ""), flush=True
+        )
+    )
     server = make_server(pool, args.host, args.port)
     stop = threading.Event()
     threading.Thread(target=pool.serve_forever, args=(stop,), daemon=True, name="gpu-scheduler").start()

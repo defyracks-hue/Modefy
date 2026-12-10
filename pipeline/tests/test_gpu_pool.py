@@ -281,3 +281,27 @@ def test_pool_start_and_stop_record_actions_newest_first(pool_env):
     template = next(row for row in rows if row["action"] == "template")
     assert template["instance_id"] == "gb10-stopped"
     assert template["managed"] == 1
+
+
+def test_vast_api_key_falls_back_to_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv("VAST_API_KEY", raising=False)
+    monkeypatch.setenv("MODEFY_DATA", str(tmp_path))
+    (tmp_path / "settings.json").write_text('{"VAST_API_KEY": "settings-key"}', encoding="utf-8")
+
+    assert vast_hi3d.vast_api_key() == "settings-key"
+
+
+def test_start_worker_failure_marks_instance_error(pool_env):
+    pool, fake, manager = pool_env
+    _seed_instance(manager, "gb10-broken", "gb10", "stopped", dph=0.31, stopped_at=time.time())
+
+    def broken_client():
+        raise RuntimeError("VAST_API_KEY is not set")
+
+    pool._client_factory = broken_client
+    pool._start_worker("gb10-broken")
+
+    inst = pool.instance("gb10-broken")
+    assert inst is not None
+    assert inst.status == "error"
+    assert "VAST_API_KEY is not set" in (inst.last_error or "")

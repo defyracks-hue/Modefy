@@ -52,7 +52,18 @@ def static_url() -> str:
 
 
 def vast_api_key() -> str:
-    return _env("VAST_API_KEY", "")
+    key = _env("VAST_API_KEY", "").strip()
+    if key:
+        return key
+    # The server keeps the key in its settings store (MODEFY_DATA/settings.json)
+    # and exports it only into its own process; the daemon runs separately.
+    data_dir = _env("MODEFY_DATA", "/var/lib/modefy")
+    try:
+        with open(os.path.join(data_dir, "settings.json"), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("VAST_API_KEY") or "").strip() if isinstance(data, dict) else ""
 
 
 GPU_CHOICES = ("gb10", "5090d")

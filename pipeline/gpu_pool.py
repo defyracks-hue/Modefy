@@ -507,9 +507,9 @@ class GpuPool:
         raise RuntimeError(f"Timed out waiting for Vast instance {instance_id}")
 
     def _start_worker(self, instance_id: str) -> None:
-        client = self._client()
-        settings = self.settings()
         try:
+            client = self._client()
+            settings = self.settings()
             inst = self.instance(instance_id)
             row = vast._find_instance(client, instance_id)
             token = (inst.api_token if inst else None) or None
@@ -582,11 +582,11 @@ class GpuPool:
                 self._cv.notify_all()
 
     def _rent_worker(self, gpu: str) -> None:
-        client = self._client()
-        settings = self.settings()
         placeholder = f"pending-{uuid.uuid4().hex[:10]}"
         instance_id: str | None = None
         try:
+            client = self._client()
+            settings = self.settings()
             offer = vast._select_offer(client, None, gpu)
             offer_id = offer.get("id", offer.get("offer_id"))
             dph = vast._offer_dph_total(offer)
@@ -659,8 +659,8 @@ class GpuPool:
             self._log("warn", f"GPU rental for {vast.gpu_label(gpu)} failed", str(exc))
 
     def _stop_worker(self, instance_id: str) -> None:
-        client = self._client()
         try:
+            client = self._client()
             with self._cv:
                 with self.manager.connection(write=True) as conn:
                     conn.execute("UPDATE gpu_instances SET status='stopping' WHERE instance_id=?", (instance_id,))
@@ -681,13 +681,13 @@ class GpuPool:
                 self._cv.notify_all()
 
     def _destroy_worker(self, instance_id: str) -> None:
-        client = self._client()
         with self._cv:
             busy = instance_id in {str(a.instance_id) for a in self.assignments("active") if a.instance_id}
             if busy:
                 return
         already_gone = False
         try:
+            client = self._client()
             client.destroy_instance(id=instance_id)
         except Exception as exc:
             if "no_such_instance" not in str(exc) and "not found" not in str(exc).lower():
