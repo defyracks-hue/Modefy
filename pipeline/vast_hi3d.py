@@ -566,6 +566,30 @@ def _fast_enough_offers(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return offers
 
 
+def _has_disk(offer: dict[str, Any], need_gb: float) -> bool:
+    """Can this offer allocate the disk the image needs?
+
+    The sm120 image is 16.9 GB compressed with one 13 GB layer, and docker needs
+    room to unpack it. Vast advertises the largest disk an offer can allocate in
+    ``disk_space``; renting a ~40 GB host for an 80 GB request silently clamps the
+    contract, the pull never produces a container (docker then answers
+    "No such container") and the instance sits in 'loading' until the timeout.
+    """
+    value = offer.get("disk_space")
+    if value is None:
+        return True
+    try:
+        return float(value) >= float(need_gb) - 1e-6
+    except (TypeError, ValueError):
+        return False
+
+
+def _roomy_enough_offers(offers: list[dict[str, Any]], need_gb: float) -> list[dict[str, Any]]:
+    if not any(o.get("disk_space") is not None for o in offers):
+        return offers
+    return [o for o in offers if _has_disk(o, need_gb)]
+
+
 def _select_offer(client: Any, emit: Emit | None = None, choice: str | None = None) -> dict[str, Any]:
     choice = choice or gpu_choice()
     market = gpu_market_name(choice)
@@ -589,10 +613,18 @@ def _select_offer(client: Any, emit: Emit | None = None, choice: str | None = No
     base["num_gpus"] = {"eq": 1}
     base["order"] = [["dph_total", "asc"]]
     base["type"] = "on-demand"
+    disk_gb = float(_int_env("HI3D_VAST_DISK_GB", 80))
+    base["disk_space"] = {"gte": disk_gb}
     offers = _gpu_offers(client, base, choice)
     if not offers:
         raise RuntimeError(f"No Vast.ai {label} offers matched the required constraints")
-    selected = min(_fast_enough_offers(offers), key=_offer_dph_total)
+    roomy = _roomy_enough_offers(offers, disk_gb)
+    if not roomy:
+        raise RuntimeError(
+            f"No Vast.ai {label} offers with at least {disk_gb:g} GB of disk; "
+            "the 16.9 GB image cannot be pulled without it"
+        )
+    selected = min(_fast_enough_offers(roomy), key=_offer_dph_total)
     if selected.get("id", selected.get("offer_id")) is None:
         raise RuntimeError(f"Vast.ai {label} offer missing id")
     return selected

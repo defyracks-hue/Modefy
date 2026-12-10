@@ -104,7 +104,10 @@ def test_configured_with_vast_env(monkeypatch):
     assert vast_hi3d.configured() is True
 
 
-def test_sweep_no_instance():
+def test_sweep_no_instance(monkeypatch):
+    # Keep the test hermetic: a real VAST_API_KEY (env or settings.json fallback)
+    # would make sweep() adopt live instances instead of answering no-instance.
+    monkeypatch.setattr(vast_hi3d, "vast_api_key", lambda: "")
     result = vast_hi3d.sweep()
     assert result["action"] == "none"
     assert result["reason"] == "no-instance"
@@ -540,6 +543,35 @@ def test_bandwidth_floor_can_be_disabled(monkeypatch):
 def test_offer_without_bandwidth_field_counts_as_slow():
     assert vast_hi3d._has_bandwidth({"gpu_name": "GB10"}) is False
     assert vast_hi3d._has_bandwidth({"inet_down": 2000}) is True
+
+
+def test_offer_without_disk_field_counts_as_roomy():
+    assert vast_hi3d._has_disk({"gpu_name": "RTX 5090"}, 80) is True
+    assert vast_hi3d._has_disk({"disk_space": 40.9}, 80) is False
+    assert vast_hi3d._has_disk({"disk_space": 251.0}, 80) is True
+
+
+def test_search_offers_skips_hosts_that_cannot_hold_the_image(monkeypatch):
+    """A 40 GB host is cheapest but cannot pull the 16.9 GB image (13 GB layer)."""
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "RTX 5090", "dph_total": 0.46, "inet_down": 5000, "disk_space": 40.9},
+        {"id": 2, "gpu_name": "RTX 5090", "dph_total": 0.49, "inet_down": 5000, "disk_space": 251.0},
+    ]
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    assert vast_hi3d._search_offer(fake, emit=None) == 2
+    assert fake.searches[0]["disk_space"] == {"gte": 80}
+
+
+def test_search_offers_fails_when_every_host_has_too_little_disk(monkeypatch):
+    fake = FakeVast()
+    fake.offers = [
+        {"id": 1, "gpu_name": "RTX 5090", "dph_total": 0.46, "inet_down": 5000, "disk_space": 40.9},
+        {"id": 3, "gpu_name": "RTX 5090", "dph_total": 0.47, "inet_down": 5000, "disk_space": 48.1},
+    ]
+    monkeypatch.setenv("HI3D_VAST_GPU", "5090d")
+    with pytest.raises(RuntimeError, match="at least 80 GB of disk"):
+        vast_hi3d._search_offer(fake, emit=None)
 
 
 def test_ensure_ready_reuses_reachable_instance(monkeypatch):
