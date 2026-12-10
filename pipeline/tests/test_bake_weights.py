@@ -62,6 +62,22 @@ def test_group_runs_merge_into_one_manifest(bake, monkeypatch, tmp_path):
         assert repo in manifest
 
 
+def test_progress_prints_every_twenty_percent(bake, monkeypatch, capsys):
+    monkeypatch.setenv("BAKE_PROGRESS", "1")
+    progress = bake._Progress(100)
+    for count in (19, 2, 20, 40, 19):
+        progress.add(count)
+    out = capsys.readouterr().out
+    for pct in (20, 40, 60, 80, 100):
+        assert f"weights {pct}%" in out
+
+
+def test_progress_is_silent_without_the_flag(bake, monkeypatch, capsys):
+    monkeypatch.delenv("BAKE_PROGRESS", raising=False)
+    bake._Progress(100).add(100)
+    assert capsys.readouterr().out == ""
+
+
 def test_download_creates_a_missing_manifest_directory(bake, monkeypatch, tmp_path):
     monkeypatch.setattr(bake, "_bake_sparc3d", _fake_sparc)
     root = tmp_path / "missing" / "hy3dgen"

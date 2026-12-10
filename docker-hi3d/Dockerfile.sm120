@@ -39,12 +39,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_COARSE_SUBFOLDER=hunyuan3d-dit-v2-mini-turbo \
     HI3D_DEVICE=cuda \
     HI3D_REMOVE_BACKGROUND=1 \
-    HY3DGEN_MODELS=/root/.cache/hy3dgen \
-    U2NET_HOME=/opt/u2net-models \
+    HI3D_WEIGHTS_DIR=/data/hi3d-jobs/weights \
+    HY3DGEN_MODELS=/data/hi3d-jobs/weights/hy3dgen \
+    U2NET_HOME=/data/hi3d-jobs/weights/u2net \
     TRITON_CACHE_DIR=/data/hi3d-jobs/triton-cache \
-    HI3D_MODEL=/opt/hi3d-models/Hi3Dv1.0 \
-    HI3D_DINO_MODEL=/root/.cache/hy3dgen/local/facebook/dinov2-large \
-    HI3D_CLIP_MODEL=/root/.cache/hy3dgen/local/openai/clip-vit-large-patch14
+    HI3D_MODEL=/data/hi3d-jobs/weights/hi3d \
+    HI3D_DINO_MODEL=/data/hi3d-jobs/weights/hy3dgen/local/facebook/dinov2-large \
+    HI3D_CLIP_MODEL=/data/hi3d-jobs/weights/hy3dgen/local/openai/clip-vit-large-patch14 \
+    BAKE_SPARC3D_DIR=/data/hi3d-jobs/weights/hi3d \
+    BAKE_ROOT=/data/hi3d-jobs/weights/hy3dgen \
+    BAKE_PROGRESS=1
 
 # GL/X libs for pymeshlab's Qt plugins (its wheel bundles Qt and the mesh
 # libraries but not harfbuzz/freetype/fontconfig/OpenGL, so the meshing and io
@@ -108,20 +112,11 @@ RUN pip install \
         pyyaml==6.0.2 \
         fast-simplification==0.2.0
 
-# Every model the server loads is baked here so a rented instance is not idle
-# downloading ~15 GB on its first job: SPARC3D refinement, the coarse DiT, the
-# DINOv2/CLIP conditioners and rembg's u2net. The ENV above points the server at
-# the baked local paths.
+# Weights are not baked into this image. The 13 GB of weights used to live in a
+# single layer that Vast hosts could not finish pulling; they now download into
+# /data/hi3d-jobs/weights on the first job (server.py runs bake_weights.py and
+# logs a [bake] weights NN% line every 20%). The script is copied for that run.
 COPY bake_weights.py /app/bake_weights.py
-# One layer per group. The weights total ~13 GB; as a single layer every Vast
-# pull attempt died on that one blob (docker restarts a failed layer from zero,
-# so the container was never created). Each layer here is <= ~4 GB.
-RUN python3 /app/bake_weights.py --group sparc3d-vae
-RUN python3 /app/bake_weights.py --group sparc3d-512
-RUN python3 /app/bake_weights.py --group sparc3d-1024
-RUN python3 /app/bake_weights.py --group coarse
-RUN python3 /app/bake_weights.py --group encoders
-RUN python3 /app/bake_weights.py --group u2net
 
 WORKDIR /app
 COPY server.py /app/server.py
@@ -135,7 +130,7 @@ RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh
 # Fail the build (before the push) if the x86_64 Blackwell stack is incomplete or
 # the compatibility layers drift.  The checks are CPU-only; GPU kernels are
 # exercised by the first real job.
-RUN python3 /app/arm64_smoke_test.py && python3 /app/bake_weights.py --verify
+RUN python3 /app/arm64_smoke_test.py
 
 EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]

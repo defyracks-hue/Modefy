@@ -7,6 +7,8 @@ import os
 import queue
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -31,6 +33,8 @@ PORT = int(os.environ.get("HI3D_PORT", "8080"))
 MODEL_ID = os.environ.get("HI3D_MODEL", "hi3d-official/Hi3Dv1.0")
 DINO_MODEL_ID = os.environ.get("HI3D_DINO_MODEL", "")
 CLIP_MODEL_ID = os.environ.get("HI3D_CLIP_MODEL", "")
+_BAKE_ROOT = os.environ.get("BAKE_ROOT")
+WEIGHTS_MANIFEST = Path(_BAKE_ROOT) / "bake-manifest.json" if _BAKE_ROOT else None
 COARSE_MODEL = os.environ.get("HI3D_COARSE_MODEL", "tencent/Hunyuan3D-2mini")
 COARSE_SUBFOLDER = os.environ.get("HI3D_COARSE_SUBFOLDER", "hunyuan3d-dit-v2-mini-turbo")
 DEVICE = os.environ.get("HI3D_DEVICE", "cuda")
@@ -108,7 +112,7 @@ def _data_usage_bytes() -> int:
     except OSError:
         return 0
     for path in entries:
-        if path.name == "triton-cache":
+        if path.name in {"triton-cache", "weights"}:
             continue
         try:
             for root, _dirs, files in os.walk(path):
@@ -144,7 +148,7 @@ def _prune_jobs(keep: int | None = None, ttl_hours: float | None = None) -> list
     with _jobs_lock:
         active = {job.id for job in _jobs.values() if job.status in {"queued", "running"}}
     try:
-        entries = [p for p in DATA_DIR.iterdir() if p.is_dir() and p.name not in active and p.name != "triton-cache"]
+        entries = [p for p in DATA_DIR.iterdir() if p.is_dir() and p.name not in active and p.name not in {"triton-cache", "weights"}]
     except OSError:
         return []
     entries.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
@@ -349,6 +353,45 @@ def _job_log(job_id: str, message: str) -> None:
             handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {message}\n")
     except OSError:
         pass
+
+
+_weights_lock = threading.Lock()
+
+
+def _ensure_weights(job_id: str) -> None:
+    """Fetch the model weights on the first job of a fresh instance.
+
+    The image no longer bakes them, so this keeps the image small enough to pull
+    reliably and still pays the 13 GB once per instance, into the persistent
+    data volume. bake_weights.py prints a ``[bake] weights NN%`` line every 20%.
+    """
+    if WEIGHTS_MANIFEST is None or WEIGHTS_MANIFEST.is_file():
+        return
+    with _weights_lock:
+        if WEIGHTS_MANIFEST.is_file():
+            return
+        _log(f"weights: downloading models to {WEIGHTS_MANIFEST.parent}")
+        _job_log(job_id, "weights: downloading model weights (first job on this instance)")
+        process = subprocess.Popen(
+            [sys.executable, "/app/bake_weights.py"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env={**os.environ, "BAKE_PROGRESS": "1"},
+        )
+        assert process.stdout is not None
+        for line in process.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            _log(line)
+            if line.startswith("[bake]"):
+                _job_log(job_id, line)
+        code = process.wait()
+        if code != 0:
+            raise RuntimeError(f"weight download failed (exit {code})")
+        _job_log(job_id, "weights: ready")
 
 
 def _public_base(handler: BaseHTTPRequestHandler) -> str:
@@ -596,6 +639,7 @@ def _process_job(job_id: str) -> None:
         from PIL import Image
 
         _set_job(job_id, status="running", progress=5, error=None)
+        _ensure_weights(job_id)
         image = Image.open(job.input_path).convert("RGBA")
         if job.remove_bg:
             from sparc3d.utils.image import remove_background

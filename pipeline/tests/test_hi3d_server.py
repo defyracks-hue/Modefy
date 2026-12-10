@@ -373,3 +373,60 @@ def test_cancelled_before_start_never_touches_the_gpu(tmp_path, monkeypatch):
     server._process_job("cancelled01")
     assert server._get_job("cancelled01").status == "cancelled"
     assert "cancelled before start" in (job_dir / "job.log").read_text()
+
+
+def test_ensure_weights_runs_the_bake_and_logs_progress(tmp_path, monkeypatch):
+    manifest = tmp_path / "weights" / "bake-manifest.json"
+    monkeypatch.setattr(server, "WEIGHTS_MANIFEST", manifest)
+    job_dir = server._job_dir("weights01")
+    job_dir.mkdir(parents=True, exist_ok=True)
+    calls = []
+
+    class FakeProcess:
+        stdout = iter(["[bake] weights 20% (2.6 / 13.0 GB)\n", "fetching model\n"])
+
+        def wait(self):
+            return 0
+
+    def fake_popen(args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    server._ensure_weights("weights01")
+
+    assert calls and calls[0][0][-1] == "/app/bake_weights.py"
+    assert calls[0][1]["env"]["BAKE_PROGRESS"] == "1"
+    log = (job_dir / "job.log").read_text()
+    assert "weights 20%" in log
+    assert "fetching model" not in log
+
+
+def test_ensure_weights_skips_when_the_manifest_exists(tmp_path, monkeypatch):
+    manifest = tmp_path / "weights" / "bake-manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    monkeypatch.setattr(server, "WEIGHTS_MANIFEST", manifest)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("weights are present; nothing to download")
+
+    monkeypatch.setattr(server.subprocess, "Popen", boom)
+    server._ensure_weights("present01")
+
+
+def test_ensure_weights_fails_the_job_when_the_bake_exits_nonzero(tmp_path, monkeypatch):
+    manifest = tmp_path / "weights" / "bake-manifest.json"
+    monkeypatch.setattr(server, "WEIGHTS_MANIFEST", manifest)
+    job_dir = server._job_dir("weights02")
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    class FakeProcess:
+        stdout = iter(["[bake] weights 20% (2.6 / 13.0 GB)\n"])
+
+        def wait(self):
+            return 3
+
+    monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    with pytest.raises(RuntimeError, match="weight download failed"):
+        server._ensure_weights("weights02")

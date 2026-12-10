@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Bake every model the Hi3D container loads at runtime into the image.
+"""Fetch every model the Hi3D container loads at runtime.
 
-Without this the first job on a freshly rented GPU instance spends several
-minutes downloading ~13 GB with the GPU idle. Four separate sources are fetched
-by three different libraries:
+At build time the Dockerfiles call this to bake the weights into the image; in
+the sm120 image it runs on the instance instead, from the first job, so the
+13 GB of weights live on the persistent data volume rather than in a layer that
+Vast hosts struggled to pull. Four separate sources are fetched by three
+different libraries:
 
 * ``hi3d-official/Hi3Dv1.0`` - SPARC3D refinement, via ``sparc3d``'s loader,
   which accepts a local directory and rejects any symlink it did not expect.
@@ -19,12 +21,17 @@ Files are streamed straight to their destination and checked against the sha256
 Hugging Face publishes, never through ``hf_hub_download``: its ``local_dir``
 mode writes a symlink into ``~/.cache/huggingface/hub``, and that directory is
 a VOLUME in the Dockerfiles, so a mounted volume would hide the blobs and leave
-a dangling link. The commit and digests are recorded in ``bake-manifest.json``
-so ``--verify`` runs with no network access.
+a dangling link. A failed transfer resumes from the ``.partial`` file. The
+commit and digests are recorded in ``bake-manifest.json`` so ``--verify`` runs
+with no network access.
+
+With ``BAKE_PROGRESS=1`` a ``[bake] weights NN%`` line is printed every 20% of
+the planned bytes, which is what the instance log and job log show while the
+first job waits for the weights.
 
 Usage::
 
-    python3 bake_weights.py                 # download and verify (build time)
+    python3 bake_weights.py                 # download and verify
     python3 bake_weights.py --group coarse  # bake one group into its own layer
     python3 bake_weights.py --verify       # verify an existing bake only
 """
@@ -34,8 +41,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -115,13 +122,36 @@ def _release(repo_id: str) -> tuple[dict[str, tuple[int, str | None]], str]:
     return published, info.sha
 
 
-def _fetch(url: str, target: Path, size: int | None = None) -> None:
+def _fetch(url: str, target: Path, size: int | None = None, attempts: int = 5) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".partial")
     print(f"fetching {url} ({'?' if size is None else f'{size / 1e9:.2f} GB'})", flush=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "modefy-hi3d-bake"})
-    with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as handle:
-        shutil.copyfileobj(response, handle, 8 << 20)
+    for attempt in range(attempts):
+        existing = partial.stat().st_size if partial.exists() else 0
+        if size is not None and existing >= size:
+            break
+        headers = {"User-Agent": "modefy-hi3d-bake"}
+        if existing:
+            headers["Range"] = f"bytes={existing}-"
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                append = existing > 0 and getattr(response, "status", 200) == 206
+                mode = "ab" if append else "wb"
+                with partial.open(mode) as handle:
+                    while True:
+                        chunk = response.read(8 << 20)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        if _progress is not None:
+                            _progress.add(len(chunk))
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            if attempt == attempts - 1:
+                raise SystemExit(f"{url} failed after {attempts} attempts: {exc}") from exc
+            time.sleep(2**attempt)
+            continue
+        break
     if size is not None and partial.stat().st_size != size:
         raise SystemExit(f"{partial} is {partial.stat().st_size} bytes, expected {size}")
     partial.replace(target)
@@ -175,6 +205,60 @@ def _bake_u2net(recorded: dict[str, Any]) -> None:
     }
 
 
+def _remote_size(url: str) -> int:
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "modefy-hi3d-bake"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return int(response.headers.get("Content-Length") or 0)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return 0
+
+
+class _Progress:
+    def __init__(self, total: int):
+        self.total = max(0, total)
+        self.done = 0
+        self.next_pct = 20
+        self.enabled = os.environ.get("BAKE_PROGRESS", "").strip().lower() in {"1", "true", "yes"}
+
+    def add(self, count: int) -> None:
+        self.done += count
+        if not self.enabled or self.total <= 0:
+            return
+        while self.next_pct <= 100 and self.done * 100 >= self.next_pct * self.total:
+            print(
+                f"[bake] weights {self.next_pct}% "
+                f"({self.done / 1e9:.1f} / {self.total / 1e9:.1f} GB)",
+                flush=True,
+            )
+            self.next_pct += 20
+
+
+_progress: _Progress | None = None
+
+
+def _planned_bytes(groups: tuple[str, ...]) -> int:
+    total = 0
+    for group in groups:
+        if group in SPARC3D_GROUPS:
+            published, _revision = _release(SPARC3D_ID)
+            total += sum(published[name][0] for name in SPARC3D_GROUPS[group] if name in published)
+        elif group == "coarse":
+            published, _revision = _release(COARSE_ID)
+            total += sum(
+                published[f"{COARSE_SUBFOLDER}/{name}"][0]
+                for name in COARSE_FILES
+                if f"{COARSE_SUBFOLDER}/{name}" in published
+            )
+        elif group == "encoders":
+            for repo_id in (DINO_ID, CLIP_ID):
+                published, _revision = _release(repo_id)
+                total += sum(published[name][0] for name in ENCODER_FILES if name in published)
+        elif group == "u2net":
+            total += _remote_size(U2NET_URL)
+    return total
+
+
 def _merge_manifest(target: dict[str, Any], fresh: dict[str, Any]) -> None:
     """Fold one group's entries into the manifest earlier layers already wrote.
 
@@ -194,6 +278,8 @@ def _merge_manifest(target: dict[str, Any], fresh: dict[str, Any]) -> None:
 
 
 def download(groups: tuple[str, ...] = GROUPS) -> None:
+    global _progress
+    _progress = _Progress(_planned_bytes(groups))
     manifest_path = ROOT / MANIFEST
     recorded: dict[str, Any] = {}
     if manifest_path.is_file():
