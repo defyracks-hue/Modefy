@@ -113,7 +113,15 @@ RUN pip install \
 # DINOv2/CLIP conditioners and rembg's u2net. The ENV above points the server at
 # the baked local paths.
 COPY bake_weights.py /app/bake_weights.py
-RUN python3 /app/bake_weights.py
+# One layer per group. The weights total ~13 GB; as a single layer every Vast
+# pull attempt died on that one blob (docker restarts a failed layer from zero,
+# so the container was never created). Each layer here is <= ~4 GB.
+RUN python3 /app/bake_weights.py --group sparc3d-vae
+RUN python3 /app/bake_weights.py --group sparc3d-512
+RUN python3 /app/bake_weights.py --group sparc3d-1024
+RUN python3 /app/bake_weights.py --group coarse
+RUN python3 /app/bake_weights.py --group encoders
+RUN python3 /app/bake_weights.py --group u2net
 
 WORKDIR /app
 COPY server.py /app/server.py

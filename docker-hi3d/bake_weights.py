@@ -24,8 +24,9 @@ so ``--verify`` runs with no network access.
 
 Usage::
 
-    python3 bake_weights.py            # download and verify (build time)
-    python3 bake_weights.py --verify   # verify an existing bake only
+    python3 bake_weights.py                 # download and verify (build time)
+    python3 bake_weights.py --group coarse  # bake one group into its own layer
+    python3 bake_weights.py --verify       # verify an existing bake only
 """
 
 from __future__ import annotations
@@ -64,6 +65,23 @@ SPARC3D_FILES = (
     "transformer_1024/config.json",
     "transformer_1024/model.safetensors",
 )
+# The weights are baked in several groups so each RUN becomes its own image
+# layer (all under ~4 GB). As one 13 GB layer the pull failed on Vast hosts:
+# docker restarts a failed layer from zero, every attempt died on that blob, and
+# the image never produced a container. Smaller layers are pulled and retried
+# independently.
+SPARC3D_GROUPS = {
+    "sparc3d-vae": (
+        "model_index.json",
+        "scheduler/scheduler_config.json",
+        "vae/config.json",
+        "vae/model.safetensors",
+    ),
+    "sparc3d-512": ("transformer_512/config.json", "transformer_512/model.safetensors"),
+    "sparc3d-1024": ("transformer_1024/config.json", "transformer_1024/model.safetensors"),
+}
+GROUPS = (*SPARC3D_GROUPS, "coarse", "encoders", "u2net")
+assert tuple(name for files in SPARC3D_GROUPS.values() for name in files) == SPARC3D_FILES
 # transformers builds these three from config.json alone; rembg needs only u2net.onnx.
 ENCODER_FILES = ("config.json", "model.safetensors", "preprocessor_config.json")
 U2NET_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx"
@@ -132,10 +150,10 @@ def _bake_hf_repo(
     return revision
 
 
-def _bake_sparc3d(recorded: dict[str, Any]) -> None:
+def _bake_sparc3d(recorded: dict[str, Any], files: tuple[str, ...]) -> None:
     published, revision = _release(SPARC3D_ID)
     entry: dict[str, Any] = {"repo": SPARC3D_ID, "revision": revision, "files": {}}
-    for name in SPARC3D_FILES:
+    for name in files:
         if name not in published:
             raise SystemExit(f"{SPARC3D_ID} no longer ships {name}")
         size, digest = published[name]
@@ -157,14 +175,49 @@ def _bake_u2net(recorded: dict[str, Any]) -> None:
     }
 
 
-def download() -> None:
+def _merge_manifest(target: dict[str, Any], fresh: dict[str, Any]) -> None:
+    """Fold one group's entries into the manifest earlier layers already wrote.
+
+    SPARC3D spans three layers, so the same repo appears in several runs; its
+    files must accumulate instead of the last group replacing them.
+    """
+    for repo, entry in fresh.items():
+        existing = target.get(repo)
+        if not isinstance(existing, dict):
+            target[repo] = entry
+            continue
+        existing.setdefault("files", {}).update(entry.get("files", {}))
+        if entry.get("revision"):
+            existing["revision"] = entry["revision"]
+        if entry.get("url"):
+            existing["url"] = entry["url"]
+
+
+def download(groups: tuple[str, ...] = GROUPS) -> None:
+    manifest_path = ROOT / MANIFEST
     recorded: dict[str, Any] = {}
-    _bake_sparc3d(recorded)
-    _bake_hf_repo(COARSE_ID, coarse_dir().parent, tuple(f"{COARSE_SUBFOLDER}/{n}" for n in COARSE_FILES), recorded)
-    _bake_hf_repo(DINO_ID, ROOT / "local" / DINO_ID, ENCODER_FILES, recorded)
-    _bake_hf_repo(CLIP_ID, ROOT / "local" / CLIP_ID, ENCODER_FILES, recorded)
-    _bake_u2net(recorded)
-    (ROOT / MANIFEST).write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
+    if manifest_path.is_file():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+        if isinstance(existing, dict):
+            recorded = existing
+    for group in groups:
+        fresh: dict[str, Any] = {}
+        if group in SPARC3D_GROUPS:
+            _bake_sparc3d(fresh, SPARC3D_GROUPS[group])
+        elif group == "coarse":
+            _bake_hf_repo(COARSE_ID, coarse_dir().parent, tuple(f"{COARSE_SUBFOLDER}/{n}" for n in COARSE_FILES), fresh)
+        elif group == "encoders":
+            _bake_hf_repo(DINO_ID, ROOT / "local" / DINO_ID, ENCODER_FILES, fresh)
+            _bake_hf_repo(CLIP_ID, ROOT / "local" / CLIP_ID, ENCODER_FILES, fresh)
+        elif group == "u2net":
+            _bake_u2net(fresh)
+        else:
+            raise SystemExit(f"unknown bake group {group!r}; choose from {', '.join(GROUPS)}")
+        _merge_manifest(recorded, fresh)
+    manifest_path.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
 
 
 def verify() -> None:
@@ -206,9 +259,31 @@ def verify() -> None:
     print(f"baked {total / 1e9:.2f} GB -> {SPARC3D_DIR}, {ROOT}, {U2NET_HOME}")
 
 
+def _parse_args(argv: list[str]) -> tuple[tuple[str, ...], bool]:
+    groups: list[str] = []
+    verify_only = False
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--verify":
+            verify_only = True
+        elif arg == "--group":
+            index += 1
+            if index >= len(argv):
+                raise SystemExit("--group needs a value")
+            groups.append(argv[index])
+        elif arg.startswith("--group="):
+            groups.append(arg.split("=", 1)[1])
+        else:
+            raise SystemExit(f"unknown argument {arg!r}")
+        index += 1
+    return (tuple(dict.fromkeys(groups)) if groups else GROUPS), verify_only
+
+
 def main() -> None:
-    if "--verify" not in sys.argv[1:]:
-        download()
+    groups, verify_only = _parse_args(sys.argv[1:])
+    if not verify_only:
+        download(groups)
     verify()
 
 
