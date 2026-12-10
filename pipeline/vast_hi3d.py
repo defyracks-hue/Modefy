@@ -47,23 +47,33 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-def static_url() -> str:
-    return _env("HI3D_API_URL", "").rstrip("/")
+def _setting(name: str) -> str:
+    """A value the server saved in its settings store (MODEFY_DATA/settings.json).
 
-
-def vast_api_key() -> str:
-    key = _env("VAST_API_KEY", "").strip()
-    if key:
-        return key
-    # The server keeps the key in its settings store (MODEFY_DATA/settings.json)
-    # and exports it only into its own process; the daemon runs separately.
+    The server applies saved settings only to its own process env; the GPU daemon
+    and one-off scripts run separately, so they read the store directly.
+    """
     data_dir = _env("MODEFY_DATA", "/var/lib/modefy")
     try:
         with open(os.path.join(data_dir, "settings.json"), "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return ""
-    return str(data.get("VAST_API_KEY") or "").strip() if isinstance(data, dict) else ""
+    value = data.get(name) if isinstance(data, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _conf(name: str) -> str:
+    """The saved setting (it wins, as in the server), else the environment."""
+    return _setting(name) or _env(name, "")
+
+
+def static_url() -> str:
+    return _env("HI3D_API_URL", "").rstrip("/")
+
+
+def vast_api_key() -> str:
+    return _conf("VAST_API_KEY").strip()
 
 
 GPU_CHOICES = ("gb10", "5090d")
@@ -102,14 +112,18 @@ def _retag(ref: str, tag: str) -> str:
 
 
 def vast_image(choice: str | None = None) -> str:
-    """The image for a GPU profile: the configured one, or the sm120 sibling."""
+    """The image for a GPU profile: the saved setting, env, or the sm120 sibling.
+
+    The base image is the GB10 (arm64) one; the 5090D profile reuses its repo
+    with the sm120 tag unless an explicit 5090D image is configured.
+    """
     choice = choice or gpu_choice()
     if choice == "5090d":
-        explicit = _env("HI3D_VAST_IMAGE_5090D", "")
+        explicit = _conf("HI3D_VAST_IMAGE_5090D")
         if explicit:
             return explicit
-        return _retag(_env("HI3D_VAST_IMAGE", ""), "sm120") or DEFAULT_5090D_IMAGE
-    return _env("HI3D_VAST_IMAGE", "")
+        return _retag(_conf("HI3D_VAST_IMAGE"), "sm120") or DEFAULT_5090D_IMAGE
+    return _conf("HI3D_VAST_IMAGE")
 
 
 def idle_seconds() -> int:

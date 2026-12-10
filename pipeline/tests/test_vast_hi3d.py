@@ -87,6 +87,8 @@ def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.delenv("HI3D_API_URL", raising=False)
     monkeypatch.delenv("VAST_API_KEY", raising=False)
     monkeypatch.delenv("HI3D_VAST_IMAGE", raising=False)
+    monkeypatch.delenv("HI3D_VAST_IMAGE_5090D", raising=False)
+    monkeypatch.setenv("MODEFY_DATA", str(tmp_path))
     monkeypatch.setenv("HI3D_VAST_IDLE_SECONDS", "300")
     yield
 
@@ -1121,6 +1123,35 @@ def test_vast_image_uses_the_sm120_sibling_for_5090d(monkeypatch):
     assert vast_hi3d.vast_image("5090d") == "ghcr.io/me/modefy-hi3d:sm120"
     monkeypatch.setenv("HI3D_VAST_IMAGE_5090D", "ghcr.io/me/other:sm120")
     assert vast_hi3d.vast_image("5090d") == "ghcr.io/me/other:sm120"
+
+
+def test_vast_image_falls_back_to_the_settings_store(tmp_path):
+    (tmp_path / "settings.json").write_text(
+        '{"HI3D_VAST_IMAGE": "ghcr.io/me/modefy-hi3d:arm64"}', encoding="utf-8"
+    )
+
+    assert vast_hi3d.vast_image("gb10") == "ghcr.io/me/modefy-hi3d:arm64"
+    assert vast_hi3d.vast_image("5090d") == "ghcr.io/me/modefy-hi3d:sm120"
+
+
+def test_the_saved_image_wins_over_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "ghcr.io/env/hi3d:arm64")
+    monkeypatch.setenv("HI3D_VAST_IMAGE_5090D", "ghcr.io/env/hi3d:sm120")
+    (tmp_path / "settings.json").write_text(
+        '{"HI3D_VAST_IMAGE": "ghcr.io/saved/hi3d:arm64", '
+        '"HI3D_VAST_IMAGE_5090D": "ghcr.io/saved/hi3d:sm120"}',
+        encoding="utf-8",
+    )
+
+    assert vast_hi3d.vast_image("gb10") == "ghcr.io/saved/hi3d:arm64"
+    assert vast_hi3d.vast_image("5090d") == "ghcr.io/saved/hi3d:sm120"
+
+
+def test_a_saved_api_key_wins_over_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("VAST_API_KEY", "env-key")
+    (tmp_path / "settings.json").write_text('{"VAST_API_KEY": "saved-key"}', encoding="utf-8")
+
+    assert vast_hi3d.vast_api_key() == "saved-key"
 
 
 def test_search_offers_picks_cheapest_5090d(monkeypatch):

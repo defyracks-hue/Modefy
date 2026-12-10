@@ -587,6 +587,12 @@ class GpuPool:
         try:
             client = self._client()
             settings = self.settings()
+            image = vast.vast_image(gpu)
+            if not image:
+                raise RuntimeError(
+                    f"No image configured for {vast.gpu_label(gpu)}. "
+                    "Set the Hi3D Docker image in Settings, or HI3D_VAST_IMAGE."
+                )
             offer = vast._select_offer(client, None, gpu)
             offer_id = offer.get("id", offer.get("offer_id"))
             dph = vast._offer_dph_total(offer)
@@ -602,11 +608,8 @@ class GpuPool:
                     conn.execute(
                         "INSERT INTO gpu_instances(instance_id, gpu, status, dph, offer_id, image, created_at, last_seen) "
                         "VALUES(?, ?, 'provisioning', ?, ?, ?, ?, ?)",
-                        (placeholder, gpu, dph, str(offer_id), vast.vast_image(gpu), time.time(), time.time()),
+                        (placeholder, gpu, dph, str(offer_id), image, time.time(), time.time()),
                     )
-            image = vast.vast_image(gpu)
-            if not image:
-                raise RuntimeError(f"No image configured for {vast.gpu_label(gpu)}")
             disk = float(vast._int_env("HI3D_VAST_DISK_GB", 80))
             port = vast._int_env("HI3D_VAST_PORT", 8080)
             ssh_port = vast._int_env("HI3D_VAST_SSH_PORT", 2222)
@@ -616,7 +619,7 @@ class GpuPool:
             )
             label = vast._env("HI3D_VAST_LABEL", "modefy-hi3d")
             onstart = vast._env("HI3D_VAST_ONSTART_CMD", "") or vast._default_onstart_cmd(ssh_port)
-            self._log("step", f"Renting {vast.gpu_label(gpu)}", f"offer={offer_id} dph={dph}")
+            self._log("step", f"Renting {vast.gpu_label(gpu)}", f"offer={offer_id} dph={dph} image={image}")
             created = client.create_instance(
                 id=offer_id,
                 image=image,

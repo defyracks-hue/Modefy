@@ -74,6 +74,7 @@ def pool_env(tmp_path, monkeypatch):
     db = tmp_path / "gpu-pool.sqlite3"
     monkeypatch.setenv("HI3D_VAST_STATE_PATH", str(db))
     monkeypatch.delenv("HI3D_VAST_LEGACY_STATE_PATH", raising=False)
+    monkeypatch.setenv("MODEFY_DATA", str(tmp_path))
     monkeypatch.setenv("HI3D_VAST_IMAGE", "ghcr.io/test/modefy-hi3d:sm120")
     monkeypatch.setattr(vast_hi3d, "_http_reachable", lambda url: True)
 
@@ -289,6 +290,36 @@ def test_vast_api_key_falls_back_to_settings(tmp_path, monkeypatch):
     (tmp_path / "settings.json").write_text('{"VAST_API_KEY": "settings-key"}', encoding="utf-8")
 
     assert vast_hi3d.vast_api_key() == "settings-key"
+
+
+def test_gb10_rent_uses_the_saved_image_when_the_environment_has_none(pool_env, tmp_path, monkeypatch):
+    pool, fake, manager = pool_env
+    monkeypatch.delenv("HI3D_VAST_IMAGE", raising=False)
+    (tmp_path / "settings.json").write_text(
+        '{"HI3D_VAST_IMAGE": "ghcr.io/me/modefy-hi3d:arm64"}', encoding="utf-8"
+    )
+    pool.update_settings({"max_instances": 1, "max_per_card": 1, "max_hourly_dph": 0})
+
+    payload = pool.acquire("job-gb10", "gb10", timeout_s=10)
+
+    assert payload["gpu"] == "gb10"
+    assert fake.created[0]["image"] == "ghcr.io/me/modefy-hi3d:arm64"
+    assert pool.instance(payload["instanceId"]).image == "ghcr.io/me/modefy-hi3d:arm64"
+
+
+def test_a_rent_without_an_image_fails_before_searching_offers(pool_env, monkeypatch):
+    pool, fake, _ = pool_env
+    monkeypatch.delenv("HI3D_VAST_IMAGE", raising=False)
+    searched: list = []
+    fake.search_offers = lambda query=None: searched.append(query) or []
+
+    pool._rent_worker("gb10")
+
+    assert searched == []
+    assert fake.created == []
+    rent = next(row for row in gpu_manager.list_actions(20) if row["action"] == "rent")
+    assert rent["status"] == "error"
+    assert "No image configured for GB10" in (rent["detail"] or "")
 
 
 def test_start_worker_failure_marks_instance_error(pool_env):
