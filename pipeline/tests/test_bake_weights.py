@@ -62,6 +62,14 @@ def test_group_runs_merge_into_one_manifest(bake, monkeypatch, tmp_path):
         assert repo in manifest
 
 
+def test_download_creates_a_missing_manifest_directory(bake, monkeypatch, tmp_path):
+    monkeypatch.setattr(bake, "_bake_sparc3d", _fake_sparc)
+    root = tmp_path / "missing" / "hy3dgen"
+    monkeypatch.setattr(bake, "ROOT", root)
+    bake.download(("sparc3d-vae",))
+    assert (root / bake.MANIFEST).is_file()
+
+
 def test_unknown_group_is_rejected(bake, monkeypatch):
     def explode(*_args, **_kwargs):
         raise AssertionError("no download should start")

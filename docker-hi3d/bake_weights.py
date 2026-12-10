@@ -217,6 +217,7 @@ def download(groups: tuple[str, ...] = GROUPS) -> None:
         else:
             raise SystemExit(f"unknown bake group {group!r}; choose from {', '.join(GROUPS)}")
         _merge_manifest(recorded, fresh)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(recorded, indent=2) + "\n", encoding="utf-8")
 
 
