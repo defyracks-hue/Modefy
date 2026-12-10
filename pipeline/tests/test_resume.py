@@ -96,6 +96,9 @@ def test_fresh_hi3d_job_calls_generate_and_checkpoints(monkeypatch, tmp_path):
     import hi3d_api
     import vast_hi3d
 
+    # This test drives the legacy single-instance path (it fakes ensure_ready);
+    # leaving the pool on would lease from a live daemon instead.
+    monkeypatch.setenv("HI3D_GPU_POOL", "0")
     monkeypatch.setattr(hi3d_api, "configured", lambda: False)
     monkeypatch.setattr(vast_hi3d, "configured", lambda: True)
     monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda emit=None: "http://gpu:8080")
