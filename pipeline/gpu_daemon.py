@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket as _socket
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -17,6 +19,21 @@ from urllib.parse import urlsplit
 
 import vast_hi3d as vast
 from gpu_pool import GpuPool
+
+
+def _sd_notify(msg: str) -> None:
+    """Send a notification to systemd if NOTIFY_SOCKET is set."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except Exception:
+        pass  # watchdog notification is best-effort
 
 
 class _PoolHTTPServer(ThreadingHTTPServer):
@@ -129,6 +146,16 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     threading.Thread(target=pool.serve_forever, args=(stop,), daemon=True, name="gpu-scheduler").start()
     print(f"[gpu-daemon] listening on http://{args.host}:{args.port}", flush=True)
+
+    # Notify systemd we're ready and start watchdog pings
+    _sd_notify("READY=1")
+
+    def _watchdog():
+        while not stop.is_set():
+            _sd_notify("WATCHDOG=1")
+            stop.wait(10)
+    threading.Thread(target=_watchdog, daemon=True, name="sd-watchdog").start()
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

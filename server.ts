@@ -305,10 +305,12 @@ type Job = {
 const queue: string[] = [];
 const cancelled = new Set<string>();
 const resuming = new Set<string>();
-type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null };
+type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null; startedAt: number; lastProgressAt: number };
 // One entry per pipeline process, so the queue can run several jobs side by
 // side and a cancel kills only the job it names.
 const active = new Map<string, ActiveJob>();
+const stalledJobs = new Set<string>();
+const STALL_MS = 5 * 60_000;
 let gpuOptionsCache: { at: number; data: unknown } | null = null;
 const GPU_OPTIONS_TTL_MS = 5 * 60_000;
 
@@ -572,6 +574,7 @@ function listJobs(): Job[] {
     updatedAt: row.updated_at ?? undefined,
     resumable: row.resumable === 1,
   }));
+}
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -694,7 +697,8 @@ function serveFile(path: string, download?: string) {
 
 async function runJob(job: Job, resume = false) {
   // Registered before the first await so a running drain counts this slot.
-  active.set(job.id, { id: job.id, proc: null });
+  const now = Date.now();
+  active.set(job.id, { id: job.id, proc: null, startedAt: now, lastProgressAt: now });
   const dir = jobDir(job.id);
   const phase = job.phase === "views" || job.phase === "restyle" ? job.phase : "render";
   const original = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
@@ -789,7 +793,8 @@ async function runJob(job: Job, resume = false) {
     void drain();
     return;
   }
-  active.set(job.id, { id: job.id, proc });
+  const cur = active.get(job.id);
+  active.set(job.id, { id: job.id, proc, startedAt: cur?.startedAt ?? Date.now(), lastProgressAt: cur?.lastProgressAt ?? Date.now() });
 
   let stderr = "";
   const errDrain = (async () => {
@@ -813,6 +818,8 @@ async function runJob(job: Job, resume = false) {
             job.progress = Math.max(job.progress, Math.min(99, Number(m[1])));
             job.stage = m[2] || job.stage;
             writeJob(job);
+            const activeEntry = active.get(job.id);
+            if (activeEntry) activeEntry.lastProgressAt = Date.now();
           }
         } else if (line.startsWith("@@VIEWS ")) {
           const payload = JSON.parse(line.slice(8));
@@ -881,9 +888,12 @@ async function runJob(job: Job, resume = false) {
       job.resumable = undefined;
       appendChat(job, "assistant", "Reconstruction finished. Your STL, OBJ and GLB exports are ready to download.");
     } else if (job.status !== "cancelled") {
+      const wasStalled = stalledJobs.delete(job.id);
       job.status = "failed";
-      job.error = job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`;
-      job.stage = "Failed";
+      job.error = wasStalled
+        ? `Pipeline stalled (no progress for ${Math.round(STALL_MS / 60000)} min)`
+        : (job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`);
+      job.stage = wasStalled ? "Stalled" : "Failed";
       // Keep finished stage artifacts reachable: a failed render can be resumed.
       job.resumable = phase === "render";
     }
@@ -1702,6 +1712,10 @@ const server = Bun.serve({
             params.push(id);
             db.run(`UPDATE jobs SET ${updates.join(", ")} WHERE id = ?`, params);
           }
+          const activeJob = active.get(id);
+          if (activeJob) {
+            activeJob.lastProgressAt = Date.now();
+          }
           return json({ ok: true });
         }
         // Checkpoint endpoints: /api/jobs/:id/checkpoints/:stage
@@ -1835,5 +1849,27 @@ async function sweepVast() {
 
 setInterval(() => void sweepVast(), hi3dVastSweepMs);
 
+const STALL_CHECK_MS = 60_000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of active) {
+    if (now - entry.lastProgressAt > STALL_MS) {
+      console.error(`[stall] Job ${id} stalled (no progress for ${Math.round((now - entry.lastProgressAt) / 1000)}s), killing`);
+      stalledJobs.add(id);
+      try { entry.proc?.kill(); } catch {}
+    }
+  }
+}, STALL_CHECK_MS);
+
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);
+
+function sdNotify(msg: string) {
+  if (!process.env.NOTIFY_SOCKET) return;
+  try {
+    const args = msg === 'READY=1' ? ['--ready'] : msg === 'WATCHDOG=1' ? ['WATCHDOG=1'] : [`--status=${msg}`];
+    Bun.spawn(['systemd-notify', ...args], { env: process.env, stdout: 'ignore', stderr: 'ignore' });
+  } catch {}
+}
+sdNotify('READY=1');
+setInterval(() => sdNotify('WATCHDOG=1'), 10_000);
 
