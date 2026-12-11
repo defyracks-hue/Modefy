@@ -136,8 +136,13 @@ def hunyuan_detail_settings(opts: dict) -> dict:
     }
 
 
-def emit(pct: float, msg: str) -> None:
+def emit(pct: float, msg: str, stage: Optional[str] = None, phase: Optional[str] = None) -> None:
     print(f"@@PROGRESS {int(pct)} {msg}", flush=True)
+    if api is not None:
+        try:
+            api.progress(int(pct), stage=stage, phase=phase, message=msg)
+        except Exception as exc:
+            print(f"Warning: API progress call failed: {exc}", file=sys.stderr, flush=True)
 
 
 CHECKPOINT_VERSION = 1
@@ -226,6 +231,17 @@ def _checkpoints(job_dir: str) -> dict:
 
 def _checkpoint_get(job_dir: str, stage: str, key: str | list[str]) -> dict | None:
     keys = [key] if isinstance(key, str) else list(key)
+    # Try API first if available
+    if api is not None:
+        try:
+            keys = keys if isinstance(keys, list) else [keys]
+            result = api.checkpoint_get(stage, keys)
+            if result:
+                return result
+        except Exception as exc:
+            print(f"Warning: API checkpoint_get failed: {exc}", file=sys.stderr, flush=True)
+    # Fallback to local checkpoint.json
+    keys = [key] if isinstance(key, str) else list(key)
     entries = _checkpoints(job_dir)
     entry = None
     for candidate in keys:
@@ -246,6 +262,15 @@ def _checkpoint_get(job_dir: str, stage: str, key: str | list[str]) -> dict | No
 
 
 def _checkpoint_put(job_dir: str, stage: str, key: str, path: str, **extra) -> None:
+    # Try API first if available
+    if api is not None:
+        try:
+            meta = {k: v for k, v in extra.items() if k != "file"}
+            api.checkpoint_put(stage, key, path, meta)
+            return
+        except Exception as exc:
+            print(f"Warning: API checkpoint_put failed: {exc}", file=sys.stderr, flush=True)
+    # Fallback to local checkpoint.json
     data = _checkpoints(job_dir)
     data[stage] = {
         "key": key,
@@ -268,6 +293,15 @@ def fail(msg: str) -> None:
     print(f"@@ERROR {msg}", flush=True)
     print(msg, file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def _register_artifact(filename: str, rel_path: str, size_bytes: int, mime: str, stage: str) -> None:
+    """Register an artifact with the API if available, otherwise no-op."""
+    if api is not None:
+        try:
+            api.artifact_register(filename, rel_path, size_bytes, mime, stage)
+        except Exception as exc:
+            print(f"Warning: API artifact_register failed: {exc}", file=sys.stderr, flush=True)
 
 
 def _gpu_pool_enabled() -> bool:
@@ -1039,7 +1073,22 @@ def _finalize_export(
     }
     stats.update(extra or {})
     print("@@RESULT " + json.dumps({"stats": stats, "files": files, "engine": engine_label}), flush=True)
-    emit(100, "Ready")
+    emit(100, "Ready", stage=engine_label, phase="render")
+    # Register model artifacts
+    for filename, rel_path in files.items():
+        path = os.path.join(outdir, rel_path)
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            mime = "application/octet-stream"
+            if filename.endswith(".stl"):
+                mime = "model/stl"
+            elif filename.endswith(".obj"):
+                mime = "model/obj"
+            elif filename.endswith(".glb"):
+                mime = "model/gltf-binary"
+            elif filename.endswith(".png"):
+                mime = "image/png"
+            _register_artifact(filename, rel_path, size, mime, "render")
     return stats, files
 
 
@@ -1054,12 +1103,48 @@ def main() -> None:
         action="store_true",
         help="Reuse mid-pipeline checkpoints (e.g. a finished GPU refine) instead of re-running every stage.",
     )
+    ap.add_argument("--server-url", help="Modefy server base URL (e.g., http://127.0.0.1:7690/Modefy)")
+    ap.add_argument("--job-id", help="Job ID for API calls")
     args = ap.parse_args()
 
     started = time.time()
-    job_file = os.path.join(args.dir, "job.json")
-    with open(job_file) as f:
-        job = json.load(f)
+    
+    # Load job metadata: from stdin JSON (new API mode) or job.json (backward compat)
+    job: Dict[str, Any]
+    api = None
+    if args.server_url and args.job_id:
+        # New API mode: read job metadata from stdin JSON
+        try:
+            stdin_data = sys.stdin.read()
+            if stdin_data.strip():
+                job = json.loads(stdin_data)
+            else:
+                # Fallback to job.json if stdin empty
+                job_file = os.path.join(args.dir, "job.json")
+                with open(job_file) as f:
+                    job = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            # Fallback to job.json on any error
+            job_file = os.path.join(args.dir, "job.json")
+            with open(job_file) as f:
+                job = json.load(f)
+        # Initialize API client
+        os.environ["MODEFY_API_URL"] = args.server_url
+        os.environ["MODEFY_JOB_ID"] = args.job_id
+        try:
+            from api import ModefyAPI
+            api = ModefyAPI(base_url=args.server_url, job_id=args.job_id)
+        except Exception as exc:
+            print(f"Warning: Failed to initialize API client: {exc}", file=sys.stderr, flush=True)
+            api = None
+    else:
+        # Backward compatibility: read job.json from disk
+        job_file = os.path.join(args.dir, "job.json")
+        with open(job_file) as f:
+            job = json.load(f)
+        api = None
+
+    started = time.time()
     opts = job.get("options", {})
     resolution = RESOLUTIONS.get(str(opts.get("quality", "balanced")), 128)
     target_mm = float(opts.get("heightMm", 100))
@@ -1105,7 +1190,12 @@ def main() -> None:
         except Exception as exc:
             fail(f"FLUX restyle failed: {exc}")
         print("@@RESTYLE " + json.dumps({"image": "restyled.png", "provider": provider, "note": note}), flush=True)
-        emit(100, "Restyled image ready")
+        emit(100, "Restyled image ready", stage="restyle", phase="restyle")
+        # Register restyled image artifact
+        restyled_path = os.path.join(args.dir, "restyled.png")
+        if os.path.exists(restyled_path):
+            size = os.path.getsize(restyled_path)
+            _register_artifact("restyled.png", "restyled.png", size, "image/png", "restyle")
         return
 
     if args.stage == "views":
@@ -1134,7 +1224,14 @@ def main() -> None:
             "strength": change_strength,
         }
         print("@@VIEWS " + json.dumps(payload), flush=True)
-        emit(100, "Views ready for review")
+        emit(100, "Views ready for review", stage="views", phase="views")
+        # Register view artifacts
+        for name, generated_path in generated.items():
+            filename = os.path.basename(generated_path)
+            path = os.path.join(args.dir, filename)
+            if os.path.exists(path):
+                size = os.path.getsize(path)
+                _register_artifact(filename, filename, size, "image/png", "views")
         return
 
     if path_mode == "multiview":

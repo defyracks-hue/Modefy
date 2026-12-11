@@ -146,22 +146,132 @@ db.run(`CREATE TABLE IF NOT EXISTS jobs (
   name TEXT NOT NULL,
   engine TEXT NOT NULL,
   options TEXT NOT NULL,
-  stats TEXT
+  stats TEXT,
+  progress INTEGER NOT NULL DEFAULT 0,
+  stage TEXT NOT NULL DEFAULT '',
+  phase TEXT,
+  views TEXT,
+  files TEXT,
+  chat TEXT,
+  source TEXT,
+  error TEXT,
+  updated_at TEXT,
+  resumable INTEGER NOT NULL DEFAULT 0
 )`);
-db.run(`UPDATE jobs SET status='failed' WHERE status IN ('queued','running')`);
-for (const rel of new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) {
-  const file = join(JOBS, rel);
+
+// Migration: add missing columns if upgrading from old schema
+const cols = db.query(`PRAGMA table_info(jobs)`).all() as { name: string }[];
+const colNames = new Set(cols.map((c) => c.name));
+const migrations = [
+  ["progress", "INTEGER NOT NULL DEFAULT 0"],
+  ["stage", "TEXT NOT NULL DEFAULT ''"],
+  ["phase", "TEXT"],
+  ["views", "TEXT"],
+  ["files", "TEXT"],
+  ["chat", "TEXT"],
+  ["source", "TEXT"],
+  ["error", "TEXT"],
+  ["updated_at", "TEXT"],
+  ["resumable", "INTEGER NOT NULL DEFAULT 0"],
+] as const;
+for (const [name, def] of migrations) {
+  if (!colNames.has(name)) {
+    db.run(`ALTER TABLE jobs ADD COLUMN ${name} ${def}`);
+  }
+}
+
+// Backfill from existing job.json files for rows with NULL/empty new columns
+const needBackfill = db.query(`SELECT id FROM jobs WHERE progress IS NULL OR stage IS NULL OR stage = ''`).all() as { id: string }[];
+for (const { id } of needBackfill) {
+  const file = join(JOBS, id, "job.json");
+  if (!existsSync(file)) continue;
+  try {
+    const job = JSON.parse(readFileSync(file, "utf8")) as Job;
+    const chat = readChat(id);
+    db.run(
+      `UPDATE jobs SET
+        progress = ?,
+        stage = ?,
+        phase = ?,
+        views = ?,
+        files = ?,
+        chat = ?,
+        source = ?,
+        error = ?,
+        updated_at = ?
+       WHERE id = ?`,
+      [
+        job.progress ?? 0,
+        job.stage ?? "",
+        job.phase ?? null,
+        job.views ? JSON.stringify(job.views) : null,
+        job.files ? JSON.stringify(job.files) : null,
+        chat.length ? JSON.stringify(chat.slice(-80)) : null,
+        job.source ?? null,
+        job.error ?? null,
+        job.updatedAt ?? null,
+        id,
+      ],
+    );
+  } catch {}
+}
+
+// Checkpoints table: one row per stage per job
+// key enables resume matching; digest validates file integrity; meta_json stores URL, prepare report, etc.
+db.run(`CREATE TABLE IF NOT EXISTS checkpoints (
+  job_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  key TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  meta_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, stage, key),
+  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_checkpoints_job_id ON checkpoints(job_id)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_checkpoints_stage ON checkpoints(stage)`);
+
+// Artifacts table: queryable index of output files
+// stage links artifact to pipeline phase; files JSON in jobs table stays for API backward compat
+db.run(`CREATE TABLE IF NOT EXISTS artifacts (
+  job_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mime TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, filename),
+  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_artifacts_stage ON artifacts(stage)`);
+
+// Migration for checkpoints/artifacts tables (auto-runs on startup if tables missing)
+const checkpointCols = db.query(`PRAGMA table_info(checkpoints)`).all() as { name: string }[];
+if (checkpointCols.length === 0) {
+  // Table didn't exist, already created above
+}
+const artifactCols = db.query(`PRAGMA table_info(artifacts)`).all() as { name: string }[];
+if (artifactCols.length === 0) {
+  // Table didn't exist, already created above
+}
+
+// Mark stale queued/running jobs as failed (resumable)
+db.run(`UPDATE jobs SET status='failed', stage='Interrupted', resumable=1, error='The server restarted before this job finished. Resume to pick up where it stopped.' WHERE status IN ('queued','running')`);
+// Also update the on-disk job.json for any stale jobs so the pipeline sees the failed status
+for (const { id } of db.query(`SELECT id FROM jobs WHERE status='failed' AND stage='Interrupted'`).all() as { id: string }[]) {
+  const file = join(JOBS, id, "job.json");
+  if (!existsSync(file)) continue;
   try {
     const stale = JSON.parse(readFileSync(file, "utf8")) as Job;
-    if (stale.status === "queued" || stale.status === "running") {
-      // Resumable, not dead: the pipeline checkpoints each expensive stage, so
-      // Resume continues from the last finished stage instead of re-renting GPUs.
-      stale.status = "failed";
-      stale.stage = "Interrupted";
-      stale.resumable = true;
-      stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
-      writeFileSync(file, JSON.stringify(stale, null, 2));
-    }
+    stale.status = "failed";
+    stale.stage = "Interrupted";
+    stale.resumable = true;
+    stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
+    writeFileSync(file, JSON.stringify(stale, null, 2));
   } catch {}
 }
 
@@ -254,28 +364,96 @@ function jobDir(id: string) {
 }
 
 function readJob(id: string): Job | null {
-  const file = join(jobDir(id), "job.json");
-  if (!existsSync(file)) return null;
-  try {
-    const job = JSON.parse(readFileSync(file, "utf8")) as Job;
-    job.chat = readChat(id);
-    if (job.status !== "done") {
-      const salvaged = artifactsOnDisk(id);
-      if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+  // Read authoritative metadata from SQLite
+  const row = db.query(
+    `SELECT id, created_at, status, name, engine, options, stats,
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+     FROM jobs WHERE id = ?`,
+  ).get(id) as
+    | {
+        id: string;
+        created_at: string;
+        status: string;
+        name: string;
+        engine: string;
+        options: string;
+        stats: string | null;
+        progress: number;
+        stage: string;
+        phase: string | null;
+        views: string | null;
+        files: string | null;
+        chat: string | null;
+        source: string | null;
+        error: string | null;
+        updated_at: string | null;
+        resumable: number;
+      }
+    | undefined;
+  if (!row) {
+    // Fallback to disk for jobs not yet in DB (e.g., created before migration)
+    const file = join(jobDir(id), "job.json");
+    if (!existsSync(file)) return null;
+    try {
+      const job = JSON.parse(readFileSync(file, "utf8")) as Job;
+      job.chat = readChat(id);
+      if (job.status !== "done") {
+        const salvaged = artifactsOnDisk(id);
+        if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+      }
+      return job;
+    } catch {
+      return null;
     }
-    return job;
-  } catch {
-    return null;
   }
+  const job: Job = {
+    id: row.id,
+    createdAt: row.created_at,
+    status: row.status as Job["status"],
+    name: row.name,
+    engine: row.engine,
+    options: JSON.parse(row.options),
+    stats: row.stats ? JSON.parse(row.stats) : undefined,
+    progress: row.progress,
+    stage: row.stage,
+    phase: row.phase as Job["phase"],
+    views: row.views ? JSON.parse(row.views) : undefined,
+    files: row.files ? JSON.parse(row.files) : undefined,
+    chat: row.chat ? JSON.parse(row.chat) : [],
+    source: row.source ?? undefined,
+    error: row.error ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
+    resumable: row.resumable === 1,
+  };
+  // Ensure chat is loaded (SQL may have truncated; disk has full history)
+  if (!row.chat || row.chat === "[]") {
+    job.chat = readChat(id);
+  }
+  // Salvage artifacts on disk for non-done jobs
+  if (job.status !== "done") {
+    const salvaged = artifactsOnDisk(id);
+    if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+  }
+  return job;
 }
 
 const ARTIFACTS = ["model.stl", "model.obj", "model.glb", "model-rigged.glb", "hi3d_refined.glb"];
 
 function artifactsOnDisk(id: string): Record<string, string> {
+  // Query SQL artifacts table first
+  const rows = db.query(
+    `SELECT filename FROM artifacts WHERE job_id = ?`,
+  ).all(id) as Array<{ filename: string }>;
   const out: Record<string, string> = {};
+  for (const row of rows) {
+    out[row.filename] = row.filename;
+  }
+  // Fallback to disk scan for any artifacts not yet in SQL
   for (const name of ARTIFACTS) {
-    const p = join(jobDir(id), name);
-    if (existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) out[name] = name;
+    if (!out[name]) {
+      const p = join(jobDir(id), name);
+      if (existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) out[name] = name;
+    }
   }
   return out;
 }
@@ -303,33 +481,97 @@ function writeChat(id: string, chat: ChatMessage[]) {
 
 function writeJob(job: Job) {
   job.updatedAt = new Date().toISOString();
+  // Persist to SQLite as authoritative metadata
+  db.run(
+    `INSERT INTO jobs (
+       id, created_at, status, name, engine, options, stats,
+       progress, stage, phase, views, files, chat, source, error, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       status=excluded.status,
+       stats=excluded.stats,
+       progress=excluded.progress,
+       stage=excluded.stage,
+       phase=excluded.phase,
+       views=excluded.views,
+       files=excluded.files,
+       chat=excluded.chat,
+       source=excluded.source,
+       error=excluded.error,
+       updated_at=excluded.updated_at,
+       resumable=excluded.resumable`,
+    [
+      job.id,
+      job.createdAt,
+      job.status,
+      job.name,
+      job.engine,
+      JSON.stringify(job.options),
+      job.stats ? JSON.stringify(job.stats) : null,
+      job.progress ?? 0,
+      job.stage ?? "",
+      job.phase ?? null,
+      job.views ? JSON.stringify(job.views) : null,
+      job.files ? JSON.stringify(job.files) : null,
+      job.chat ? JSON.stringify(job.chat.slice(-80)) : null,
+      job.source ?? null,
+      job.error ?? null,
+      job.updatedAt,
+      job.resumable ? 1 : 0,
+    ],
+  );
+  // Also write job.json on disk for pipeline compatibility (readJob fallback, checkpoint sidecar)
   const target = join(jobDir(job.id), "job.json");
   writeFileSync(target + ".tmp", JSON.stringify(job, null, 2));
   renameSync(target + ".tmp", target);
-  db.run(
-    `INSERT INTO jobs (id, created_at, status, name, engine, options, stats)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET status=excluded.status, stats=excluded.stats`,
-    [job.id, job.createdAt, job.status, job.name, job.engine, JSON.stringify(job.options), job.stats ? JSON.stringify(job.stats) : null],
-  );
 }
 
 function listJobs(): Job[] {
-  const files = existsSync(JOBS) ? Array.from(new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) : [];
-  return files
-    .map((f) => {
-      try {
-        const job = JSON.parse(readFileSync(join(JOBS, f), "utf8")) as Job;
-        job.chat = readChat(job.id);
-        return job;
-      } catch {
-        return null;
-      }
-    })
-    .filter((j): j is Job => Boolean(j))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 60);
-}
+  const rows = db.query(
+    `SELECT id, created_at, status, name, engine, options, stats,
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+     FROM jobs
+     ORDER BY created_at DESC
+     LIMIT 60`,
+  ).all() as Array<{
+    id: string;
+    created_at: string;
+    status: string;
+    name: string;
+    engine: string;
+    options: string;
+    stats: string | null;
+    progress: number;
+    stage: string;
+    phase: string | null;
+    views: string | null;
+    files: string | null;
+    chat: string | null;
+    source: string | null;
+    error: string | null;
+    updated_at: string | null;
+    resumable: number;
+  }>;
+  return rows.map((row) => ({
+    id: row.id,
+    createdAt: row.created_at,
+    status: row.status as Job["status"],
+    name: row.name,
+    engine: row.engine,
+    options: JSON.parse(row.options),
+    stats: row.stats ? JSON.parse(row.stats) : undefined,
+    progress: row.progress,
+    stage: row.stage,
+    phase: row.phase as Job["phase"],
+    views: row.views ? JSON.parse(row.views) : undefined,
+    files: row.files ? JSON.parse(row.files) : undefined,
+    chat: row.chat ? JSON.parse(row.chat) : [],
+    source: row.source ?? undefined,
+    error: row.error ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
+    resumable: row.resumable === 1,
+  }));
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -343,6 +585,12 @@ function safeId(id: string) {
 }
 
 function hasHi3dCheckpoint(job: Job): boolean {
+  // Check SQL checkpoints table first
+  const row = db.query(
+    `SELECT 1 FROM checkpoints WHERE job_id = ? AND stage = 'hi3d-refine' LIMIT 1`,
+  ).get(job.id);
+  if (row) return true;
+  // Fallback to disk check for backward compat
   for (const name of ["checkpoint.json", "hi3d_refined.glb"]) {
     const file = join(jobDir(job.id), name);
     try {
@@ -486,18 +734,51 @@ async function runJob(job: Job, resume = false) {
     join(dir, source),
     "--stage",
     phase,
+    "--server-url",
+    `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`, // Will be overridden by actual URL below
+    "--job-id",
+    job.id,
   ];
   if (phase === "views") scriptArgs.push("--views", (job.requestedViews || ["left", "right", "back"]).join(","));
   if (resume) scriptArgs.push("--resume");
+
+  // Prepare job metadata for stdin
+  const jobMetadata = {
+    id: job.id,
+    createdAt: job.createdAt,
+    status: job.status,
+    name: job.name,
+    engine: job.engine,
+    options: job.options,
+    views: job.views || {},
+    source: job.source,
+    phase: job.phase,
+    requestedViews: job.requestedViews,
+    viewProvider: job.viewProvider,
+    restyled: job.restyled,
+    restyleError: job.restyleError,
+    resumable: job.resumable,
+  };
+  const stdinData = JSON.stringify(jobMetadata);
+
+  const baseUrl = `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`;
+  const spawnEnv = {
+    ...process.env,
+    PYTHONUNBUFFERED: "1",
+    OMP_NUM_THREADS: "4",
+    MODEFY_API_URL: baseUrl,
+    MODEFY_JOB_ID: job.id,
+  };
 
   const started = Date.now();
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn(scriptArgs, {
       cwd: ROOT,
+      stdin: stdinData,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, PYTHONUNBUFFERED: "1", OMP_NUM_THREADS: "4" },
+      env: spawnEnv,
     });
   } catch (err) {
     job.status = "failed";
@@ -1392,6 +1673,115 @@ const server = Bun.serve({
         if (rest === "artifacts" && req.method === "GET") {
           return json({ files: artifactsOnDisk(id) });
         }
+        if (rest === "progress" && req.method === "POST") {
+          const body = (await req.json().catch(() => null)) as
+            | { progress?: number; stage?: string; phase?: string; message?: string; error?: string }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          const updates: string[] = [];
+          const params: unknown[] = [];
+          if (typeof body.progress === "number") {
+            updates.push("progress = ?");
+            params.push(Math.max(0, Math.min(100, Math.floor(body.progress))));
+          }
+          if (typeof body.stage === "string") {
+            updates.push("stage = ?");
+            params.push(body.stage.slice(0, 80));
+          }
+          if (typeof body.phase === "string") {
+            updates.push("phase = ?");
+            params.push(body.phase.slice(0, 40));
+          }
+          if (typeof body.error === "string") {
+            updates.push("error = ?");
+            params.push(body.error.slice(0, 500));
+          }
+          if (updates.length) {
+            updates.push("updated_at = ?");
+            params.push(new Date().toISOString());
+            params.push(id);
+            db.run(`UPDATE jobs SET ${updates.join(", ")} WHERE id = ?`, params);
+          }
+          return json({ ok: true });
+        }
+        // Checkpoint endpoints: /api/jobs/:id/checkpoints/:stage
+        const checkpointMatch = rest.match(/^checkpoints\/([a-z0-9-]+)$/i);
+        if (checkpointMatch && (req.method === "GET" || req.method === "POST")) {
+          const stage = checkpointMatch[1];
+          if (req.method === "GET") {
+            const row = db.query(
+              `SELECT key, file_path, digest, meta_json, created_at, updated_at
+               FROM checkpoints WHERE job_id = ? AND stage = ?`,
+            ).get(id, stage) as
+              | { key: string; file_path: string; digest: string; meta_json: string | null; created_at: string; updated_at: string }
+              | undefined;
+            if (!row) return json({ error: "Checkpoint not found" }, 404);
+            return json({
+              key: row.key,
+              file_path: row.file_path,
+              digest: row.digest,
+              meta: row.meta_json ? JSON.parse(row.meta_json) : null,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            });
+          }
+          // POST
+          const body = (await req.json().catch(() => null)) as
+            | { key: string; file_path: string; digest: string; meta?: Record<string, unknown> }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          if (!body.key || !body.file_path || !body.digest) {
+            return json({ error: "key, file_path, and digest are required." }, 400);
+          }
+          const now = new Date().toISOString();
+          db.run(
+            `INSERT INTO checkpoints (job_id, stage, key, file_path, digest, meta_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(job_id, stage, key) DO UPDATE SET
+               file_path=excluded.file_path,
+               digest=excluded.digest,
+               meta_json=excluded.meta_json,
+               updated_at=excluded.updated_at`,
+            [id, stage, body.key, body.file_path, body.digest, body.meta ? JSON.stringify(body.meta) : null, now, now],
+          );
+          return json({ ok: true });
+        }
+        // Artifact endpoints: /api/jobs/:id/artifacts
+        if (rest === "artifacts" && (req.method === "GET" || req.method === "POST")) {
+          if (req.method === "GET") {
+            const rows = db.query(
+              `SELECT filename, rel_path, size_bytes, mime, stage, created_at
+               FROM artifacts WHERE job_id = ? ORDER BY created_at`,
+            ).all(id) as Array<{ filename: string; rel_path: string; size_bytes: number; mime: string; stage: string; created_at: string }>;
+            return json({ artifacts: rows });
+          }
+          // POST
+          const body = (await req.json().catch(() => null)) as
+            | { filename: string; rel_path: string; size_bytes: number; mime: string; stage: string }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          if (!body.filename || !body.rel_path || typeof body.size_bytes !== "number" || !body.mime || !body.stage) {
+            return json({ error: "filename, rel_path, size_bytes, mime, and stage are required." }, 400);
+          }
+          const now = new Date().toISOString();
+          db.run(
+            `INSERT INTO artifacts (job_id, filename, rel_path, size_bytes, mime, stage, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(job_id, filename) DO UPDATE SET
+               rel_path=excluded.rel_path,
+               size_bytes=excluded.size_bytes,
+               mime=excluded.mime,
+               stage=excluded.stage`,
+            [id, body.filename, body.rel_path, body.size_bytes, body.mime, body.stage, now],
+          );
+          // Also update job's files JSON for backward compat
+          const job = readJob(id);
+          if (job) {
+            const files = { ...(job.files || {}), [body.filename]: body.rel_path };
+            db.run(`UPDATE jobs SET files = ?, updated_at = ? WHERE id = ?`, [JSON.stringify(files), now, id]);
+          }
+          return json({ ok: true });
+        }
         return json({ error: "Not found" }, 404);
       }
 
@@ -1442,6 +1832,8 @@ async function sweepVast() {
     lastSweep = { at: Date.now(), result: `sweep failed: ${String(e)}` };
   }
 }
+
 setInterval(() => void sweepVast(), hi3dVastSweepMs);
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);
+
