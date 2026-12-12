@@ -906,7 +906,7 @@ async function runJob(job: Job, resume = false) {
   try {
     proc = Bun.spawn(scriptArgs, {
       cwd: ROOT,
-      stdin: stdinData,
+      stdin: new Blob([stdinData]),
       stdout: "pipe",
       stderr: "pipe",
       env: spawnEnv,
@@ -1369,7 +1369,7 @@ async function handleFetch(req: Request): Promise<Response> {
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=31`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=32`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }

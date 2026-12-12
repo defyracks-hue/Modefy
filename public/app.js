@@ -669,9 +669,8 @@ function showReview(job, scroll = false) {
       const has = Boolean(views[name]);
       const isSource = name === "front" && views.front === job.source;
       const src = !multi && restyled ? `${BASE}api/jobs/${job.id}/restyled?v=${encodeURIComponent(job.updatedAt || "")}` : reviewImageUrl(job, name);
-      const thumbSrc = `${BASE}api/jobs/${job.id}/thumbnail/${name}?w=320&h=240&format=webp&q=75`;
       const image = (has || (!multi && restyled))
-        ? `<img src="${thumbSrc}" alt="${escapeHtml(name)} view" loading="lazy" decoding="async" width="320" height="240" data-full="${src}" />`
+        ? `<img src="${src}" alt="${escapeHtml(name)} view" loading="lazy" decoding="async" />`
         : `<div class="review-empty">No ${escapeHtml(name)} view yet</div>`;
       const regen = multi && !isSource ? `<button type="button" class="tile-regen" data-regen="${name}">Regenerate</button>` : "";
       const tag = !multi && restyled ? ' <span class="tile-tag">· restyled</span>' : isSource ? ' <span class="tile-tag">· source</span>' : "";
