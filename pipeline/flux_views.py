@@ -296,32 +296,25 @@ def _restyle_prompt(prompt: str, strength: float = 0.5, portrait: bool = False) 
             f"{identity}"
         )
 
-    # User prompt = explicit edit. Make the instruction primary; keep preservation only as
-    # needed for the selected strength so the instruction is not cancelled by conflicting rules.
+    # User prompt = explicit edit. The user's instruction is the job; do not add
+    # competing "keep original..." rules that cancel it out.
     if strength <= 0.35:
         return (
-            "Edit the input image subtly. "
-            f"{prompt} "
-            "Keep the subject recognizably the same (identity, proportions, pose, and camera framing). "
-            "Apply only the changes the instruction asks for; avoid unrelated redesign."
-            " No text, no watermark, no border."
+            f"Edit the input image: {prompt} "
+            "Apply only the changes the instruction asks for."
+            " No text, no watermark."
             f"{identity}"
         )
     if strength <= 0.7:
         return (
-            "Edit the input image. "
-            f"{prompt} "
-            "Preserve the subject's core identity and overall pose, but make the requested changes clearly visible. "
-            "Do not let the original materials, colors, or background override the instruction."
-            " No text, no watermark, no border."
+            f"Edit the input image: {prompt} "
+            "Make the requested changes clearly visible."
+            " No text, no watermark."
             f"{identity}"
         )
     return (
-        "Transform the input image. "
         f"{prompt} "
-        "Keep only the core subject recognizable; follow the instruction over preserving the original look, "
-        "materials, colors, silhouette details, or background."
-        " No text, no watermark, no border."
+        "No text, no watermark."
         f"{identity}"
     )
 
@@ -369,7 +362,8 @@ def generate_restyle(
     image_bytes = open(image_path, "rb").read()
     full_prompt = _restyle_prompt(prompt, strength, portrait)
     seed = int(os.getenv("FLUX_SEED", "42"))
-    print(f"[restyle] provider_order={providers} strength={strength:.2f} portrait={portrait} prompt={full_prompt}", flush=True)
+    import sys
+    print(f"[restyle] provider_order={providers} strength={strength:.2f} portrait={portrait} prompt={full_prompt}", flush=True, file=sys.stderr)
     errors = []
     for provider in providers:
         try:
