@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket as _socket
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -17,6 +19,21 @@ from urllib.parse import parse_qs, urlsplit
 
 import vast_hi3d as vast
 from gpu_pool import GpuPool
+
+
+def _sd_notify(msg: str) -> None:
+    """Send a notification to systemd if NOTIFY_SOCKET is set."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except Exception:
+        pass  # watchdog notification is best-effort
 
 
 class _PoolHTTPServer(ThreadingHTTPServer):
@@ -59,23 +76,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
     def do_GET(self) -> None:  # noqa: N802
-        parsed = urlsplit(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        path = urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/health":
             self._send(HTTPStatus.OK, {"ok": True})
         elif path == "/status":
             self._run(self.pool.status)
-        elif path == "/actions":
-            raw = (parse_qs(parsed.query).get("limit") or ["50"])[0]
-            try:
-                limit = int(raw)
-            except ValueError:
-                limit = 50
-            self._run(lambda: self.pool.actions(limit))
         elif path == "/settings":
             self._run(lambda: self.pool.settings().as_dict())
         elif path == "/gpu-options":
             self._run(vast.gpu_option_estimates)
+        elif path == "/actions":
+            q = parse_qs(urlsplit(self.path).query)
+            try:
+                limit = int((q.get("limit") or ["50"])[0])
+            except (TypeError, ValueError):
+                limit = 50
+            limit = max(1, min(500, limit))
+            self._run(lambda: self.pool.actions(limit))
         else:
             self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -132,15 +149,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=int(os.environ.get("HI3D_GPU_DAEMON_PORT", "7691")))
     args = parser.parse_args(argv)
 
-    pool = GpuPool(
-        emit=lambda level, message, detail=None: print(
-            f"[gpu-pool] {level}: {message}" + (f" ({detail})" if detail else ""), flush=True
-        )
-    )
+    pool = GpuPool()
     server = make_server(pool, args.host, args.port)
     stop = threading.Event()
     threading.Thread(target=pool.serve_forever, args=(stop,), daemon=True, name="gpu-scheduler").start()
     print(f"[gpu-daemon] listening on http://{args.host}:{args.port}", flush=True)
+
+    # Notify systemd we're ready and start watchdog pings
+    _sd_notify("READY=1")
+
+    def _watchdog():
+        while not stop.is_set():
+            _sd_notify("WATCHDOG=1")
+            stop.wait(10)
+    threading.Thread(target=_watchdog, daemon=True, name="sd-watchdog").start()
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

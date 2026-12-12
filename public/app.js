@@ -379,7 +379,7 @@ function openLightbox(job) {
   $("lightbox-grid").innerHTML = names
     .map((name) => {
       const label = name.replace(/^view-|\.png$/g, "");
-      return `<figure><img src="${BASE}api/jobs/${job.id}/files/${name}" alt="${escapeHtml(label)} view" /><figcaption>${escapeHtml(label)}</figcaption></figure>`;
+      return `<figure><img src="${BASE}api/jobs/${job.id}/files/${name}" alt="${escapeHtml(label)} view" loading="lazy" /><figcaption>${escapeHtml(label)}</figcaption></figure>`;
     })
     .join("");
   $("lightbox").hidden = false;
@@ -460,7 +460,7 @@ function renderHistory() {
       const removable = j.status === "done" || j.status === "review" || j.status === "failed" || j.status === "cancelled";
       return `<div class="history-row">
         <button type="button" class="history-item ${state.job?.id === j.id ? "active" : ""}" data-id="${j.id}">
-          <img src="${BASE}api/jobs/${j.id}/image" alt="" loading="lazy" />
+          <img src="${BASE}api/jobs/${j.id}/thumbnail/image?w=160&h=120&format=webp&q=70" alt="" loading="lazy" decoding="async" width="34" height="34" />
           <span class="history-meta"><strong>${escapeHtml(j.name || "Untitled")}</strong><span>${escapeHtml(j.status)} · ${escapeHtml((j.options?.heightMm ?? 100) + " mm")}</span></span>
         </button>
         ${removable ? `<button type="button" class="history-remove" data-remove="${j.id}" title="Remove model" aria-label="Remove ${escapeHtml(j.name || "model")}">${trashIcon}</button>` : ""}
@@ -669,8 +669,9 @@ function showReview(job, scroll = false) {
       const has = Boolean(views[name]);
       const isSource = name === "front" && views.front === job.source;
       const src = !multi && restyled ? `${BASE}api/jobs/${job.id}/restyled?v=${encodeURIComponent(job.updatedAt || "")}` : reviewImageUrl(job, name);
+      const thumbSrc = `${BASE}api/jobs/${job.id}/thumbnail/${name}?w=320&h=240&format=webp&q=75`;
       const image = (has || (!multi && restyled))
-        ? `<img src="${src}" alt="${escapeHtml(name)} view" />`
+        ? `<img src="${thumbSrc}" alt="${escapeHtml(name)} view" loading="lazy" decoding="async" width="320" height="240" data-full="${src}" />`
         : `<div class="review-empty">No ${escapeHtml(name)} view yet</div>`;
       const regen = multi && !isSource ? `<button type="button" class="tile-regen" data-regen="${name}">Regenerate</button>` : "";
       const tag = !multi && restyled ? ' <span class="tile-tag">· restyled</span>' : isSource ? ' <span class="tile-tag">· source</span>' : "";

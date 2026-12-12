@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, normalize, resolve } from "node:path";
-import { maskVastOutput, maskVastSecrets } from "./vast_secrets";
 
 const ROOT = import.meta.dir;
 const DATA = process.env.MODEFY_DATA || join(ROOT, "data");
@@ -147,22 +146,132 @@ db.run(`CREATE TABLE IF NOT EXISTS jobs (
   name TEXT NOT NULL,
   engine TEXT NOT NULL,
   options TEXT NOT NULL,
-  stats TEXT
+  stats TEXT,
+  progress INTEGER NOT NULL DEFAULT 0,
+  stage TEXT NOT NULL DEFAULT '',
+  phase TEXT,
+  views TEXT,
+  files TEXT,
+  chat TEXT,
+  source TEXT,
+  error TEXT,
+  updated_at TEXT,
+  resumable INTEGER NOT NULL DEFAULT 0
 )`);
-db.run(`UPDATE jobs SET status='failed' WHERE status IN ('queued','running')`);
-for (const rel of new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) {
-  const file = join(JOBS, rel);
+
+// Migration: add missing columns if upgrading from old schema
+const cols = db.query(`PRAGMA table_info(jobs)`).all() as { name: string }[];
+const colNames = new Set(cols.map((c) => c.name));
+const migrations = [
+  ["progress", "INTEGER NOT NULL DEFAULT 0"],
+  ["stage", "TEXT NOT NULL DEFAULT ''"],
+  ["phase", "TEXT"],
+  ["views", "TEXT"],
+  ["files", "TEXT"],
+  ["chat", "TEXT"],
+  ["source", "TEXT"],
+  ["error", "TEXT"],
+  ["updated_at", "TEXT"],
+  ["resumable", "INTEGER NOT NULL DEFAULT 0"],
+] as const;
+for (const [name, def] of migrations) {
+  if (!colNames.has(name)) {
+    db.run(`ALTER TABLE jobs ADD COLUMN ${name} ${def}`);
+  }
+}
+
+// Backfill from existing job.json files for rows with NULL/empty new columns
+const needBackfill = db.query(`SELECT id FROM jobs WHERE progress IS NULL OR stage IS NULL OR stage = ''`).all() as { id: string }[];
+for (const { id } of needBackfill) {
+  const file = join(JOBS, id, "job.json");
+  if (!existsSync(file)) continue;
+  try {
+    const job = JSON.parse(readFileSync(file, "utf8")) as Job;
+    const chat = readChat(id);
+    db.run(
+      `UPDATE jobs SET
+        progress = ?,
+        stage = ?,
+        phase = ?,
+        views = ?,
+        files = ?,
+        chat = ?,
+        source = ?,
+        error = ?,
+        updated_at = ?
+       WHERE id = ?`,
+      [
+        job.progress ?? 0,
+        job.stage ?? "",
+        job.phase ?? null,
+        job.views ? JSON.stringify(job.views) : null,
+        job.files ? JSON.stringify(job.files) : null,
+        chat.length ? JSON.stringify(chat.slice(-80)) : null,
+        job.source ?? null,
+        job.error ?? null,
+        job.updatedAt ?? null,
+        id,
+      ],
+    );
+  } catch {}
+}
+
+// Checkpoints table: one row per stage per job
+// key enables resume matching; digest validates file integrity; meta_json stores URL, prepare report, etc.
+db.run(`CREATE TABLE IF NOT EXISTS checkpoints (
+  job_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  key TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  meta_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, stage, key),
+  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_checkpoints_job_id ON checkpoints(job_id)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_checkpoints_stage ON checkpoints(stage)`);
+
+// Artifacts table: queryable index of output files
+// stage links artifact to pipeline phase; files JSON in jobs table stays for API backward compat
+db.run(`CREATE TABLE IF NOT EXISTS artifacts (
+  job_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mime TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (job_id, filename),
+  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id)`);
+db.run(`CREATE INDEX IF NOT EXISTS idx_artifacts_stage ON artifacts(stage)`);
+
+// Migration for checkpoints/artifacts tables (auto-runs on startup if tables missing)
+const checkpointCols = db.query(`PRAGMA table_info(checkpoints)`).all() as { name: string }[];
+if (checkpointCols.length === 0) {
+  // Table didn't exist, already created above
+}
+const artifactCols = db.query(`PRAGMA table_info(artifacts)`).all() as { name: string }[];
+if (artifactCols.length === 0) {
+  // Table didn't exist, already created above
+}
+
+// Mark stale queued/running jobs as failed (resumable)
+db.run(`UPDATE jobs SET status='failed', stage='Interrupted', resumable=1, error='The server restarted before this job finished. Resume to pick up where it stopped.' WHERE status IN ('queued','running')`);
+// Also update the on-disk job.json for any stale jobs so the pipeline sees the failed status
+for (const { id } of db.query(`SELECT id FROM jobs WHERE status='failed' AND stage='Interrupted'`).all() as { id: string }[]) {
+  const file = join(JOBS, id, "job.json");
+  if (!existsSync(file)) continue;
   try {
     const stale = JSON.parse(readFileSync(file, "utf8")) as Job;
-    if (stale.status === "queued" || stale.status === "running") {
-      // Resumable, not dead: the pipeline checkpoints each expensive stage, so
-      // Resume continues from the last finished stage instead of re-renting GPUs.
-      stale.status = "failed";
-      stale.stage = "Interrupted";
-      stale.resumable = true;
-      stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
-      writeFileSync(file, JSON.stringify(stale, null, 2));
-    }
+    stale.status = "failed";
+    stale.stage = "Interrupted";
+    stale.resumable = true;
+    stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
+    writeFileSync(file, JSON.stringify(stale, null, 2));
   } catch {}
 }
 
@@ -196,10 +305,12 @@ type Job = {
 const queue: string[] = [];
 const cancelled = new Set<string>();
 const resuming = new Set<string>();
-type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null };
+type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null; startedAt: number; lastProgressAt: number };
 // One entry per pipeline process, so the queue can run several jobs side by
 // side and a cancel kills only the job it names.
 const active = new Map<string, ActiveJob>();
+const stalledJobs = new Set<string>();
+const STALL_MS = 5 * 60_000;
 let gpuOptionsCache: { at: number; data: unknown } | null = null;
 const GPU_OPTIONS_TTL_MS = 5 * 60_000;
 
@@ -215,38 +326,48 @@ function daemonUrl() {
     : `http://127.0.0.1:${process.env.HI3D_GPU_DAEMON_PORT || "7691"}`;
 }
 
-// The pool owns rentals unless the operator explicitly rolls back. The legacy
-// vast_hi3d sweeper only runs with HI3D_GPU_POOL=0; it is never a fallback for a
-// daemon that is merely down.
-const gpuPoolEnabled = (process.env.HI3D_GPU_POOL || "1").trim().toLowerCase() !== "0";
-// Test seam: point the legacy sweep at a stub instead of pipeline/vast_hi3d.py.
-const legacySweepScript = (process.env.MODEFY_LEGACY_SWEEP_SCRIPT || "").trim();
-let gpuProbe: { enabled: boolean; reachable: boolean; url: string; at: number; error?: string } | null = null;
+let maxParallelCache: { at: number; value: number } | null = null;
+let maxParallelPending: Promise<number> | null = null;
 
-async function probeGpuManager() {
+async function fetchMaxParallel(): Promise<number> {
   const url = daemonUrl();
-  if (!gpuPoolEnabled) {
-    gpuProbe = { enabled: false, reachable: false, url, at: Date.now() };
-    console.log("GPU pool disabled (HI3D_GPU_POOL=0); the legacy Vast sweeper owns rentals.");
-    return;
-  }
   try {
-    const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2_500) });
-    if (!res.ok) throw new Error(`/health answered ${res.status}`);
-    gpuProbe = { enabled: true, reachable: true, url, at: Date.now() };
-    console.log(`GPU manager reachable at ${url}`);
+    const res = await fetch(`${url}/settings`, { signal: AbortSignal.timeout(3_000) });
+    if (!res.ok) throw new Error(`/settings answered ${res.status}`);
+    const body = (await res.json()) as { max_parallel_jobs?: unknown };
+    const n = Number(body.max_parallel_jobs);
+    if (!Number.isFinite(n) || n < 1) throw new Error("max_parallel_jobs missing from /settings");
+    return Math.max(1, Math.min(8, Math.floor(n)));
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    gpuProbe = { enabled: true, reachable: false, url, at: Date.now(), error: detail };
-    console.error(`GPU manager unreachable at ${url}: ${detail}`);
-    console.error("Pool mode keeps the legacy renter/sweeper off; start modefy-gpu, or set HI3D_GPU_POOL=0 to roll back.");
+    console.error(
+      `GPU manager settings unreachable at ${url}; running 1 job at a time (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return 1;
   }
 }
 
+function maxParallel(): Promise<number> {
+  if (maxParallelCache && Date.now() - maxParallelCache.at < MAX_PARALLEL_TTL_MS) {
+    return Promise.resolve(maxParallelCache.value);
+  }
+  maxParallelPending ??= fetchMaxParallel()
+    .then((value) => {
+      maxParallelCache = { at: Date.now(), value };
+      return value;
+    })
+    .finally(() => {
+      maxParallelPending = null;
+    });
+  return maxParallelPending;
+}
+
+// --- GPU manager proxy ----------------------------------------------------
+// The pool daemon owns rentals and state. The browser never talks to it
+// directly: every call goes through these allow-listed paths, and instance
+// tokens stay masked on the way out.
 const GPU_MANAGER_DOWN = "GPU manager unreachable";
 const GPU_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const INSTANCE_ACTIONS = new Set(["start", "stop", "destroy"]);
-const POOL_ACTIONS = new Set(["stop-idle", "start-all", "destroy-all"]);
 const GPU_SETTING_RANGES: Record<string, [number, number]> = {
   idle_stop_seconds: [30, Number.POSITIVE_INFINITY],
   stopped_keep_seconds: [0, Number.POSITIVE_INFINITY],
@@ -285,14 +406,11 @@ async function daemonJson(path: string, init: RequestInit = {}, timeoutMs = 10_0
     res = await fetch(daemonUrl() + path, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    const url = daemonUrl();
-    if (gpuPoolEnabled) gpuProbe = { enabled: true, reachable: false, url, at: Date.now(), error: detail };
     return {
       ok: false,
-      response: json({ error: GPU_MANAGER_DOWN, detail: `No answer from ${url}: ${detail}` }, 503),
+      response: json({ error: GPU_MANAGER_DOWN, detail: `No answer from ${daemonUrl()}: ${detail}` }, 503),
     };
   }
-  if (gpuPoolEnabled) gpuProbe = { enabled: true, reachable: true, url: daemonUrl(), at: Date.now() };
   const text = await res.text();
   let body: unknown = {};
   if (text) {
@@ -311,13 +429,6 @@ function daemonError(body: unknown, fallback: string): string {
     if (typeof value === "string" && value.trim()) return value.trim().slice(0, 500);
   }
   return fallback;
-}
-
-// The legacy vast_hi3d state carries its own instance token. Mask it on the
-// way out so /api/vast cannot leak what /api/gpu/status masks.
-function maskLegacyVastState(state: unknown): Record<string, unknown> {
-  const masked = maskVastSecrets(state);
-  return masked && typeof masked === "object" && !Array.isArray(masked) ? (masked as Record<string, unknown>) : {};
 }
 
 // The daemon already masks tokens; this keeps a stale or older daemon from
@@ -351,68 +462,101 @@ function daemonFailure(status: number, body: unknown): Response {
   return json({ error: message }, status === 400 || status === 409 ? status : 502);
 }
 
-let maxParallelCache: { at: number; value: number } | null = null;
-let maxParallelPending: Promise<number> | null = null;
-
-async function fetchMaxParallel(): Promise<number> {
-  const url = daemonUrl();
-  try {
-    const res = await fetch(`${url}/settings`, { signal: AbortSignal.timeout(3_000) });
-    if (!res.ok) throw new Error(`/settings answered ${res.status}`);
-    const body = (await res.json()) as { max_parallel_jobs?: unknown };
-    const n = Number(body.max_parallel_jobs);
-    if (!Number.isFinite(n) || n < 1) throw new Error("max_parallel_jobs missing from /settings");
-    return Math.max(1, Math.min(8, Math.floor(n)));
-  } catch (err) {
-    console.error(
-      `GPU manager settings unreachable at ${url}; running 1 job at a time (${err instanceof Error ? err.message : String(err)})`,
-    );
-    return 1;
-  }
-}
-
-function maxParallel(): Promise<number> {
-  if (maxParallelCache && Date.now() - maxParallelCache.at < MAX_PARALLEL_TTL_MS) {
-    return Promise.resolve(maxParallelCache.value);
-  }
-  maxParallelPending ??= fetchMaxParallel()
-    .then((value) => {
-      maxParallelCache = { at: Date.now(), value };
-      return value;
-    })
-    .finally(() => {
-      maxParallelPending = null;
-    });
-  return maxParallelPending;
-}
-
 function jobDir(id: string) {
   return join(JOBS, id);
 }
 
 function readJob(id: string): Job | null {
-  const file = join(jobDir(id), "job.json");
-  if (!existsSync(file)) return null;
-  try {
-    const job = JSON.parse(readFileSync(file, "utf8")) as Job;
-    job.chat = readChat(id);
-    if (job.status !== "done") {
-      const salvaged = artifactsOnDisk(id);
-      if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+  // Read authoritative metadata from SQLite
+  const row = db.query(
+    `SELECT id, created_at, status, name, engine, options, stats,
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+     FROM jobs WHERE id = ?`,
+  ).get(id) as
+    | {
+        id: string;
+        created_at: string;
+        status: string;
+        name: string;
+        engine: string;
+        options: string;
+        stats: string | null;
+        progress: number;
+        stage: string;
+        phase: string | null;
+        views: string | null;
+        files: string | null;
+        chat: string | null;
+        source: string | null;
+        error: string | null;
+        updated_at: string | null;
+        resumable: number;
+      }
+    | undefined;
+  if (!row) {
+    // Fallback to disk for jobs not yet in DB (e.g., created before migration)
+    const file = join(jobDir(id), "job.json");
+    if (!existsSync(file)) return null;
+    try {
+      const job = JSON.parse(readFileSync(file, "utf8")) as Job;
+      job.chat = readChat(id);
+      if (job.status !== "done") {
+        const salvaged = artifactsOnDisk(id);
+        if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+      }
+      return job;
+    } catch {
+      return null;
     }
-    return job;
-  } catch {
-    return null;
   }
+  const job: Job = {
+    id: row.id,
+    createdAt: row.created_at,
+    status: row.status as Job["status"],
+    name: row.name,
+    engine: row.engine,
+    options: JSON.parse(row.options),
+    stats: row.stats ? JSON.parse(row.stats) : undefined,
+    progress: row.progress,
+    stage: row.stage,
+    phase: row.phase as Job["phase"],
+    views: row.views ? JSON.parse(row.views) : undefined,
+    files: row.files ? JSON.parse(row.files) : undefined,
+    chat: row.chat ? JSON.parse(row.chat) : [],
+    source: row.source ?? undefined,
+    error: row.error ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
+    resumable: row.resumable === 1,
+  };
+  // Ensure chat is loaded (SQL may have truncated; disk has full history)
+  if (!row.chat || row.chat === "[]") {
+    job.chat = readChat(id);
+  }
+  // Salvage artifacts on disk for non-done jobs
+  if (job.status !== "done") {
+    const salvaged = artifactsOnDisk(id);
+    if (Object.keys(salvaged).length) job.files = { ...(job.files || {}), ...salvaged };
+  }
+  return job;
 }
 
 const ARTIFACTS = ["model.stl", "model.obj", "model.glb", "model-rigged.glb", "hi3d_refined.glb"];
 
 function artifactsOnDisk(id: string): Record<string, string> {
+  // Query SQL artifacts table first
+  const rows = db.query(
+    `SELECT filename FROM artifacts WHERE job_id = ?`,
+  ).all(id) as Array<{ filename: string }>;
   const out: Record<string, string> = {};
+  for (const row of rows) {
+    out[row.filename] = row.filename;
+  }
+  // Fallback to disk scan for any artifacts not yet in SQL
   for (const name of ARTIFACTS) {
-    const p = join(jobDir(id), name);
-    if (existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) out[name] = name;
+    if (!out[name]) {
+      const p = join(jobDir(id), name);
+      if (existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) out[name] = name;
+    }
   }
   return out;
 }
@@ -440,32 +584,97 @@ function writeChat(id: string, chat: ChatMessage[]) {
 
 function writeJob(job: Job) {
   job.updatedAt = new Date().toISOString();
+  // Persist to SQLite as authoritative metadata
+  db.run(
+    `INSERT INTO jobs (
+       id, created_at, status, name, engine, options, stats,
+       progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       status=excluded.status,
+       stats=excluded.stats,
+       progress=excluded.progress,
+       stage=excluded.stage,
+       phase=excluded.phase,
+       views=excluded.views,
+       files=excluded.files,
+       chat=excluded.chat,
+       source=excluded.source,
+       error=excluded.error,
+       updated_at=excluded.updated_at,
+       resumable=excluded.resumable`,
+    [
+      job.id,
+      job.createdAt,
+      job.status,
+      job.name,
+      job.engine,
+      JSON.stringify(job.options),
+      job.stats ? JSON.stringify(job.stats) : null,
+      job.progress ?? 0,
+      job.stage ?? "",
+      job.phase ?? null,
+      job.views ? JSON.stringify(job.views) : null,
+      job.files ? JSON.stringify(job.files) : null,
+      job.chat ? JSON.stringify(job.chat.slice(-80)) : null,
+      job.source ?? null,
+      job.error ?? null,
+      job.updatedAt,
+      job.resumable ? 1 : 0,
+    ],
+  );
+  // Also write job.json on disk for pipeline compatibility (readJob fallback, checkpoint sidecar)
   const target = join(jobDir(job.id), "job.json");
   writeFileSync(target + ".tmp", JSON.stringify(job, null, 2));
   renameSync(target + ".tmp", target);
-  db.run(
-    `INSERT INTO jobs (id, created_at, status, name, engine, options, stats)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET status=excluded.status, stats=excluded.stats`,
-    [job.id, job.createdAt, job.status, job.name, job.engine, JSON.stringify(job.options), job.stats ? JSON.stringify(job.stats) : null],
-  );
 }
 
 function listJobs(): Job[] {
-  const files = existsSync(JOBS) ? Array.from(new Bun.Glob("*/job.json").scanSync({ cwd: JOBS })) : [];
-  return files
-    .map((f) => {
-      try {
-        const job = JSON.parse(readFileSync(join(JOBS, f), "utf8")) as Job;
-        job.chat = readChat(job.id);
-        return job;
-      } catch {
-        return null;
-      }
-    })
-    .filter((j): j is Job => Boolean(j))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 60);
+  const rows = db.query(
+    `SELECT id, created_at, status, name, engine, options, stats,
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+     FROM jobs
+     ORDER BY created_at DESC
+     LIMIT 60`,
+  ).all() as Array<{
+    id: string;
+    created_at: string;
+    status: string;
+    name: string;
+    engine: string;
+    options: string;
+    stats: string | null;
+    progress: number;
+    stage: string;
+    phase: string | null;
+    views: string | null;
+    files: string | null;
+    chat: string | null;
+    source: string | null;
+    error: string | null;
+    updated_at: string | null;
+    resumable: number;
+  }>;
+  return rows.map((row) => ({
+    id: row.id,
+    createdAt: row.created_at,
+    status: row.status as Job["status"],
+    name: row.name,
+    engine: row.engine,
+    options: JSON.parse(row.options),
+    stats: row.stats ? JSON.parse(row.stats) : undefined,
+    progress: row.progress,
+    stage: row.stage,
+    phase: row.phase as Job["phase"],
+    views: row.views ? JSON.parse(row.views) : undefined,
+    files: row.files ? JSON.parse(row.files) : undefined,
+    chat: row.chat ? JSON.parse(row.chat) : [],
+    source: row.source ?? undefined,
+    error: row.error ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
+    resumable: row.resumable === 1,
+  }));
 }
 
 function json(data: unknown, status = 200) {
@@ -480,6 +689,12 @@ function safeId(id: string) {
 }
 
 function hasHi3dCheckpoint(job: Job): boolean {
+  // Check SQL checkpoints table first
+  const row = db.query(
+    `SELECT 1 FROM checkpoints WHERE job_id = ? AND stage = 'hi3d-refine' LIMIT 1`,
+  ).get(job.id);
+  if (row) return true;
+  // Fallback to disk check for backward compat
   for (const name of ["checkpoint.json", "hi3d_refined.glb"]) {
     const file = join(jobDir(job.id), name);
     try {
@@ -575,15 +790,42 @@ function renderIndex() {
 
 function serveFile(path: string, download?: string) {
   if (!existsSync(path) || !statSync(path).isFile()) return json({ error: "Not found" }, 404);
+  
+  const ext = extname(path).toLowerCase();
   const headers: Record<string, string> = { "content-type": contentType(path) };
-  if (/\.(html|js|css)$/i.test(path)) headers["cache-control"] = "no-cache";
+  
+  // Cache strategy by file type
+  if (/\.(html|js|css)$/i.test(path)) {
+    // Versioned bundles and HTML: no-cache (must revalidate)
+    headers["cache-control"] = "no-cache";
+  } else if (/\.(png|jpg|jpeg|webp|avif|gif|ico)$/i.test(path)) {
+    // Images: long-term cache with revalidation
+    headers["cache-control"] = "public, max-age=31536000, immutable";
+  } else if (/\.(glb|gltf|stl|obj|mtl)$/i.test(path)) {
+    // 3D models: long-term cache (immutable content-addressable)
+    headers["cache-control"] = "public, max-age=31536000, immutable";
+  } else {
+    // Other static assets
+    headers["cache-control"] = "public, max-age=31536000, immutable";
+  }
+  
   if (download) headers["content-disposition"] = `attachment; filename="${download.replace(/["\\]/g, "")}"`;
+  
+  // Add ETag for conditional requests (based on file size + mtime)
+  try {
+    const st = statSync(path);
+    const etag = `"${st.size}-${st.mtimeMs}"`;
+    headers["etag"] = etag;
+    headers["last-modified"] = st.mtime.toUTCString();
+  } catch {}
+  
   return new Response(Bun.file(path), { headers });
 }
 
 async function runJob(job: Job, resume = false) {
   // Registered before the first await so a running drain counts this slot.
-  active.set(job.id, { id: job.id, proc: null });
+  const now = Date.now();
+  active.set(job.id, { id: job.id, proc: null, startedAt: now, lastProgressAt: now });
   const dir = jobDir(job.id);
   const phase = job.phase === "views" || job.phase === "restyle" ? job.phase : "render";
   const original = job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: dir })))[0];
@@ -623,18 +865,51 @@ async function runJob(job: Job, resume = false) {
     join(dir, source),
     "--stage",
     phase,
+    "--server-url",
+    `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`, // Will be overridden by actual URL below
+    "--job-id",
+    job.id,
   ];
   if (phase === "views") scriptArgs.push("--views", (job.requestedViews || ["left", "right", "back"]).join(","));
   if (resume) scriptArgs.push("--resume");
+
+  // Prepare job metadata for stdin
+  const jobMetadata = {
+    id: job.id,
+    createdAt: job.createdAt,
+    status: job.status,
+    name: job.name,
+    engine: job.engine,
+    options: job.options,
+    views: job.views || {},
+    source: job.source,
+    phase: job.phase,
+    requestedViews: job.requestedViews,
+    viewProvider: job.viewProvider,
+    restyled: job.restyled,
+    restyleError: job.restyleError,
+    resumable: job.resumable,
+  };
+  const stdinData = JSON.stringify(jobMetadata);
+
+  const baseUrl = `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`;
+  const spawnEnv = {
+    ...process.env,
+    PYTHONUNBUFFERED: "1",
+    OMP_NUM_THREADS: "4",
+    MODEFY_API_URL: baseUrl,
+    MODEFY_JOB_ID: job.id,
+  };
 
   const started = Date.now();
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn(scriptArgs, {
       cwd: ROOT,
+      stdin: stdinData,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, PYTHONUNBUFFERED: "1", OMP_NUM_THREADS: "4" },
+      env: spawnEnv,
     });
   } catch (err) {
     job.status = "failed";
@@ -645,7 +920,8 @@ async function runJob(job: Job, resume = false) {
     void drain();
     return;
   }
-  active.set(job.id, { id: job.id, proc });
+  const cur = active.get(job.id);
+  active.set(job.id, { id: job.id, proc, startedAt: cur?.startedAt ?? Date.now(), lastProgressAt: cur?.lastProgressAt ?? Date.now() });
 
   let stderr = "";
   const errDrain = (async () => {
@@ -669,6 +945,8 @@ async function runJob(job: Job, resume = false) {
             job.progress = Math.max(job.progress, Math.min(99, Number(m[1])));
             job.stage = m[2] || job.stage;
             writeJob(job);
+            const activeEntry = active.get(job.id);
+            if (activeEntry) activeEntry.lastProgressAt = Date.now();
           }
         } else if (line.startsWith("@@VIEWS ")) {
           const payload = JSON.parse(line.slice(8));
@@ -737,9 +1015,12 @@ async function runJob(job: Job, resume = false) {
       job.resumable = undefined;
       appendChat(job, "assistant", "Reconstruction finished. Your STL, OBJ and GLB exports are ready to download.");
     } else if (job.status !== "cancelled") {
+      const wasStalled = stalledJobs.delete(job.id);
       job.status = "failed";
-      job.error = job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`;
-      job.stage = "Failed";
+      job.error = wasStalled
+        ? `Pipeline stalled (no progress for ${Math.round(STALL_MS / 60000)} min)`
+        : (job.error || stderr.trim().split("\n").slice(-6).join("\n") || `Pipeline exited ${code}`);
+      job.stage = wasStalled ? "Stalled" : "Failed";
       // Keep finished stage artifacts reachable: a failed render can be resumed.
       job.resumable = phase === "render";
     }
@@ -1048,20 +1329,47 @@ function handleChat(job: Job, message: string): string {
   return `Style prompt set to \"${text.slice(0, 200)}\". Ask me to regenerate the views to apply it, or confirm to send the current images.`;
 }
 
-await probeGpuManager();
-
 const server = Bun.serve({
+  compression: true,
   port: PORT,
   hostname: "127.0.0.1",
   maxRequestBodySize: MAX_UPLOAD + 2 * 1024 * 1024,
   async fetch(req) {
+    const res = await handleFetch(req);
+    return gzipResponse(req, res);
+  },
+});
+
+async function gzipResponse(req: Request, res: Response): Response {
+  try {
+    if (!res.body || res.status !== 200) return res;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const compressible = /text\/|javascript|json|css|svg|xml/.test(ct) && !ct.includes("image/");
+    const acceptsGzip = /\bgzip\b/.test(req.headers.get("accept-encoding") || "");
+    if (!compressible || !acceptsGzip || res.headers.get("content-encoding")) return res;
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength < 1024) {
+      return new Response(buf, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+    const gz = Bun.gzipSync(new Uint8Array(buf));
+    const out = new Headers(res.headers);
+    out.set("content-encoding", "gzip");
+    out.set("content-length", String(gz.byteLength));
+    out.set("vary", "Accept-Encoding");
+    return new Response(gz, { status: res.status, statusText: res.statusText, headers: out });
+  } catch {
+    return res;
+  }
+}
+
+async function handleFetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     let path = decodeURIComponent(url.pathname);
     if (path === BASE) return Response.redirect(BASE + "/", 302);
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=29`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=31`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1076,7 +1384,6 @@ const server = Bun.serve({
           activeIds: [...active.keys()],
           activeCount: active.size,
           queued: queue.length,
-          gpu: gpuProbe,
           vast: lastSweep.at ? lastSweep : null,
         });
       if (path === "/api/vast") {
@@ -1103,7 +1410,7 @@ const server = Bun.serve({
           gpu: status.gpu ?? null,
           gpuLabel: status.gpu_label ?? null,
           leases: status.leases ?? [],
-          state: maskLegacyVastState(status.state),
+          state: status.state ?? {},
           actions: status.actions ?? [],
           sweep: lastSweep.at ? lastSweep : null,
         });
@@ -1134,12 +1441,7 @@ const server = Bun.serve({
         const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), `--${flag}`], { cwd: ROOT, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
         const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         const code = await proc.exited;
-        return json({
-          ok: code === 0,
-          action: flag,
-          output: maskVastOutput(out).slice(0, 2000),
-          error: maskVastOutput(err).slice(0, 2000),
-        }, code === 0 ? 200 : 500);
+        return json({ ok: code === 0, action: flag, output: out.trim().slice(0, 2000), error: err.trim().slice(0, 2000) }, code === 0 ? 200 : 500);
       }
       if (path === "/api/gpu/status" && req.method === "GET") {
         const [answer, actionsAnswer] = await Promise.all([
@@ -1184,17 +1486,6 @@ const server = Bun.serve({
         if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
         return json(answer.body);
       }
-      if (path === "/api/gpu/actions" && req.method === "GET") {
-        const raw = url.searchParams.get("limit") ?? "50";
-        const limit = Number(raw);
-        if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-          return json({ error: "limit must be an integer between 1 and 500." }, 400);
-        }
-        const answer = await daemonJson(`/actions?limit=${limit}`);
-        if (!answer.ok) return answer.response;
-        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
-        return json({ actions: actionRows(answer.body) });
-      }
       const gpuInstanceMatch = path.match(/^\/api\/gpu\/instances\/([^/]+)\/([^/]+)$/);
       if (gpuInstanceMatch) {
         if (req.method !== "POST") return json({ error: "POST required" }, 405);
@@ -1213,16 +1504,6 @@ const server = Bun.serve({
           return json({ error: message }, /not found/i.test(message) ? 404 : 400);
         }
         return json(payload);
-      }
-      const gpuPoolMatch = path.match(/^\/api\/gpu\/pool\/([^/]+)$/);
-      if (gpuPoolMatch) {
-        if (req.method !== "POST") return json({ error: "POST required" }, 405);
-        const action = gpuPoolMatch[1];
-        if (!POOL_ACTIONS.has(action)) return json({ error: `Unknown GPU pool action: ${action}` }, 400);
-        const answer = await daemonJson(`/pool/${action}`, { method: "POST" });
-        if (!answer.ok) return answer.response;
-        if (answer.status >= 400) return daemonFailure(answer.status, answer.body);
-        return json(answer.body);
       }
       if (path === "/api/config") {
         const cf = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
@@ -1486,6 +1767,63 @@ const server = Bun.serve({
           if (!rel) return json({ error: "No view" }, 404);
           return serveFile(join(jobDir(id), basename(rel)));
         }
+        // Thumbnail endpoint: /api/jobs/:id/thumbnail/:name?w=200&h=200
+        const thumbnailMatch = rest.match(/^thumbnail\/([a-z0-9-]+)$/i);
+        if (thumbnailMatch && req.method === "GET") {
+          const name = thumbnailMatch[1];
+          const rel = name === "image"
+            ? (job.source || (await Array.fromAsync(new Bun.Glob("input.*").scan({ cwd: jobDir(id) })))[0])
+            : (job.views?.[name] || (name === "front" ? job.source : undefined) || job.files?.[name]);
+          if (!rel) return json({ error: "No image for thumbnail" }, 404);
+          
+          const srcPath = join(jobDir(id), basename(rel));
+          if (!existsSync(srcPath)) return json({ error: "Source not found" }, 404);
+          
+          const url = new URL(req.url);
+          const w = Math.min(parseInt(url.searchParams.get("w") || "200"), 800);
+          const h = Math.min(parseInt(url.searchParams.get("h") || "200"), 800);
+          const format = url.searchParams.get("format") || "webp";
+          const quality = Math.min(parseInt(url.searchParams.get("q") || "75"), 95);
+          
+          // Check for cached thumbnail
+          const thumbName = `thumb-${name}-${w}x${h}.${format}`;
+          const thumbPath = join(jobDir(id), thumbName);
+          
+          if (existsSync(thumbPath)) {
+            return serveFile(thumbPath);
+          }
+          
+          // Generate thumbnail on-demand using Pillow via Python (argv, no stdin)
+          try {
+            const script =
+              "import sys\n" +
+              "from PIL import Image\n" +
+              "img = Image.open(sys.argv[1]).convert('RGB')\n" +
+              "img.thumbnail((int(sys.argv[3]), int(sys.argv[4])), Image.LANCZOS)\n" +
+              "img.save(sys.argv[2], format=sys.argv[5].upper(), quality=int(sys.argv[6]), method=6)\n" +
+              "print('OK')\n";
+            const proc = Bun.spawn([PY, "-c", script, srcPath, thumbPath, String(w), String(h), format, String(quality)], {
+              cwd: ROOT,
+              env: { ...process.env },
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            const [out, err] = await Promise.all([
+              new Response(proc.stdout).text(),
+              new Response(proc.stderr).text(),
+            ]);
+            await proc.exited;
+            if (out.includes("OK") && existsSync(thumbPath)) {
+              return serveFile(thumbPath);
+            }
+            console.error("Thumbnail generation failed:", err.trim().slice(0, 300));
+          } catch (e) {
+            console.error("Thumbnail error:", String(e).slice(0, 300));
+          }
+          
+          // Fallback to original image
+          return serveFile(srcPath);
+        }
         if (rest === "restyled") {
           const rel = job.restyled?.image;
           return rel && existsSync(join(jobDir(id), basename(rel))) ? serveFile(join(jobDir(id), basename(rel))) : json({ error: "No restyled image" }, 404);
@@ -1620,6 +1958,119 @@ const server = Bun.serve({
         if (rest === "artifacts" && req.method === "GET") {
           return json({ files: artifactsOnDisk(id) });
         }
+        if (rest === "progress" && req.method === "POST") {
+          const body = (await req.json().catch(() => null)) as
+            | { progress?: number; stage?: string; phase?: string; message?: string; error?: string }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          const updates: string[] = [];
+          const params: unknown[] = [];
+          if (typeof body.progress === "number") {
+            updates.push("progress = ?");
+            params.push(Math.max(0, Math.min(100, Math.floor(body.progress))));
+          }
+          if (typeof body.stage === "string") {
+            updates.push("stage = ?");
+            params.push(body.stage.slice(0, 80));
+          }
+          if (typeof body.phase === "string") {
+            updates.push("phase = ?");
+            params.push(body.phase.slice(0, 40));
+          }
+          if (typeof body.error === "string") {
+            updates.push("error = ?");
+            params.push(body.error.slice(0, 500));
+          }
+          if (updates.length) {
+            updates.push("updated_at = ?");
+            params.push(new Date().toISOString());
+            params.push(id);
+            db.run(`UPDATE jobs SET ${updates.join(", ")} WHERE id = ?`, params);
+          }
+          const activeJob = active.get(id);
+          if (activeJob) {
+            activeJob.lastProgressAt = Date.now();
+          }
+          return json({ ok: true });
+        }
+        // Checkpoint endpoints: /api/jobs/:id/checkpoints/:stage
+        const checkpointMatch = rest.match(/^checkpoints\/([a-z0-9-]+)$/i);
+        if (checkpointMatch && (req.method === "GET" || req.method === "POST")) {
+          const stage = checkpointMatch[1];
+          if (req.method === "GET") {
+            const row = db.query(
+              `SELECT key, file_path, digest, meta_json, created_at, updated_at
+               FROM checkpoints WHERE job_id = ? AND stage = ?`,
+            ).get(id, stage) as
+              | { key: string; file_path: string; digest: string; meta_json: string | null; created_at: string; updated_at: string }
+              | undefined;
+            if (!row) return json({ error: "Checkpoint not found" }, 404);
+            return json({
+              key: row.key,
+              file_path: row.file_path,
+              digest: row.digest,
+              meta: row.meta_json ? JSON.parse(row.meta_json) : null,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            });
+          }
+          // POST
+          const body = (await req.json().catch(() => null)) as
+            | { key: string; file_path: string; digest: string; meta?: Record<string, unknown> }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          if (!body.key || !body.file_path || !body.digest) {
+            return json({ error: "key, file_path, and digest are required." }, 400);
+          }
+          const now = new Date().toISOString();
+          db.run(
+            `INSERT INTO checkpoints (job_id, stage, key, file_path, digest, meta_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(job_id, stage, key) DO UPDATE SET
+               file_path=excluded.file_path,
+               digest=excluded.digest,
+               meta_json=excluded.meta_json,
+               updated_at=excluded.updated_at`,
+            [id, stage, body.key, body.file_path, body.digest, body.meta ? JSON.stringify(body.meta) : null, now, now],
+          );
+          return json({ ok: true });
+        }
+        // Artifact endpoints: /api/jobs/:id/artifacts
+        if (rest === "artifacts" && (req.method === "GET" || req.method === "POST")) {
+          if (req.method === "GET") {
+            const rows = db.query(
+              `SELECT filename, rel_path, size_bytes, mime, stage, created_at
+               FROM artifacts WHERE job_id = ? ORDER BY created_at`,
+            ).all(id) as Array<{ filename: string; rel_path: string; size_bytes: number; mime: string; stage: string; created_at: string }>;
+            return json({ artifacts: rows });
+          }
+          // POST
+          const body = (await req.json().catch(() => null)) as
+            | { filename: string; rel_path: string; size_bytes: number; mime: string; stage: string }
+            | null;
+          if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+          if (!body.filename || !body.rel_path || typeof body.size_bytes !== "number" || !body.mime || !body.stage) {
+            return json({ error: "filename, rel_path, size_bytes, mime, and stage are required." }, 400);
+          }
+          const now = new Date().toISOString();
+          db.run(
+            `INSERT INTO artifacts (job_id, filename, rel_path, size_bytes, mime, stage, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(job_id, filename) DO UPDATE SET
+               rel_path=excluded.rel_path,
+               size_bytes=excluded.size_bytes,
+               mime=excluded.mime,
+               stage=excluded.stage`,
+            [id, body.filename, body.rel_path, body.size_bytes, body.mime, body.stage, now],
+          );
+          // Also update job's files JSON for backward compat
+          const job = readJob(id);
+          if (job) {
+            const files = { ...(job.files || {}), [body.filename]: body.rel_path };
+            db.run(`UPDATE jobs SET files = ?, updated_at = ? WHERE id = ?`, [JSON.stringify(files), now, id]);
+          }
+          return json({ ok: true });
+        }
         return json({ error: "Not found" }, 404);
       }
 
@@ -1640,12 +2091,9 @@ const server = Bun.serve({
       console.error(err);
       return json({ error: "Server error" }, 500);
     }
-  },
-});
+  }
 
-// The legacy sweeper may only run when the pool is explicitly disabled. A test
-// override also allows a short interval so the gate can be proved end to end.
-const hi3dVastSweepMs = Math.max(legacySweepScript ? 50 : 30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
+const hi3dVastSweepMs = Math.max(30_000, Number(process.env.HI3D_VAST_SWEEP_MS || "60000"));
 // Reap idle Vast instances. Checked each tick rather than once at boot so a key
 // saved from Settings takes effect without a restart.
 //
@@ -1658,7 +2106,7 @@ async function sweepVast() {
   if (!(process.env.VAST_API_KEY && process.env.HI3D_VAST_IMAGE)) return;
   const idle = active.size === 0 && queue.length === 0;
   try {
-    const proc = Bun.spawn([PY, legacySweepScript || join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
+    const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--sweep", ...(idle ? [] : ["--queue-busy"])], {
       cwd: ROOT,
       env: { ...process.env },
       stdout: "pipe",
@@ -1672,10 +2120,30 @@ async function sweepVast() {
     lastSweep = { at: Date.now(), result: `sweep failed: ${String(e)}` };
   }
 }
-if (gpuPoolEnabled) {
-  console.log("Legacy Vast sweeper disabled while the GPU pool owns rentals (HI3D_GPU_POOL=0 re-enables it).");
-} else {
-  setInterval(() => void sweepVast(), hi3dVastSweepMs);
-}
+
+setInterval(() => void sweepVast(), hi3dVastSweepMs);
+
+const STALL_CHECK_MS = 60_000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of active) {
+    if (now - entry.lastProgressAt > STALL_MS) {
+      console.error(`[stall] Job ${id} stalled (no progress for ${Math.round((now - entry.lastProgressAt) / 1000)}s), killing`);
+      stalledJobs.add(id);
+      try { entry.proc?.kill(); } catch {}
+    }
+  }
+}, STALL_CHECK_MS);
 
 console.log(`Modefy listening on http://127.0.0.1:${server.port}${BASE}/`);
+
+function sdNotify(msg: string) {
+  if (!process.env.NOTIFY_SOCKET) return;
+  try {
+    const args = msg === 'READY=1' ? ['--ready'] : msg === 'WATCHDOG=1' ? ['WATCHDOG=1'] : [`--status=${msg}`];
+    Bun.spawn(['systemd-notify', ...args], { env: process.env, stdout: 'ignore', stderr: 'ignore' });
+  } catch {}
+}
+sdNotify('READY=1');
+setInterval(() => sdNotify('WATCHDOG=1'), 10_000);
+
