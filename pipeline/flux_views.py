@@ -277,22 +277,51 @@ def _bfl_views(image_path: str, out_dir: str, style: str, emit, wanted, strength
 
 def _restyle_prompt(prompt: str, strength: float = 0.5, portrait: bool = False) -> str:
     prompt = prompt.strip()
+    strength = min(1.0, max(0.0, float(strength)))
     identity = (
         " Preserve the person's identity exactly: same face shape, eyes, nose, mouth, skin and hair. "
-        "Do not restyle the face."
+        "Do not alter the face."
         if portrait
         else ""
     )
-    instruction = (
-        prompt
-        if prompt
-        else "Remove the background and any text, logos or annotations, and clean up the subject."
-    )
+
+    # Empty prompt = cleanup pass (background/text removal) where preservation matters.
+    if not prompt:
+        return (
+            f"{_strength_directive(strength)} Use the subject in the input image. "
+            "Remove the background and any text, logos or annotations, and clean up the subject. "
+            f"{KEEP_SUBJECT} Keep the original crop and camera framing. "
+            "Plain pure white background, soft even studio lighting, no shadow on the background, "
+            "no border, no text, no annotations, no watermark."
+            f"{identity}"
+        )
+
+    # User prompt = explicit edit. Make the instruction primary; keep preservation only as
+    # needed for the selected strength so the instruction is not cancelled by conflicting rules.
+    if strength <= 0.35:
+        return (
+            "Edit the input image subtly. "
+            f"{prompt} "
+            "Keep the subject recognizably the same (identity, proportions, pose, and camera framing). "
+            "Apply only the changes the instruction asks for; avoid unrelated redesign."
+            " No text, no watermark, no border."
+            f"{identity}"
+        )
+    if strength <= 0.7:
+        return (
+            "Edit the input image. "
+            f"{prompt} "
+            "Preserve the subject's core identity and overall pose, but make the requested changes clearly visible. "
+            "Do not let the original materials, colors, or background override the instruction."
+            " No text, no watermark, no border."
+            f"{identity}"
+        )
     return (
-        f"{_strength_directive(strength)} Use the subject in the input image. {instruction} "
-        f"{KEEP_SUBJECT} Keep the original crop and camera framing. "
-        "Plain pure white background, soft even studio lighting, no shadow on the background, "
-        "no border, no text, no annotations, no watermark."
+        "Transform the input image. "
+        f"{prompt} "
+        "Keep only the core subject recognizable; follow the instruction over preserving the original look, "
+        "materials, colors, silhouette details, or background."
+        " No text, no watermark, no border."
         f"{identity}"
     )
 
@@ -340,6 +369,7 @@ def generate_restyle(
     image_bytes = open(image_path, "rb").read()
     full_prompt = _restyle_prompt(prompt, strength, portrait)
     seed = int(os.getenv("FLUX_SEED", "42"))
+    print(f"[restyle] provider_order={providers} strength={strength:.2f} portrait={portrait} prompt={full_prompt}", flush=True)
     errors = []
     for provider in providers:
         try:
@@ -347,7 +377,7 @@ def generate_restyle(
             _save_image(raw, out_path)
             if provider == "cloudflare":
                 _clear_cloudflare_exhausted()
-            return _provider_label(provider), ""
+            return _provider_label(provider), f"strength={strength:.2f}"
         except Exception as exc:
             errors.append(f"{provider}: {exc}")
             text = str(exc).lower()
