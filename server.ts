@@ -156,7 +156,10 @@ db.run(`CREATE TABLE IF NOT EXISTS jobs (
   source TEXT,
   error TEXT,
   updated_at TEXT,
-  resumable INTEGER NOT NULL DEFAULT 0
+  resumable INTEGER NOT NULL DEFAULT 0,
+  restyled TEXT,
+  restyle_error TEXT,
+  view_provider TEXT
 )`);
 
 // Migration: add missing columns if upgrading from old schema
@@ -173,6 +176,9 @@ const migrations = [
   ["error", "TEXT"],
   ["updated_at", "TEXT"],
   ["resumable", "INTEGER NOT NULL DEFAULT 0"],
+  ["restyled", "TEXT"],
+  ["restyle_error", "TEXT"],
+  ["view_provider", "TEXT"],
 ] as const;
 for (const [name, def] of migrations) {
   if (!colNames.has(name)) {
@@ -470,7 +476,8 @@ function readJob(id: string): Job | null {
   // Read authoritative metadata from SQLite
   const row = db.query(
     `SELECT id, created_at, status, name, engine, options, stats,
-            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
+            restyled, restyle_error, view_provider
      FROM jobs WHERE id = ?`,
   ).get(id) as
     | {
@@ -491,6 +498,9 @@ function readJob(id: string): Job | null {
         error: string | null;
         updated_at: string | null;
         resumable: number;
+        restyled: string | null;
+        restyle_error: string | null;
+        view_provider: string | null;
       }
     | undefined;
   if (!row) {
@@ -527,6 +537,9 @@ function readJob(id: string): Job | null {
     error: row.error ?? undefined,
     updatedAt: row.updated_at ?? undefined,
     resumable: row.resumable === 1,
+    restyled: row.restyled ? JSON.parse(row.restyled) : undefined,
+    restyleError: row.restyle_error ?? undefined,
+    viewProvider: row.view_provider ?? undefined,
   };
   // Ensure chat is loaded (SQL may have truncated; disk has full history)
   if (!row.chat || row.chat === "[]") {
@@ -588,9 +601,10 @@ function writeJob(job: Job) {
   db.run(
     `INSERT INTO jobs (
        id, created_at, status, name, engine, options, stats,
-       progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+       progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
+       restyled, restyle_error, view_provider
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        status=excluded.status,
        stats=excluded.stats,
@@ -603,7 +617,10 @@ function writeJob(job: Job) {
        source=excluded.source,
        error=excluded.error,
        updated_at=excluded.updated_at,
-       resumable=excluded.resumable`,
+       resumable=excluded.resumable,
+       restyled=excluded.restyled,
+       restyle_error=excluded.restyle_error,
+       view_provider=excluded.view_provider`,
     [
       job.id,
       job.createdAt,
@@ -622,6 +639,9 @@ function writeJob(job: Job) {
       job.error ?? null,
       job.updatedAt,
       job.resumable ? 1 : 0,
+      job.restyled ? JSON.stringify(job.restyled) : null,
+      job.restyleError ?? null,
+      job.viewProvider ?? null,
     ],
   );
   // Also write job.json on disk for pipeline compatibility (readJob fallback, checkpoint sidecar)
@@ -633,7 +653,8 @@ function writeJob(job: Job) {
 function listJobs(): Job[] {
   const rows = db.query(
     `SELECT id, created_at, status, name, engine, options, stats,
-            progress, stage, phase, views, files, chat, source, error, updated_at, resumable
+            progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
+            restyled, restyle_error, view_provider
      FROM jobs
      ORDER BY created_at DESC
      LIMIT 60`,
@@ -655,6 +676,9 @@ function listJobs(): Job[] {
     error: string | null;
     updated_at: string | null;
     resumable: number;
+    restyled: string | null;
+    restyle_error: string | null;
+    view_provider: string | null;
   }>;
   return rows.map((row) => ({
     id: row.id,
@@ -674,6 +698,9 @@ function listJobs(): Job[] {
     error: row.error ?? undefined,
     updatedAt: row.updated_at ?? undefined,
     resumable: row.resumable === 1,
+    restyled: row.restyled ? JSON.parse(row.restyled) : undefined,
+    restyleError: row.restyle_error ?? undefined,
+    viewProvider: row.view_provider ?? undefined,
   }));
 }
 
