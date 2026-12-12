@@ -697,9 +697,9 @@ function showReview(job, scroll = false) {
               : "No FLUX provider configured. Add a BFL key for FLUX 3.1, or a free Cloudflare account as fallback.";
     $("restyle-run").disabled = !state.fluxReady || job.status !== "review";
   }
-  $("review-controls").hidden = !multi && !isHi3d;
+  $("review-controls").hidden = false;
   $("review-prompt-field").hidden = !multi;
-  $("review-strength-field").hidden = !multi;
+  $("review-strength-field").hidden = false;
   $("review-regenerate").hidden = !multi;
   $("review-texture").value = job.options?.texture === false ? "off" : "on";
   const likeness = job.stats?.likeness;
