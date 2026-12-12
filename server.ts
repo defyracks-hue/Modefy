@@ -607,6 +607,7 @@ function writeJob(job: Job) {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        status=excluded.status,
+       options=excluded.options,
        stats=excluded.stats,
        progress=excluded.progress,
        stage=excluded.stage,
