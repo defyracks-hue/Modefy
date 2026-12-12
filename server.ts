@@ -1161,9 +1161,10 @@ function sourceName(job: Job) {
 function queueJob(job: Job, resume = false) {
   job.status = "queued";
   job.progress = 0;
-  queue.push(job.id);
   if (resume) resuming.add(job.id);
+  // Persist before exposing the id to drain() so a concurrent pump() never reads a stale row.
   writeJob(job);
+  queue.push(job.id);
   void drain();
 }
 
@@ -1873,6 +1874,7 @@ async function handleFetch(req: Request): Promise<Response> {
           if (!String(job.options.restylePrompt || "").trim()) {
             return json({ error: "Describe what to change, e.g. remove the background and any text." }, 400);
           }
+          console.log(`[restyle] job=${job.id} strength=${job.options.restyleStrength ?? "default"} prompt=${JSON.stringify(String(job.options.restylePrompt).slice(0, 160))}`);
           const cfReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
           const bflReady = Boolean(process.env.BFL_API_KEY);
           if (!cfReady && !bflReady) {
