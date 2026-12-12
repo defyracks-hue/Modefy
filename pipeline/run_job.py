@@ -1184,11 +1184,14 @@ def main() -> None:
             from flux_views import generate_restyle
 
             out_path = os.path.join(args.dir, "restyled.png")
+            raw_strength = opts.get("restyleStrength", change_strength)
+            if raw_strength is None:
+                raw_strength = change_strength
             provider, note = generate_restyle(
                 prepared,
                 out_path,
                 style_prompt_restyle,
-                strength=min(1.0, max(0.0, float(opts.get("restyleStrength", change_strength) or change_strength))),
+                strength=min(1.0, max(0.0, float(raw_strength))),
                 portrait=bool(opts.get("portrait")),
             )
         except Exception as exc:

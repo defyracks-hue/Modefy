@@ -893,7 +893,7 @@ async function runJob(job: Job, resume = false) {
     "--stage",
     phase,
     "--server-url",
-    `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`, // Will be overridden by actual URL below
+    `http://127.0.0.1:${PORT}${BASE}`,
     "--job-id",
     job.id,
   ];
@@ -919,7 +919,7 @@ async function runJob(job: Job, resume = false) {
   };
   const stdinData = JSON.stringify(jobMetadata);
 
-  const baseUrl = `${BASE.replace(/\/$/, '')}://${new URL(`http://localhost:${PORT}`).host}`;
+  const baseUrl = `http://127.0.0.1:${PORT}${BASE}`;
   const spawnEnv = {
     ...process.env,
     PYTHONUNBUFFERED: "1",
