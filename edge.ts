@@ -31,6 +31,22 @@ const server = Bun.serve({
       });
       const out = new Headers(res.headers);
       out.set("x-modefy-edge", "1");
+
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      const acceptsGzip = /\bgzip\b/.test(req.headers.get("accept-encoding") || "");
+      const compressible =
+        /text\/|javascript|json|css|svg|xml/.test(ct) && !ct.includes("image/");
+      if (acceptsGzip && compressible && req.method !== "HEAD" && res.status === 200) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength >= 1024) {
+          const gz = Bun.gzipSync(new Uint8Array(buf));
+          out.set("content-encoding", "gzip");
+          out.set("content-length", String(gz.byteLength));
+          out.set("vary", "Accept-Encoding");
+          return new Response(gz, { status: res.status, statusText: res.statusText, headers: out });
+        }
+        return new Response(buf, { status: res.status, statusText: res.statusText, headers: out });
+      }
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out });
     } catch {
       return new Response("Modefy is starting. Refresh in a moment.", { status: 503 });

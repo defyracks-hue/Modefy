@@ -318,6 +318,8 @@ const active = new Map<string, ActiveJob>();
 const stalledJobs = new Set<string>();
 const STALL_MS = 5 * 60_000;
 let gpuOptionsCache: { at: number; data: unknown } | null = null;
+let vastStatusCache: { at: number; data: Record<string, unknown> } | null = null;
+const VAST_STATUS_TTL_MS = Number(process.env.VAST_STATUS_TTL_MS || "15000");
 const GPU_OPTIONS_TTL_MS = 5 * 60_000;
 
 // How many pipelines may run at once. The GPU daemon owns the number; the short
@@ -806,11 +808,7 @@ function contentType(path: string) {
 }
 
 function renderIndex() {
-  let html = readFileSync(join(PUBLIC, "index.html"), "utf8");
-  try {
-    const css = readFileSync(join(PUBLIC, "styles.css"), "utf8");
-    html = html.replace('<link rel="stylesheet" href="./styles.css" />', `<style>\n${css}\n</style>`);
-  } catch {}
+  const html = readFileSync(join(PUBLIC, "index.html"), "utf8");
   return new Response(html, {
     headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" },
   });
@@ -1371,6 +1369,14 @@ const server = Bun.serve({
 
 async function gzipResponse(req: Request, res: Response): Response {
   try {
+    const ifNoneMatch = req.headers.get("if-none-match");
+    const etag = res.headers.get("etag");
+    if (ifNoneMatch && etag && ifNoneMatch === etag && res.status === 200) {
+      return new Response(null, {
+        status: 304,
+        headers: { etag, "cache-control": res.headers.get("cache-control") || "no-cache" },
+      });
+    }
     if (!res.body || res.status !== 200) return res;
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     const compressible = /text\/|javascript|json|css|svg|xml/.test(ct) && !ct.includes("image/");
@@ -1398,7 +1404,7 @@ async function handleFetch(req: Request): Promise<Response> {
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=33`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=45`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1416,9 +1422,8 @@ async function handleFetch(req: Request): Promise<Response> {
           vast: lastSweep.at ? lastSweep : null,
         });
       if (path === "/api/vast") {
-        // The GPU manager owns the state now; ask it instead of reading a file
-        // another process may be writing. Pass the env explicitly: Bun.spawn
-        // inherits the boot env, not the saved settings applySettings adds later.
+        const now = Date.now();
+        if (!vastStatusCache || now - vastStatusCache.at > VAST_STATUS_TTL_MS) {
         const proc = Bun.spawn([PY, join(ROOT, "pipeline", "vast_hi3d.py"), "--status"], {
           cwd: ROOT,
           env: { ...process.env },
@@ -1431,7 +1436,7 @@ async function handleFetch(req: Request): Promise<Response> {
         try {
           status = JSON.parse(out);
         } catch {}
-        return json({
+        vastStatusCache = { at: now, data: {
           configured: Boolean(status.vast_configured),
           active: active.size ? (active.keys().next().value ?? null) : null,
           activeIds: [...active.keys()],
@@ -1442,7 +1447,9 @@ async function handleFetch(req: Request): Promise<Response> {
           state: status.state ?? {},
           actions: status.actions ?? [],
           sweep: lastSweep.at ? lastSweep : null,
-        });
+        } };
+        }
+        return json(vastStatusCache.data);
       }
       if (path === "/api/vast/gpu-options" && req.method === "GET") {
         const now = Date.now();
@@ -1979,6 +1986,42 @@ async function handleFetch(req: Request): Promise<Response> {
           }
           writeJob(job);
           return json({ reply, job });
+        }
+        if (rest === "preview.glb") {
+          const dir = jobDir(id);
+          const source = join(dir, "model.glb");
+          if (!existsSync(source)) return json({ error: "No model" }, 404);
+          const previewPath = join(dir, "preview.glb");
+          const sourceStat = statSync(source);
+          const previewStat = existsSync(previewPath) ? statSync(previewPath) : null;
+          if (!previewStat || previewStat.mtimeMs < sourceStat.mtimeMs) {
+            const script =
+              "import os, sys, warnings\n" +
+              "warnings.filterwarnings('ignore')\n" +
+              "import trimesh, fast_simplification\n" +
+              "src, dst, target = sys.argv[1], sys.argv[2], int(sys.argv[3])\n" +
+              "m = trimesh.load(src, force='mesh')\n" +
+              "tris = len(m.faces)\n" +
+              "if tris > target:\n" +
+              "    ratio = 1.0 - target / tris\n" +
+              "    v, f = fast_simplification.simplify(m.vertices, m.faces, ratio)\n" +
+              "    m = trimesh.Trimesh(vertices=v, faces=f, process=False)\n" +
+              "tmp = dst + '.tmp'\n" +
+              "m.export(tmp, file_type='glb')\n" +
+              "os.replace(tmp, dst)\n";
+            const proc = Bun.spawn([PY, "-c", script, source, previewPath, "120000"], {
+              cwd: ROOT,
+              env: { ...process.env },
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            const [err] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+            if (!existsSync(previewPath)) return json({ error: "Could not build the preview.", detail: err.trim().slice(0, 500) }, 500);
+          }
+          const st = statSync(previewPath);
+          return new Response(Bun.file(previewPath), {
+            headers: { "content-type": "model/gltf-binary", "cache-control": "no-cache", etag: `"${st.size}-${st.mtimeMs}"` },
+          });
         }
         if (rest.startsWith("files/")) {
           const name = basename(rest.slice(6));

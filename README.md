@@ -23,7 +23,7 @@ photo ──► background removal ──► reconstruction ──► repair ─
 | Layer | Choice |
 | --- | --- |
 | Server | Bun + TypeScript, `Bun.serve`, one process |
-| Job store | `job.json` per job plus SQLite index at `/var/lib/modefy/modefy.db` |
+| Job store | **SQL-authoritative** (`modefy.db`): jobs, checkpoints, artifacts tables; `job.json` on disk for backward compat |
 | Viewer | Three.js (solid / wireframe / normals, snapshot), classic IIFE bundle |
 | Reconstruction | TripoSR (CPU, local weights) and Hunyuan3D 2.1 via Kaggle |
 | Imaging | rembg `u2netp`, Pillow, pillow-heif |
@@ -187,6 +187,26 @@ All routes are under `/Modefy`.
 | `POST` | `/api/client-error` | browser error reports, logged to the journal |
 
 `DELETE` on a running job only marks it cancelled and leaves it in history; a second `DELETE` after the pipeline exits removes the directory. A direct API upload with no option fields defaults to `heightMm 100`, `quality balanced`, `detail 0.6`.
+
+## SQL-Authoritative Job Tracking (v2)
+
+Modefy v2 moves all job state to SQLite as the single source of truth. The server's `modefy.db` now contains three tables:
+
+- **`jobs`** — all job metadata (status, progress, stage, phase, views, files index, chat, options, stats, timestamps, resumable flag)
+- **`checkpoints`** — GPU stage checkpoints (stage, key, file_path, digest, meta_json) for resume
+- **`artifacts`** — output file index (filename, rel_path, size_bytes, mime, stage) for fast listing
+
+**Pipeline integration**: When the server spawns a pipeline subprocess, it passes `--server-url`, `--job-id`, and the full job metadata via stdin JSON. The pipeline initializes a `ModefyAPI` client and reports:
+- **Progress**: `POST /api/jobs/:id/progress` with `{progress, stage, phase, message}` (also prints `@@PROGRESS` for backward compat)
+- **Checkpoints**: `GET/POST /api/jobs/:id/checkpoints/:stage` for GPU stage resume
+- **Artifacts**: `POST /api/jobs/:id/artifacts` registers each output file (model files, views, restyled image)
+
+**Server reads**: `GET /api/jobs`, `GET /api/jobs/:id`, and all action handlers now read purely from SQLite — no filesystem glob/parse. `listJobs()` is a single `ORDER BY created_at DESC LIMIT 60` query. Startup stale-job recovery uses SQL only.
+
+**Disk usage**: Binary blobs (GLB, STL, OBJ, PNG) stay on disk in `data/jobs/<id>/`. The `job.json` file is still written for backward compatibility but is no longer read by the API. The `checkpoint.json` file remains as a local fallback for the pipeline.
+
+**Resume**: Pipeline passes `--resume`; `_checkpoint_get()` queries the server first, falls back to local `checkpoint.json`. Resume skips the GPU rental and re-runs only the local export stage.
+
 
 ## Deploy
 

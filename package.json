@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "bun run server.ts",
-    "build": "bun build public/app.js --outdir public/dist --minify --target browser",
+    "build": "bun build public/app.js public/viewer.js --outdir public/dist --minify --target browser",
     "start": "bun run server.ts"
   },
   "dependencies": {
-    "three": "^0.170.0"
+    "meshoptimizer": "0.18.1",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@types/bun": "latest",
