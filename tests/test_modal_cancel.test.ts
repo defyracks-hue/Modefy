@@ -911,7 +911,8 @@ test(
   async () => {
     const data = mkdtempSync(join(work, "pre-sidecar-cleanup-fail-"));
     const id = "modalpreclean1";
-    seedJob(data, id);
+    // A launched Modal job records its provider before the helper writes a sidecar.
+    seedJob(data, id, { hi3dBackend: "modal" });
     const log = join(work, "pre-sidecar-cleanup-fail.log");
     const cleanupFlag = join(work, "pre-sidecar-cleanup-fail-flag");
     writeFileSync(cleanupFlag, "fail");
@@ -1460,4 +1461,234 @@ test(
     expect(bogus.secondHasPid).toBe(false);
   },
   60_000,
+);
+
+for (const backend of ["vast", "static"] as const) {
+  test(
+    `DELETE after switching the backend to ${backend} during the pre-sidecar window still writes modal-cancel and terminates Modal`,
+    async () => {
+      const data = mkdtempSync(join(work, `pre-sidecar-switch-${backend}-`));
+      const log = join(work, `pre-sidecar-switch-${backend}.log`);
+      const remoteRoot = join(work, `pre-sidecar-switch-${backend}-remote`);
+      const srv = await startServer(data, {
+        MODEFY_PIPELINE_SCRIPT: preSidecarPipeline,
+        FAKE_MODAL_LOG: log,
+        FAKE_MODAL_REMOTE_ROOT: remoteRoot,
+        HI3D_GPU_DAEMON_URL: daemonUrl,
+        HI3D_API_URL: boxUrl,
+      });
+      let childPid = 0;
+      let id = "";
+      try {
+        const created = await uploadJob(srv.base, HI3D_FIELDS);
+        id = created.id;
+        await confirmJob(srv.base, id);
+        await waitFor("job running", async () => (await jobOf(srv.base, id))?.status === "running");
+        childPid = await waitFor("pre-sidecar child pid", () => {
+          const file = join(srv.jobs, id, "pre-child.pid");
+          if (!existsSync(file)) return null;
+          const pid = Number(readFileSync(file, "utf8").trim());
+          return Number.isInteger(pid) && pid > 0 && alive(pid) ? pid : null;
+        });
+        expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+        const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+        mkdirSync(remoteDir, { recursive: true });
+        writeFileSync(join(remoteDir, "input.png"), "stale-input");
+
+        const switched = await fetch(srv.base + "/api/settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ hi3dBackend: backend }),
+        });
+        expect(switched.status).toBe(200);
+        const cfg = (await (await fetch(srv.base + "/api/config")).json()) as { hi3d?: { backend?: string } };
+        expect(cfg.hi3d?.backend).toBe(backend);
+
+        const res = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { job?: { status?: string; hi3dBackend?: string } };
+        expect(body.job?.status).toBe("cancelled");
+        expect(body.job?.hi3dBackend).toBe("modal");
+        const listed = (await (await fetch(srv.base + "/api/jobs")).json()) as {
+          jobs?: Array<{ id: string; hi3dBackend?: string }>;
+        };
+        expect(listed.jobs?.find((job) => job.id === id)?.hi3dBackend).toBe("modal");
+        expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+        expect(callsWith(log, "terminate").length).toBe(1);
+        expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+        expect(existsSync(remoteDir)).toBe(false);
+        expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+
+        writeFileSync(join(srv.jobs, id, "pre.release"), "go");
+        await waitFor("pre-sidecar child exited", () => !alive(childPid), 5_000);
+        expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+        expect(existsSync(join(srv.jobs, id, "pre-leaked"))).toBe(false);
+        expect(callsWith(log, "run").length).toBe(0);
+      } finally {
+        await stopServer(srv);
+        if (childPid) killPid(childPid);
+        if (id) killJobPids(srv.jobs, id, ["pre.pid", "pre-child.pid"]);
+        killStubPids(srv.jobs);
+      }
+    },
+    40_000,
+  );
+}
+
+test(
+  "non-Hi3D jobs delete normally on a Modal backend even when MODAL_PY is missing",
+  async () => {
+    const data = mkdtempSync(join(work, "non-hi3d-delete-"));
+    const log = join(work, "non-hi3d-delete.log");
+    const srv = await startServer(data, {
+      MODAL_PY: join(work, "missing-modal-python-for-non-hi3d"),
+      FAKE_MODAL_LOG: log,
+      HI3D_GPU_DAEMON_URL: daemonUrl,
+      HI3D_API_URL: boxUrl,
+    });
+    try {
+      const cases: Array<{ id: string; job: Record<string, unknown> }> = [
+        {
+          id: "triposrdel1",
+          job: { engine: "TripoSR", options: { engine: "triposr", path: "direct" } },
+        },
+        {
+          id: "hunyuanodel1",
+          job: { engine: "Hunyuan3D 2.1", options: { engine: "hunyuan", path: "direct" } },
+        },
+        {
+          id: "fluxviewdel1",
+          job: {
+            engine: "Hunyuan3D 2.1",
+            phase: "views",
+            options: { engine: "hunyuan", path: "multiview", useFlux: true },
+          },
+        },
+        {
+          id: "fluxstyledel1",
+          job: {
+            engine: "Hi3D v1.0",
+            phase: "restyle",
+            options: { engine: "hi3d", path: "direct" },
+          },
+        },
+      ];
+      for (const item of cases) {
+        seedJob(data, item.id, item.job);
+        const res = await fetch(`${srv.base}/api/jobs/${item.id}`, { method: "DELETE" });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ ok: true });
+        expect(existsSync(join(srv.jobs, item.id))).toBe(false);
+        expect(existsSync(join(srv.jobs, item.id, "modal-cancel"))).toBe(false);
+        expect((await fetch(`${srv.base}/api/jobs/${item.id}`)).status).toBe(404);
+      }
+      expect(callsWith(log, "terminate").length).toBe(0);
+      expect(callsWith(log, "run").length).toBe(0);
+    } finally {
+      await stopServer(srv);
+      killStubPids(srv.jobs);
+    }
+  },
+  30_000,
+);
+
+test(
+  "boot reconciliation uses the recorded launch backend after the setting changed to vast",
+  async () => {
+    const data = mkdtempSync(join(work, "boot-switch-"));
+    const log = join(work, "boot-switch.log");
+    const first = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: preSidecarPipeline,
+      FAKE_MODAL_LOG: log,
+    });
+    let id = "";
+    let childPid = 0;
+    try {
+      const created = await uploadJob(first.base, HI3D_FIELDS);
+      id = created.id;
+      await confirmJob(first.base, id);
+      await waitFor("job running", async () => (await jobOf(first.base, id))?.status === "running");
+      childPid = await waitFor("pre-sidecar child pid", () => {
+        const file = join(first.jobs, id, "pre-child.pid");
+        if (!existsSync(file)) return null;
+        const pid = Number(readFileSync(file, "utf8").trim());
+        return Number.isInteger(pid) && pid > 0 && alive(pid) ? pid : null;
+      });
+      expect(existsSync(join(first.jobs, id, "modal-sandbox.json"))).toBe(false);
+    } finally {
+      await stopServer(first);
+      if (childPid) killPid(childPid);
+      if (id) killJobPids(first.jobs, id, ["pre.pid", "pre-child.pid"]);
+    }
+
+    const second = await startServer(data, {
+      HI3D_GPU_BACKEND: "vast",
+      FAKE_MODAL_LOG: log,
+    });
+    try {
+      await waitFor("boot terminate call", () => callsWith(log, "terminate").length === 1, 5_000);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+      expect(existsSync(join(second.jobs, id, "modal-cancel"))).toBe(true);
+      const job = await jobOf(second.base, id);
+      expect(job?.status).toBe("failed");
+      expect(job?.resumable).toBe(true);
+      expect(job?.hi3dBackend).toBe("modal");
+    } finally {
+      await stopServer(second);
+      killStubPids(second.jobs);
+    }
+  },
+  40_000,
+);
+
+test(
+  "the stall handler uses the recorded launch backend after the setting changed to vast",
+  async () => {
+    const data = mkdtempSync(join(work, "stall-switch-"));
+    const log = join(work, "stall-switch.log");
+    const srv = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: preSidecarPipeline,
+      MODEFY_STALL_INTERVAL_MS: "2000",
+      MODEFY_STALL_CHECK_MS: "50",
+      FAKE_MODAL_LOG: log,
+    });
+    let id = "";
+    let childPid = 0;
+    try {
+      const created = await uploadJob(srv.base, HI3D_FIELDS);
+      id = created.id;
+      await confirmJob(srv.base, id);
+      await waitFor("job running", async () => (await jobOf(srv.base, id))?.status === "running");
+      childPid = await waitFor("pre-sidecar child pid", () => {
+        const file = join(srv.jobs, id, "pre-child.pid");
+        if (!existsSync(file)) return null;
+        const pid = Number(readFileSync(file, "utf8").trim());
+        return Number.isInteger(pid) && pid > 0 && alive(pid) ? pid : null;
+      });
+      const switched = await fetch(srv.base + "/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ hi3dBackend: "vast" }),
+      });
+      expect(switched.status).toBe(200);
+      const failed = await waitFor(
+        "stalled job failed",
+        async () => {
+          const job = await jobOf(srv.base, id);
+          return job && job.status === "failed" && job.stage === "Stalled" ? job : null;
+        },
+        10_000,
+      );
+      expect(String(failed.error)).toContain("stalled");
+      await waitFor("terminate call", () => callsWith(log, "terminate").length === 1, 5_000);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+      expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+    } finally {
+      await stopServer(srv);
+      if (childPid) killPid(childPid);
+      if (id) killJobPids(srv.jobs, id, ["pre.pid", "pre-child.pid"]);
+      killStubPids(srv.jobs);
+    }
+  },
+  40_000,
 );

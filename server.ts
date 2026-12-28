@@ -372,12 +372,32 @@ function terminateModalJob(jobId: string): Promise<ModalTerminateResult> {
   return task;
 }
 
+function jobIsHi3d(job: Job | null): boolean {
+  return String(job?.options?.engine || "").toLowerCase() === "hi3d";
+}
+
+// Resolve and freeze the backend a Hi3D render is about to launch with. It is
+// written to the job before run_job.py spawns, so a later settings change cannot
+// reclassify the job while its Modal helper is still starting.
+function resolveHi3dLaunchBackend(job: Job, phase: string): Hi3dGpuBackend | undefined {
+  if (phase !== "render" || !jobIsHi3d(job)) return undefined;
+  try {
+    return hi3dGpuBackend();
+  } catch {
+    return undefined;
+  }
+}
+
 function jobUsesModal(id: string, job: Job | null): boolean {
   const dir = jobDir(id);
-  if (existsSync(join(dir, MODAL_SIDECAR)) || existsSync(join(dir, MODAL_CANCEL))) return true;
+  if (existsSync(join(dir, MODAL_SIDECAR))) return true;
+  // Only Hi3D jobs take part in the Modal lifecycle. A sidecar is definitive
+  // evidence of a Sandbox; everything else needs a Hi3D job with Modal evidence.
+  if (!jobIsHi3d(job)) return false;
+  if (existsSync(join(dir, MODAL_CANCEL))) return true;
   const hi3d = String(((job?.stats as Record<string, unknown> | undefined) || {}).hi3d || "");
   if (hi3d.startsWith("modal://")) return true;
-  return hi3dGpuBackend() === "modal";
+  return job?.hi3dBackend === "modal";
 }
 
 function vastComfyHost() {
@@ -447,7 +467,8 @@ db.run(`CREATE TABLE IF NOT EXISTS jobs (
   resumable INTEGER NOT NULL DEFAULT 0,
   restyled TEXT,
   restyle_error TEXT,
-  view_provider TEXT
+  view_provider TEXT,
+  hi3d_backend TEXT
 )`);
 
 // Migration: add missing columns if upgrading from old schema
@@ -467,6 +488,7 @@ const migrations = [
   ["restyled", "TEXT"],
   ["restyle_error", "TEXT"],
   ["view_provider", "TEXT"],
+  ["hi3d_backend", "TEXT"],
 ] as const;
 for (const [name, def] of migrations) {
   if (!colNames.has(name)) {
@@ -595,8 +617,9 @@ try {
 for (const id of staleRunningIds) {
   try {
     if (jobUsesModal(id, readJob(id))) void terminateModalJob(id);
-  } catch {
-    void terminateModalJob(id);
+  } catch (err) {
+    console.error(`[modal] cannot classify stale job ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    if (existsSync(join(JOBS, id, MODAL_SIDECAR))) void terminateModalJob(id);
   }
 }
 try {
@@ -627,6 +650,7 @@ type Job = {
   source?: string;
   requestedViews?: string[];
   viewProvider?: string;
+  hi3dBackend?: Hi3dGpuBackend;
   restyled?: { image: string; provider: string };
   restyleError?: string;
   resumable?: boolean;
@@ -817,7 +841,7 @@ function readJob(id: string): Job | null {
   const row = db.query(
     `SELECT id, created_at, status, name, engine, options, stats,
             progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
-            restyled, restyle_error, view_provider
+            restyled, restyle_error, view_provider, hi3d_backend
      FROM jobs WHERE id = ?`,
   ).get(id) as
     | {
@@ -841,6 +865,7 @@ function readJob(id: string): Job | null {
         restyled: string | null;
         restyle_error: string | null;
         view_provider: string | null;
+        hi3d_backend: string | null;
       }
     | undefined;
   if (!row) {
@@ -880,6 +905,7 @@ function readJob(id: string): Job | null {
     restyled: row.restyled ? JSON.parse(row.restyled) : undefined,
     restyleError: row.restyle_error ?? undefined,
     viewProvider: row.view_provider ?? undefined,
+    hi3dBackend: (row.hi3d_backend as Hi3dGpuBackend | null) ?? undefined,
   };
   // Ensure chat is loaded (SQL may have truncated; disk has full history)
   if (!row.chat || row.chat === "[]") {
@@ -940,9 +966,9 @@ function writeJob(job: Job) {
     `INSERT INTO jobs (
        id, created_at, status, name, engine, options, stats,
        progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
-       restyled, restyle_error, view_provider
+       restyled, restyle_error, view_provider, hi3d_backend
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        status=excluded.status,
        options=excluded.options,
@@ -959,7 +985,8 @@ function writeJob(job: Job) {
        resumable=excluded.resumable,
        restyled=excluded.restyled,
        restyle_error=excluded.restyle_error,
-       view_provider=excluded.view_provider`,
+       view_provider=excluded.view_provider,
+       hi3d_backend=excluded.hi3d_backend`,
     [
       job.id,
       job.createdAt,
@@ -981,6 +1008,7 @@ function writeJob(job: Job) {
       job.restyled ? JSON.stringify(job.restyled) : null,
       job.restyleError ?? null,
       job.viewProvider ?? null,
+      job.hi3dBackend ?? null,
     ],
   );
   // Also write job.json on disk for pipeline compatibility (readJob fallback, checkpoint sidecar)
@@ -993,7 +1021,7 @@ function listJobs(): Job[] {
   const rows = db.query(
     `SELECT id, created_at, status, name, engine, options, stats,
             progress, stage, phase, views, files, chat, source, error, updated_at, resumable,
-            restyled, restyle_error, view_provider
+            restyled, restyle_error, view_provider, hi3d_backend
      FROM jobs
      ORDER BY created_at DESC
      LIMIT 60`,
@@ -1018,6 +1046,7 @@ function listJobs(): Job[] {
     restyled: string | null;
     restyle_error: string | null;
     view_provider: string | null;
+    hi3d_backend: string | null;
   }>;
   return rows.map((row) => ({
     id: row.id,
@@ -1040,6 +1069,7 @@ function listJobs(): Job[] {
     restyled: row.restyled ? JSON.parse(row.restyled) : undefined,
     restyleError: row.restyle_error ?? undefined,
     viewProvider: row.view_provider ?? undefined,
+    hi3dBackend: (row.hi3d_backend as Hi3dGpuBackend | null) ?? undefined,
   }));
 }
 
@@ -1215,6 +1245,8 @@ async function runJob(job: Job, resume = false) {
   job.status = "running";
   job.progress = 3;
   job.stage = phase === "views" ? "Generating FLUX views" : phase === "restyle" ? "Restyling the source image" : "Loading model";
+  // Freeze the resolved provider before the worker (and its Modal helper) start.
+  job.hi3dBackend = resolveHi3dLaunchBackend(job, phase);
   writeJob(job);
 
   const scriptArgs = [
@@ -1276,6 +1308,8 @@ async function runJob(job: Job, resume = false) {
   } catch (err) {
     job.status = "failed";
     job.stage = "Failed";
+    // No worker started, so this job never became a Modal launch worth cleaning.
+    job.hi3dBackend = undefined;
     job.error = `Could not start the pipeline: ${String(err)}`;
     writeJob(job);
     active.delete(job.id);
@@ -2643,10 +2677,13 @@ setInterval(() => {
       console.error(`[stall] Job ${id} stalled (no progress for ${Math.round((now - entry.lastProgressAt) / 1000)}s), killing`);
       stalledJobs.add(id);
       try { entry.proc?.kill(); } catch {}
-      let modalJob = true;
+      let modalJob = false;
       try {
         modalJob = jobUsesModal(id, readJob(id));
-      } catch {}
+      } catch (err) {
+        console.error(`[modal] cannot classify stalled job ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        modalJob = existsSync(join(jobDir(id), MODAL_SIDECAR));
+      }
       if (modalJob) void terminateModalJob(id);
     }
   }
