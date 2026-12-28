@@ -5,6 +5,7 @@ import { basename, extname, join, normalize, resolve } from "node:path";
 const ROOT = import.meta.dir;
 const DATA = process.env.MODEFY_DATA || join(ROOT, "data");
 const JOBS = join(DATA, "jobs");
+const ARTIFACTS = ["model.stl", "model.obj", "model.glb", "model-rigged.glb", "hi3d_refined.glb"];
 const PUBLIC = process.env.MODEFY_PUBLIC || join(ROOT, "public");
 const PORT = Number(process.env.PORT || 7690);
 const BASE = "/Modefy";
@@ -131,6 +132,7 @@ type ModalTerminateStatus =
   | "cancel-marker"
   | "already-terminated"
   | "no-sidecar"
+  | "cleanup-failed"
   | "error";
 type ModalTerminateResult = {
   jobId: string;
@@ -178,7 +180,45 @@ function writeModalCancel(jobId: string, dir: string) {
   renameSync(tmp, marker);
 }
 
-async function runModalTerminate(jobId: string, dir: string): Promise<{ ok: boolean; error?: string }> {
+type ModalTerminateOutcome = {
+  ok: boolean;
+  error?: string;
+  cleanupFailed?: boolean;
+};
+
+function parseModalTerminateReport(out: string): Record<string, unknown> | null {
+  const text = (out || "").trim();
+  if (!text) return null;
+  const candidates = [text];
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) candidates.push(text.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function modalCleanupError(report: Record<string, unknown> | null): string {
+  const cleanup = report?.cleanup;
+  if (!cleanup || typeof cleanup !== "object" || Array.isArray(cleanup)) return "";
+  const record = cleanup as Record<string, unknown>;
+  if (record.ok !== false) return "";
+  return String(record.error || "remote job folder cleanup failed").slice(0, 500);
+}
+
+function sidecarCleanupOk(sidecar: Record<string, unknown>): boolean {
+  const cleanup = sidecar.cleanup;
+  if (!cleanup || typeof cleanup !== "object" || Array.isArray(cleanup)) return false;
+  return (cleanup as Record<string, unknown>).ok === true;
+}
+
+async function runModalTerminate(jobId: string, dir: string): Promise<ModalTerminateOutcome> {
   const helper = join(ROOT, "pipeline", "modal_hi3d.py");
   if (!existsSync(helper)) {
     const error = `Modal helper not found at ${helper}`;
@@ -198,11 +238,20 @@ async function runModalTerminate(jobId: string, dir: string): Promise<{ ok: bool
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
+    const report = parseModalTerminateReport(out);
+    const cleanupError = modalCleanupError(report);
+    const reportError = report && typeof report.error === "string" ? report.error.trim() : "";
+    const reason = report && typeof report.reason === "string" ? report.reason : "";
     if (code !== 0) {
-      const detail = (err || out).trim().slice(-500) || `helper exited ${code}`;
+      const detail = (reportError || cleanupError || err || out).trim().slice(-500) || `helper exited ${code}`;
       const error = `Modal terminate helper failed: ${detail}`;
       console.error(`[modal] terminate for job ${jobId} failed: ${error}`);
-      return { ok: false, error };
+      return { ok: false, error, cleanupFailed: Boolean(cleanupError) && !reportError && reason !== "error" };
+    }
+    if (cleanupError) {
+      const error = `Modal remote job folder cleanup failed: ${cleanupError}`;
+      console.error(`[modal] terminate for job ${jobId} cleanup failed: ${error}`);
+      return { ok: false, error, cleanupFailed: true };
     }
     return { ok: true };
   } catch (err) {
@@ -222,7 +271,23 @@ function corruptSidecar(jobId: string, sidecarPath: string, detail: string): Mod
 async function terminateModalJobImpl(jobId: string): Promise<ModalTerminateResult> {
   const dir = jobDir(jobId);
   const sidecarPath = join(dir, MODAL_SIDECAR);
-  if (!existsSync(sidecarPath)) return { jobId, ok: true, status: "no-sidecar", sandboxId: null };
+  if (!existsSync(sidecarPath)) {
+    // The runner may not have written its sidecar yet. Write the cancel marker
+    // before calling the helper so an orphaned helper stops before creating a
+    // Sandbox, and ask the helper to remove any leftover remote job folder.
+    writeModalCancel(jobId, dir);
+    const outcome = await runModalTerminate(jobId, dir);
+    if (!outcome.ok) {
+      return {
+        jobId,
+        ok: false,
+        status: outcome.cleanupFailed ? "cleanup-failed" : "error",
+        sandboxId: null,
+        error: outcome.error,
+      };
+    }
+    return { jobId, ok: true, status: "no-sidecar", sandboxId: null };
+  }
   let sidecar: Record<string, unknown>;
   try {
     const parsed = JSON.parse(readFileSync(sidecarPath, "utf8"));
@@ -242,25 +307,47 @@ async function terminateModalJobImpl(jobId: string): Promise<ModalTerminateResul
   if (typeof rawSandbox === "string" && !sandboxId) {
     return corruptSidecar(jobId, sidecarPath, "sandboxId is empty");
   }
-  if (state === "terminated") {
+  const cleanupVerified = sidecarCleanupOk(sidecar);
+  if (state === "terminated" && cleanupVerified) {
     return { jobId, ok: true, status: "already-terminated", sandboxId: sandboxId || null };
   }
-  if (!sandboxId) {
-    // No Sandbox was recorded yet (still creating): the helper polls this marker
-    // before and after creation, so it stops without spawning an orphan.
+  if (!sandboxId && state !== "terminated") {
+    // No Sandbox was recorded yet (still creating): write the marker and ask
+    // the helper to clean any remote job folder even if the runner is gone.
     writeModalCancel(jobId, dir);
+    const outcome = await runModalTerminate(jobId, dir);
+    if (!outcome.ok) {
+      return {
+        jobId,
+        ok: false,
+        status: outcome.cleanupFailed ? "cleanup-failed" : "error",
+        sandboxId: null,
+        error: outcome.error,
+      };
+    }
     return { jobId, ok: true, status: "cancel-marker", sandboxId: null };
   }
-  const key = `${jobId}:${sandboxId}`;
-  if (modalTerminated.has(key)) {
+  const key = sandboxId ? `${jobId}:${sandboxId}` : "";
+  if (key && state !== "terminated" && modalTerminated.has(key)) {
     return { jobId, ok: true, status: "already-terminated", sandboxId };
   }
   const outcome = await runModalTerminate(jobId, dir);
   if (!outcome.ok) {
-    return { jobId, ok: false, status: "error", sandboxId, error: outcome.error };
+    return {
+      jobId,
+      ok: false,
+      status: outcome.cleanupFailed ? "cleanup-failed" : "error",
+      sandboxId: sandboxId || null,
+      error: outcome.error,
+    };
   }
-  modalTerminated.add(key);
-  return { jobId, ok: true, status: "terminated", sandboxId };
+  if (key) modalTerminated.add(key);
+  return {
+    jobId,
+    ok: true,
+    status: state === "terminated" ? "already-terminated" : "terminated",
+    sandboxId: sandboxId || null,
+  };
 }
 
 function terminateModalJob(jobId: string): Promise<ModalTerminateResult> {
@@ -505,7 +592,13 @@ try {
 } catch {}
 // No Modal Sandbox may outlive the server process that started it. The sidecar
 // scan also covers jobs whose SQL row is missing or already failed.
-for (const id of staleRunningIds) void terminateModalJob(id);
+for (const id of staleRunningIds) {
+  try {
+    if (jobUsesModal(id, readJob(id))) void terminateModalJob(id);
+  } catch {
+    void terminateModalJob(id);
+  }
+}
 try {
   for (const entry of readdirSync(JOBS, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -799,8 +892,6 @@ function readJob(id: string): Job | null {
   }
   return job;
 }
-
-const ARTIFACTS = ["model.stl", "model.obj", "model.glb", "model-rigged.glb", "hi3d_refined.glb"];
 
 function artifactsOnDisk(id: string): Record<string, string> {
   // Query SQL artifacts table first
@@ -2100,9 +2191,13 @@ async function handleFetch(req: Request): Promise<Response> {
             if (modalJob) {
               const termination = await terminateModalJob(id);
               if (!termination.ok) {
+                const failure =
+                  termination.status === "cleanup-failed"
+                    ? `its Modal remote job folder could not be cleaned up: ${termination.error || termination.status}`
+                    : `its Modal Sandbox could not be terminated: ${termination.error || termination.status}`;
                 return json(
                   {
-                    error: `The job is cancelled, but its Modal Sandbox could not be terminated: ${termination.error || termination.status}`,
+                    error: `The job is cancelled, but ${failure}`,
                     job,
                     modalTermination: termination,
                   },
@@ -2120,9 +2215,13 @@ async function handleFetch(req: Request): Promise<Response> {
           if (modalJob) {
             const termination = await terminateModalJob(id);
             if (!termination.ok) {
+              const failure =
+                termination.status === "cleanup-failed"
+                  ? `its Modal remote job folder could not be cleaned up: ${termination.error || termination.status}`
+                  : `its Modal Sandbox could not be terminated: ${termination.error || termination.status}`;
               return json(
                 {
-                  error: `Cannot delete the job because its Modal Sandbox could not be terminated: ${termination.error || termination.status}`,
+                  error: `Cannot delete the job because ${failure}`,
                   modalTermination: termination,
                 },
                 502,
@@ -2544,7 +2643,11 @@ setInterval(() => {
       console.error(`[stall] Job ${id} stalled (no progress for ${Math.round((now - entry.lastProgressAt) / 1000)}s), killing`);
       stalledJobs.add(id);
       try { entry.proc?.kill(); } catch {}
-      void terminateModalJob(id);
+      let modalJob = true;
+      try {
+        modalJob = jobUsesModal(id, readJob(id));
+      } catch {}
+      if (modalJob) void terminateModalJob(id);
     }
   }
 }, STALL_CHECK_MS);

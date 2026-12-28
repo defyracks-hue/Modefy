@@ -15,6 +15,7 @@ const fixtureGlb = join(work, "fixture.glb");
 const fixturePng = join(work, "input.png");
 const fakeHelper = join(work, "fake-modal-py");
 const stubPipeline = join(work, "stub_pipeline.py");
+const preSidecarPipeline = join(work, "pre_sidecar_pipeline.py");
 
 let daemonUrl = "";
 let daemonHits: string[] = [];
@@ -46,23 +47,56 @@ def safe_print(line):
 
 if cmd == "terminate":
     fail_file = os.environ.get("FAKE_MODAL_TERMINATE_FAIL_FILE", "")
+    cleanup_fail_file = os.environ.get("FAKE_MODAL_CLEANUP_FAIL_FILE", "")
     if fail_file and os.path.exists(fail_file):
         print("simulated Modal terminate failure", file=sys.stderr, flush=True)
         sys.exit(1)
     sidecar_path = os.path.join(job_dir, "modal-sandbox.json")
+    sidecar = None
     try:
         with open(sidecar_path, encoding="utf-8") as fh:
             sidecar = json.load(fh)
     except Exception:
-        sidecar = {"jobId": job_id}
-    sidecar["state"] = "terminated"
-    try:
-        with open(sidecar_path, "w", encoding="utf-8") as fh:
-            json.dump(sidecar, fh)
-    except Exception:
-        pass
-    print(json.dumps({"jobId": job_id, "terminated": True}))
-    sys.exit(0)
+        sidecar = None
+    cleanup = {"ok": True, "path": "hi3d-jobs/" + job_id}
+    if cleanup_fail_file and os.path.exists(cleanup_fail_file):
+        cleanup = {"ok": False, "path": "hi3d-jobs/" + job_id, "error": "simulated remote cleanup failure"}
+    else:
+        remote_root = os.environ.get("FAKE_MODAL_REMOTE_ROOT", "")
+        if remote_root:
+            shutil.rmtree(os.path.join(remote_root, "hi3d-jobs", job_id), ignore_errors=True)
+    state = (sidecar or {}).get("state") or ""
+    sandbox_id = (sidecar or {}).get("sandboxId")
+    if sidecar is not None and state == "terminated":
+        sidecar["cleanup"] = cleanup
+        try:
+            with open(sidecar_path, "w", encoding="utf-8") as fh:
+                json.dump(sidecar, fh)
+        except Exception:
+            pass
+        reason = "already-terminated"
+        terminated = False
+    elif sidecar is not None and sandbox_id:
+        sidecar["state"] = "terminated"
+        sidecar["cleanup"] = cleanup
+        try:
+            with open(sidecar_path, "w", encoding="utf-8") as fh:
+                json.dump(sidecar, fh)
+        except Exception:
+            pass
+        reason = "terminated"
+        terminated = True
+    else:
+        try:
+            os.makedirs(job_dir, exist_ok=True)
+            with open(os.path.join(job_dir, "modal-cancel"), "w", encoding="utf-8") as fh:
+                json.dump({"jobId": job_id, "reason": "terminate", "time": time.time()}, fh)
+        except Exception:
+            pass
+        reason = "no-sidecar" if sidecar is None else "cancel-marker-written"
+        terminated = False
+    print(json.dumps({"jobId": job_id, "terminated": terminated, "reason": reason, "cleanup": cleanup}))
+    sys.exit(1 if cleanup["ok"] is False else 0)
 
 if cmd != "run":
     sys.exit(2)
@@ -141,13 +175,76 @@ while time.time() < deadline:
 sys.exit(0)
 `;
 
+const PRE_SIDECAR_PIPELINE_SOURCE = `import json, os, subprocess, sys, time
+
+argv = sys.argv[1:]
+def arg(name, default=""):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+job_dir = arg("--dir")
+job_id = arg("--job-id") or os.path.basename(job_dir)
+child_code = '''
+import json, os, sys, time
+job_dir, job_id = sys.argv[1], sys.argv[2]
+with open(os.path.join(job_dir, "pre-child.pid"), "w") as fh:
+    fh.write(str(os.getpid()))
+deadline = time.time() + 30
+while time.time() < deadline and not os.path.exists(os.path.join(job_dir, "pre.release")):
+    time.sleep(0.02)
+if not os.path.exists(os.path.join(job_dir, "modal-cancel")):
+    with open(os.path.join(job_dir, "modal-sandbox.json"), "w", encoding="utf-8") as fh:
+        json.dump({"jobId": job_id, "state": "running", "sandboxId": "sb-leaked"}, fh)
+    with open(os.path.join(job_dir, "pre-leaked"), "w") as fh:
+        fh.write("leaked")
+sys.exit(0)
+'''
+subprocess.Popen(
+    [sys.executable, "-c", child_code, job_dir, job_id],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+with open(os.path.join(job_dir, "pre.pid"), "w") as fh:
+    fh.write(str(os.getpid()))
+print("@@PROGRESS 5 Pre-sidecar runner started", flush=True)
+deadline = time.time() + 60
+while time.time() < deadline:
+    time.sleep(0.05)
+sys.exit(0)
+`;
+
 type ServerCtx = {
   proc: ReturnType<typeof Bun.spawn>;
   port: number;
   base: string;
   data: string;
   jobs: string;
+  stdout: Promise<string>;
+  stderr: Promise<string>;
+  live: { stdout: { text: string }; stderr: { text: string } };
+  logs?: { stdout: string; stderr: string };
 };
+
+function pumpStream(stream: ReadableStream<Uint8Array> | undefined, live: { text: string }): Promise<string> {
+  return (async () => {
+    if (!stream) return "";
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        live.text = text;
+      }
+    } catch {}
+    text += decoder.decode();
+    live.text = text;
+    return text;
+  })();
+}
 
 function cleanEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -174,6 +271,8 @@ function cleanEnv(): Record<string, string | undefined> {
     "FAKE_PIPELINE_SANDBOX_ID",
     "FAKE_MODAL_SLEEP_SECONDS",
     "FAKE_MODAL_TERMINATE_FAIL_FILE",
+    "FAKE_MODAL_CLEANUP_FAIL_FILE",
+    "FAKE_MODAL_REMOTE_ROOT",
     "MODEFY_MODAL_KEEPALIVE_SECONDS",
   ]) {
     delete env[key];
@@ -195,14 +294,26 @@ async function startServer(dataDir: string, extra: Record<string, string> = {}):
   };
   const proc = Bun.spawn([process.execPath, "run", join(ROOT, "server.ts")], {
     env,
-    stdout: "ignore",
-    stderr: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
   });
+  const live = { stdout: { text: "" }, stderr: { text: "" } };
+  const stdout = pumpStream(proc.stdout, live.stdout);
+  const stderr = pumpStream(proc.stderr, live.stderr);
   const base = `http://127.0.0.1:${port}/Modefy`;
   for (let i = 0; i < 200; i++) {
     try {
       if ((await fetch(base + "/healthz")).ok) {
-        return { proc, port, base, data: dataDir, jobs: join(dataDir, "jobs") };
+        return {
+          proc,
+          port,
+          base,
+          data: dataDir,
+          jobs: join(dataDir, "jobs"),
+          stdout,
+          stderr,
+          live,
+        };
       }
     } catch {}
     await Bun.sleep(50);
@@ -223,6 +334,10 @@ async function stopServer(srv: ServerCtx) {
     try {
       srv.proc.kill("SIGKILL");
     } catch {}
+  }
+  if (!srv.logs) {
+    const [stdout, stderr] = await Promise.all([srv.stdout, srv.stderr]);
+    srv.logs = { stdout, stderr };
   }
 }
 
@@ -282,6 +397,16 @@ function killStubPids(jobsDir: string) {
   if (!existsSync(jobsDir)) return;
   for (const entry of readdirSync(jobsDir)) {
     const file = join(jobsDir, entry, "stub.pid");
+    if (!existsSync(file)) continue;
+    try {
+      killPid(Number(readFileSync(file, "utf8").trim()));
+    } catch {}
+  }
+}
+
+function killJobPids(jobsDir: string, id: string, names: string[]) {
+  for (const name of names) {
+    const file = join(jobsDir, id, name);
     if (!existsSync(file)) continue;
     try {
       killPid(Number(readFileSync(file, "utf8").trim()));
@@ -366,6 +491,7 @@ beforeAll(async () => {
   writeFileSync(fakeHelper, FAKE_HELPER_SOURCE);
   chmodSync(fakeHelper, 0o755);
   writeFileSync(stubPipeline, STUB_PIPELINE_SOURCE);
+  writeFileSync(preSidecarPipeline, PRE_SIDECAR_PIPELINE_SOURCE);
 
   const dp = 40000 + Math.floor(Math.random() * 1000);
   daemonServer = createServer((req, res) => {
@@ -496,9 +622,14 @@ test(
     const id = "modaldel1";
     seedJob(data, id, { stats: { hi3dBoxJob: "legacybox42" } });
     const log = join(work, "delete.log");
+    const remoteRoot = join(work, "delete-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "result.json"), "{}");
     const srv = await startServer(data, {
       MODEFY_PIPELINE_SCRIPT: stubPipeline,
       FAKE_MODAL_LOG: log,
+      FAKE_MODAL_REMOTE_ROOT: remoteRoot,
       FAKE_PIPELINE_SANDBOX_ID: "sb-delete-1",
       HI3D_GPU_DAEMON_URL: daemonUrl,
       HI3D_API_URL: boxUrl,
@@ -520,6 +651,8 @@ test(
       expect(callsWith(log, "terminate")[0].jobId).toBe(id);
       const sidecar = JSON.parse(readFileSync(join(srv.jobs, id, "modal-sandbox.json"), "utf8"));
       expect(sidecar.state).toBe("terminated");
+      expect(sidecar.cleanup?.ok).toBe(true);
+      expect(existsSync(remoteDir)).toBe(false);
       expect(boxHits.length).toBe(boxBefore);
 
       const again = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
@@ -598,6 +731,80 @@ test(
 );
 
 test(
+  "DELETE surfaces a Modal remote cleanup failure and retries after it clears",
+  async () => {
+    const data = mkdtempSync(join(work, "cleanup-fail-"));
+    const id = "modalcleanfail1";
+    seedJob(data, id);
+    const log = join(work, "cleanup-fail.log");
+    const cleanupFlag = join(work, "cleanup-fail-flag");
+    writeFileSync(cleanupFlag, "fail");
+    const remoteRoot = join(work, "cleanup-fail-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "result.json"), "{}");
+    const srv = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: stubPipeline,
+      FAKE_MODAL_LOG: log,
+      FAKE_MODAL_CLEANUP_FAIL_FILE: cleanupFlag,
+      FAKE_MODAL_REMOTE_ROOT: remoteRoot,
+      FAKE_PIPELINE_SANDBOX_ID: "sb-cleanup-fail",
+      HI3D_GPU_DAEMON_URL: daemonUrl,
+      HI3D_API_URL: boxUrl,
+    });
+    let pid = 0;
+    try {
+      await confirmJob(srv.base, id);
+      pid = await stubPid(srv.jobs, id);
+      await waitFor("job running", async () => (await jobOf(srv.base, id))?.status === "running");
+      await waitFor("running sidecar", () => {
+        try {
+          return JSON.parse(readFileSync(join(srv.jobs, id, "modal-sandbox.json"), "utf8")).state === "running";
+        } catch {
+          return false;
+        }
+      });
+
+      const res = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as {
+        error?: string;
+        job?: { status?: string };
+        modalTermination?: { ok?: boolean; status?: string; error?: string };
+      };
+      expect(String(body.error)).toContain("remote job folder could not be cleaned up");
+      expect(String(body.error)).toContain("simulated remote cleanup failure");
+      expect(body.job?.status).toBe("cancelled");
+      expect(body.modalTermination?.ok).toBe(false);
+      expect(body.modalTermination?.status).toBe("cleanup-failed");
+      expect(existsSync(remoteDir)).toBe(true);
+      const sidecar = JSON.parse(readFileSync(join(srv.jobs, id, "modal-sandbox.json"), "utf8"));
+      expect(sidecar.state).toBe("terminated");
+      expect(sidecar.cleanup?.ok).toBe(false);
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(true);
+
+      await waitFor("stub stopped", () => !alive(pid), 3_000);
+      await waitFor("active slot freed", async () => {
+        const health = (await (await fetch(srv.base + "/healthz")).json()) as { activeIds?: string[] };
+        return !(health.activeIds || []).includes(id);
+      });
+      rmSync(cleanupFlag, { force: true });
+      const retry = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
+      expect(retry.status).toBe(200);
+      expect(existsSync(remoteDir)).toBe(false);
+      expect(callsWith(log, "terminate").length).toBe(2);
+      expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+    } finally {
+      await stopServer(srv);
+      if (pid) killPid(pid);
+      killStubPids(srv.jobs);
+    }
+  },
+  40_000,
+);
+
+test(
   "DELETE refuses to delete a job when MODAL_PY cannot terminate its Modal Sandbox",
   async () => {
     const data = mkdtempSync(join(work, "delete-badpy-"));
@@ -645,7 +852,99 @@ test(
 );
 
 test(
-  "cancel during create writes modal-cancel and the runner terminates once",
+  "DELETE before the sidecar exists writes modal-cancel, invokes the helper and prevents a leaked Sandbox",
+  async () => {
+    const data = mkdtempSync(join(work, "pre-sidecar-"));
+    const log = join(work, "pre-sidecar.log");
+    const remoteRoot = join(work, "pre-sidecar-remote");
+    const srv = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: preSidecarPipeline,
+      FAKE_MODAL_LOG: log,
+      FAKE_MODAL_REMOTE_ROOT: remoteRoot,
+      HI3D_GPU_DAEMON_URL: daemonUrl,
+      HI3D_API_URL: boxUrl,
+    });
+    let childPid = 0;
+    let id = "";
+    try {
+      const created = await uploadJob(srv.base, HI3D_FIELDS);
+      id = created.id;
+      await confirmJob(srv.base, id);
+      await waitFor("job running", async () => (await jobOf(srv.base, id))?.status === "running");
+      childPid = await waitFor("pre-sidecar child pid", () => {
+        const file = join(srv.jobs, id, "pre-child.pid");
+        if (!existsSync(file)) return null;
+        const pid = Number(readFileSync(file, "utf8").trim());
+        return Number.isInteger(pid) && pid > 0 && alive(pid) ? pid : null;
+      });
+      expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+      const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+      mkdirSync(remoteDir, { recursive: true });
+      writeFileSync(join(remoteDir, "input.png"), "stale-input");
+
+      const res = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { job?: { status?: string } };
+      expect(body.job?.status).toBe("cancelled");
+      expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+      expect(existsSync(remoteDir)).toBe(false);
+      expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+
+      writeFileSync(join(srv.jobs, id, "pre.release"), "go");
+      await waitFor("pre-sidecar child exited", () => !alive(childPid), 5_000);
+      expect(existsSync(join(srv.jobs, id, "modal-sandbox.json"))).toBe(false);
+      expect(existsSync(join(srv.jobs, id, "pre-leaked"))).toBe(false);
+    } finally {
+      await stopServer(srv);
+      if (childPid) killPid(childPid);
+      if (id) killJobPids(srv.jobs, id, ["pre.pid", "pre-child.pid"]);
+      killStubPids(srv.jobs);
+    }
+  },
+  40_000,
+);
+
+test(
+  "DELETE before the sidecar exists fails closed when helper cleanup fails",
+  async () => {
+    const data = mkdtempSync(join(work, "pre-sidecar-cleanup-fail-"));
+    const id = "modalpreclean1";
+    seedJob(data, id);
+    const log = join(work, "pre-sidecar-cleanup-fail.log");
+    const cleanupFlag = join(work, "pre-sidecar-cleanup-fail-flag");
+    writeFileSync(cleanupFlag, "fail");
+    const srv = await startServer(data, {
+      FAKE_MODAL_LOG: log,
+      FAKE_MODAL_CLEANUP_FAIL_FILE: cleanupFlag,
+      HI3D_GPU_DAEMON_URL: daemonUrl,
+      HI3D_API_URL: boxUrl,
+    });
+    try {
+      const res = await fetch(`${srv.base}/api/jobs/${id}`, { method: "DELETE" });
+      expect(res.status).toBe(502);
+      const body = (await res.json()) as {
+        error?: string;
+        modalTermination?: { ok?: boolean; status?: string; error?: string };
+      };
+      expect(String(body.error)).toContain("Modal remote job folder could not be cleaned up");
+      expect(String(body.error)).toContain("simulated remote cleanup failure");
+      expect(body.modalTermination?.ok).toBe(false);
+      expect(body.modalTermination?.status).toBe("cleanup-failed");
+      expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect((await jobOf(srv.base, id))?.status).toBe("review");
+    } finally {
+      await stopServer(srv);
+      killStubPids(srv.jobs);
+    }
+  },
+  30_000,
+);
+
+test(
+  "cancel during create writes modal-cancel, invokes the helper and the runner terminates once",
   async () => {
     const data = mkdtempSync(join(work, "creating-"));
     const log = join(work, "creating.log");
@@ -691,7 +990,8 @@ test(
       const events = readLines(cancelLog);
       expect(events).toEqual([{ event: "cancel-observed", jobId: created.id }]);
       expect(callsWith(log, "run").length).toBe(1);
-      expect(callsWith(log, "terminate").length).toBe(0);
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(created.id);
     } finally {
       await stopServer(srv);
       killStubPids(srv.jobs);
@@ -739,6 +1039,64 @@ test(
       if (pid) killPid(pid);
       killStubPids(srv.jobs);
     }
+  },
+  30_000,
+);
+
+test(
+  "a stall cleanup failure is logged and keeps the remote folder",
+  async () => {
+    const data = mkdtempSync(join(work, "stall-cleanup-fail-"));
+    const id = "modalstallcleanfail1";
+    seedJob(data, id);
+    const log = join(work, "stall-cleanup-fail.log");
+    const cleanupFlag = join(work, "stall-cleanup-fail-flag");
+    writeFileSync(cleanupFlag, "fail");
+    const remoteRoot = join(work, "stall-cleanup-fail-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "input.png"), "stale-input");
+    const srv = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: stubPipeline,
+      MODEFY_STALL_INTERVAL_MS: "300",
+      MODEFY_STALL_CHECK_MS: "50",
+      FAKE_MODAL_LOG: log,
+      FAKE_MODAL_CLEANUP_FAIL_FILE: cleanupFlag,
+      FAKE_MODAL_REMOTE_ROOT: remoteRoot,
+      FAKE_PIPELINE_SANDBOX_ID: "sb-stall-clean-fail",
+    });
+    let pid = 0;
+    try {
+      await confirmJob(srv.base, id);
+      pid = await stubPid(srv.jobs, id);
+      await waitFor("job running", async () => (await jobOf(srv.base, id))?.status === "running");
+      await waitFor(
+        "stalled job failed",
+        async () => {
+          const job = await jobOf(srv.base, id);
+          return job && job.status === "failed" && job.stage === "Stalled" ? job : null;
+        },
+        10_000,
+      );
+      await waitFor("sidecar cleanup recorded", () => {
+        try {
+          const sidecar = JSON.parse(readFileSync(join(srv.jobs, id, "modal-sandbox.json"), "utf8"));
+          return sidecar.cleanup?.ok === false ? sidecar : null;
+        } catch {
+          return null;
+        }
+      });
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect(existsSync(remoteDir)).toBe(true);
+      await waitFor("stall cleanup error logged", () => srv.live.stderr.text.includes(`termination for job ${id} failed`));
+      expect(srv.live.stderr.text).toContain("simulated remote cleanup failure");
+    } finally {
+      await stopServer(srv);
+      if (pid) killPid(pid);
+      killStubPids(srv.jobs);
+    }
+    expect(srv.logs?.stderr || "").toContain(`termination for job ${id} failed`);
+    expect(srv.logs?.stderr || "").toContain("simulated remote cleanup failure");
   },
   30_000,
 );
@@ -848,19 +1206,141 @@ test(
 );
 
 test(
+  "boot reconciliation of a creating sidecar writes modal-cancel and cleans the remote folder",
+  async () => {
+    const data = mkdtempSync(join(work, "boot-creating-"));
+    const id = "modalbootcreate1";
+    seedJob(data, id);
+    writeFileSync(
+      join(data, "jobs", id, "modal-sandbox.json"),
+      JSON.stringify({ jobId: id, state: "creating", sandboxId: null }),
+    );
+    const log = join(work, "boot-creating.log");
+    const remoteRoot = join(work, "boot-creating-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "input.png"), "stale-input");
+    const srv = await startServer(data, { FAKE_MODAL_LOG: log, FAKE_MODAL_REMOTE_ROOT: remoteRoot });
+    try {
+      await waitFor("boot terminate call", () => callsWith(log, "terminate").length === 1);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+      expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+      await waitFor("remote folder removed", () => !existsSync(remoteDir));
+    } finally {
+      await stopServer(srv);
+      killStubPids(srv.jobs);
+    }
+  },
+  30_000,
+);
+
+test(
+  "boot reconciliation of a stale Modal job with no sidecar writes modal-cancel and cleans the remote folder",
+  async () => {
+    const data = mkdtempSync(join(work, "boot-no-sidecar-"));
+    const log = join(work, "boot-no-sidecar.log");
+    const first = await startServer(data, {
+      MODEFY_PIPELINE_SCRIPT: preSidecarPipeline,
+      FAKE_MODAL_LOG: log,
+    });
+    let id = "";
+    try {
+      const created = await uploadJob(first.base, HI3D_FIELDS);
+      id = created.id;
+      await confirmJob(first.base, id);
+      await waitFor("job running", async () => (await jobOf(first.base, id))?.status === "running");
+      await waitFor("pre-sidecar child pid", () => existsSync(join(first.jobs, id, "pre-child.pid")));
+      expect(existsSync(join(first.jobs, id, "modal-sandbox.json"))).toBe(false);
+    } finally {
+      await stopServer(first);
+      if (id) killJobPids(first.jobs, id, ["pre.pid", "pre-child.pid"]);
+      killStubPids(first.jobs);
+    }
+    const remoteRoot = join(work, "boot-no-sidecar-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "input.png"), "stale-input");
+    const srv = await startServer(data, { FAKE_MODAL_LOG: log, FAKE_MODAL_REMOTE_ROOT: remoteRoot });
+    try {
+      await waitFor("boot terminate call", () => callsWith(log, "terminate").length === 1);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(id);
+      expect(existsSync(join(srv.jobs, id, "modal-cancel"))).toBe(true);
+      await waitFor("remote folder removed", () => !existsSync(remoteDir));
+      const job = await jobOf(srv.base, id);
+      expect(job?.status).toBe("failed");
+      expect(job?.resumable).toBe(true);
+    } finally {
+      await stopServer(srv);
+      killStubPids(srv.jobs);
+    }
+  },
+  40_000,
+);
+
+test(
+  "a boot reconciliation cleanup failure is logged and keeps the remote folder",
+  async () => {
+    const data = mkdtempSync(join(work, "boot-cleanup-fail-"));
+    const id = "modalbootcleanfail1";
+    seedJob(data, id);
+    writeFileSync(
+      join(data, "jobs", id, "modal-sandbox.json"),
+      JSON.stringify({ jobId: id, state: "running", sandboxId: "sb-boot-clean-fail" }),
+    );
+    const log = join(work, "boot-cleanup-fail.log");
+    const cleanupFlag = join(work, "boot-cleanup-fail-flag");
+    writeFileSync(cleanupFlag, "fail");
+    const remoteRoot = join(work, "boot-cleanup-fail-remote");
+    const remoteDir = join(remoteRoot, "hi3d-jobs", id);
+    mkdirSync(remoteDir, { recursive: true });
+    writeFileSync(join(remoteDir, "input.png"), "stale-input");
+    const srv = await startServer(data, {
+      FAKE_MODAL_LOG: log,
+      FAKE_MODAL_CLEANUP_FAIL_FILE: cleanupFlag,
+      FAKE_MODAL_REMOTE_ROOT: remoteRoot,
+    });
+    try {
+      await waitFor("boot terminate call", () => callsWith(log, "terminate").length === 1);
+      await waitFor("sidecar cleanup recorded", () => {
+        try {
+          const sidecar = JSON.parse(readFileSync(join(srv.jobs, id, "modal-sandbox.json"), "utf8"));
+          return sidecar.state === "terminated" && sidecar.cleanup?.ok === false ? sidecar : null;
+        } catch {
+          return null;
+        }
+      });
+      await waitFor("boot cleanup error logged", () => srv.live.stderr.text.includes(`termination for job ${id} failed`));
+      expect(srv.live.stderr.text).toContain("simulated remote cleanup failure");
+      expect(existsSync(remoteDir)).toBe(true);
+    } finally {
+      await stopServer(srv);
+      killStubPids(srv.jobs);
+    }
+  },
+  30_000,
+);
+
+test(
   "stale and malformed Modal sidecars are reported, not silently ignored",
   async () => {
     const data = mkdtempSync(join(work, "stale-"));
     const log = join(work, "stale.log");
-    const srv = await startServer(data, { FAKE_MODAL_LOG: log });
+    const remoteRoot = join(work, "stale-remote");
+    const terminatedId = "modalstale1";
+    const malformedId = "modalstale2";
+    const terminatedRemote = join(remoteRoot, "hi3d-jobs", terminatedId);
+    const malformedRemote = join(remoteRoot, "hi3d-jobs", malformedId);
+    mkdirSync(terminatedRemote, { recursive: true });
+    mkdirSync(malformedRemote, { recursive: true });
+    writeFileSync(join(terminatedRemote, "result.json"), "{}");
+    writeFileSync(join(malformedRemote, "result.json"), "{}");
+    const srv = await startServer(data, { FAKE_MODAL_LOG: log, FAKE_MODAL_REMOTE_ROOT: remoteRoot });
     try {
-      const terminatedId = "modalstale1";
       seedJob(data, terminatedId);
       writeFileSync(
         join(srv.jobs, terminatedId, "modal-sandbox.json"),
         JSON.stringify({ jobId: terminatedId, state: "terminated", sandboxId: "sb-old" }),
       );
-      const malformedId = "modalstale2";
       seedJob(data, malformedId);
       const malformedPath = join(srv.jobs, malformedId, "modal-sandbox.json");
       writeFileSync(malformedPath, "{not json");
@@ -868,6 +1348,7 @@ test(
       const res1 = await fetch(`${srv.base}/api/jobs/${terminatedId}`, { method: "DELETE" });
       expect(res1.status).toBe(200);
       expect(existsSync(join(srv.jobs, terminatedId, "modal-sandbox.json"))).toBe(false);
+      expect(existsSync(terminatedRemote)).toBe(false);
 
       const res2 = await fetch(`${srv.base}/api/jobs/${malformedId}`, { method: "DELETE" });
       expect(res2.status).toBe(502);
@@ -880,7 +1361,9 @@ test(
       expect(body2.modalTermination?.status).toBe("error");
       expect(existsSync(malformedPath)).toBe(true);
       await Bun.sleep(150);
-      expect(callsWith(log, "terminate").length).toBe(0);
+      expect(callsWith(log, "terminate").length).toBe(1);
+      expect(callsWith(log, "terminate")[0].jobId).toBe(terminatedId);
+      expect(existsSync(malformedRemote)).toBe(true);
       expect((await fetch(srv.base + "/healthz")).ok).toBe(true);
 
       writeFileSync(
@@ -890,6 +1373,9 @@ test(
       const res3 = await fetch(`${srv.base}/api/jobs/${malformedId}`, { method: "DELETE" });
       expect(res3.status).toBe(200);
       expect(existsSync(malformedPath)).toBe(false);
+      expect(existsSync(malformedRemote)).toBe(false);
+      expect(callsWith(log, "terminate").length).toBe(2);
+      expect(callsWith(log, "terminate")[1].jobId).toBe(malformedId);
     } finally {
       await stopServer(srv);
       killStubPids(srv.jobs);

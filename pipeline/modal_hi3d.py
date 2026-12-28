@@ -284,6 +284,7 @@ def write_sidecar(
     exit_code: int | None = None,
     reused: bool = False,
     started_at: float | None = None,
+    cleanup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "jobId": job_id,
@@ -297,6 +298,8 @@ def write_sidecar(
         "startedAt": started_at,
         "updatedAt": time.time(),
     }
+    if cleanup is not None:
+        payload["cleanup"] = cleanup
     atomic_write_json(sidecar_path(job_dir), payload)
     return payload
 
@@ -354,17 +357,42 @@ def modal_url(job_id: str, sandbox_id: str | None) -> str:
     return f"modal://{app_name()}/jobs/{job_id}"
 
 
+class _DiscardStream:
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+_DISCARD_STREAM = _DiscardStream()
+
+
+def _write_protocol_line(line: str, *, stderr: bool = False) -> None:
+    """Write one helper protocol line; a closed caller pipe must not abort cleanup."""
+    stream = sys.stderr if stderr else sys.stdout
+    try:
+        print(line, file=stream, flush=True)
+    except (BrokenPipeError, OSError):
+        # The parent stopped reading (cancel/stall). Drop the dead stream so
+        # cleanup can finish and shutdown does not raise EPIPE.
+        if stderr:
+            sys.stderr = _DISCARD_STREAM
+        else:
+            sys.stdout = _DISCARD_STREAM
+
+
 def emit_progress(pct: int, message: str) -> None:
-    print(f"@@PROGRESS {int(pct)} {message}", flush=True)
+    _write_protocol_line(f"@@PROGRESS {int(pct)} {message}")
 
 
 def emit_result(payload: dict[str, Any]) -> None:
-    print("@@RESULT " + json.dumps(payload, sort_keys=True), flush=True)
+    _write_protocol_line("@@RESULT " + json.dumps(payload, sort_keys=True))
 
 
 def emit_error(message: str) -> None:
-    print("@@ERROR " + message, flush=True)
-    print(message, file=sys.stderr, flush=True)
+    _write_protocol_line("@@ERROR " + message)
+    _write_protocol_line(message, stderr=True)
 
 
 def _load_modal():
@@ -860,16 +888,43 @@ def _append_failure_log(path: Path, line: str, redact: Redactor) -> None:
     atomic_write_text(path, redact(existing + line.rstrip() + "\n"))
 
 
-def _cleanup_remote(volume, job_id: str, redact: Redactor) -> str | None:
+def _remove_remote_job(volume, job_id: str, redact: Redactor) -> dict[str, Any]:
     remote_dir = volume_job_dir(job_id)
     try:
-        emit_progress(96, "Cleaning up the Modal job folder")
         leftover = remove_remote_job_dir(volume, job_id)
     except Exception as exc:
-        return redact(f"remote cleanup failed for {remote_dir}: {type(exc).__name__}: {exc}")
+        return {
+            "ok": False,
+            "path": remote_dir,
+            "error": redact(f"remote cleanup failed for {remote_dir}: {type(exc).__name__}: {exc}"),
+        }
     if leftover:
-        return redact(f"remote cleanup left {len(leftover)} file(s) under {remote_dir}")
-    return None
+        return {
+            "ok": False,
+            "path": remote_dir,
+            "error": redact(f"remote cleanup left {len(leftover)} file(s) under {remote_dir}"),
+        }
+    return {"ok": True, "path": remote_dir}
+
+
+def _cleanup_remote(volume, job_id: str, redact: Redactor) -> str | None:
+    emit_progress(96, "Cleaning up the Modal job folder")
+    status = _remove_remote_job(volume, job_id, redact)
+    return None if status["ok"] else status["error"]
+
+
+def _cleanup_remote_report(modal, job_id: str, redact: Redactor) -> dict[str, Any]:
+    remote_dir = volume_job_dir(job_id)
+    try:
+        modal = modal or _load_modal()
+        volume = open_volume(modal, volume_name())
+    except Exception as exc:
+        return {
+            "ok": False,
+            "path": remote_dir,
+            "error": redact(f"remote cleanup failed for {remote_dir}: {type(exc).__name__}: {exc}"),
+        }
+    return _remove_remote_job(volume, job_id, redact)
 
 
 def run_job(
@@ -936,6 +991,12 @@ def run_job(
             return prior_sandbox_id
         return None
 
+    def cleanup_record(error: str | None) -> dict[str, Any]:
+        record: dict[str, Any] = {"ok": error is None, "path": remote_dir}
+        if error:
+            record["error"] = redact(error)
+        return record
+
     def finish_sidecar(
         *,
         error: str | None,
@@ -943,6 +1004,7 @@ def run_job(
         sandbox_id: str | None = None,
         reused: bool = False,
         state: str = "terminated",
+        cleanup: dict[str, Any] | None = None,
     ) -> None:
         if prior_active and not prior_resolved:
             write_sidecar(
@@ -958,6 +1020,7 @@ def run_job(
                 started_at=prior_started_at
                 if isinstance(prior_started_at, (int, float))
                 else started_at,
+                cleanup=cleanup,
             )
             return
         write_sidecar(
@@ -971,6 +1034,7 @@ def run_job(
             exit_code=exit_code,
             reused=reused,
             started_at=started_at,
+            cleanup=cleanup,
         )
 
     def fail_before_start(message: str, *, reused: bool = False) -> int:
@@ -1103,6 +1167,7 @@ def run_job(
                 error=cleanup_error,
                 exit_code=None,
                 reused=True,
+                cleanup=cleanup_record(cleanup_error),
             )
             emit_error(cleanup_error)
             return 1
@@ -1126,6 +1191,7 @@ def run_job(
             error=None,
             exit_code=0,
             reused=True,
+            cleanup=cleanup_record(None),
         )
         emit_progress(100, "Reusing the refined GLB from the last attempt")
         emit_result(
@@ -1190,6 +1256,7 @@ def run_job(
                 error=message,
                 exit_code=remote_result.get("exitCode"),
                 reused=True,
+                cleanup=cleanup_record(cleanup_error),
             )
             emit_error(message)
             return 1
@@ -1226,6 +1293,7 @@ def run_job(
                     error=cleanup_error,
                     exit_code=remote_result.get("exitCode"),
                     reused=True,
+                    cleanup=cleanup_record(cleanup_error),
                 )
                 emit_error(cleanup_error)
                 return 1
@@ -1250,14 +1318,14 @@ def run_job(
                 if cleanup_error:
                     message = redact(f"{message}; {cleanup_error}")
             else:
-                message = redact(
-                    f"{message}; kept the remote folder because the failure log could not be saved"
-                )
+                cleanup_error = "kept the remote folder because the failure log could not be saved"
+                message = redact(f"{message}; {cleanup_error}")
             finish_sidecar(
                 sandbox_id=resolved_prior_id(),
                 error=message,
                 exit_code=remote_result.get("exitCode"),
                 reused=True,
+                cleanup=cleanup_record(cleanup_error),
             )
             emit_error(message)
             return 1
@@ -1266,6 +1334,7 @@ def run_job(
             error=None,
             exit_code=0,
             reused=True,
+            cleanup=cleanup_record(None),
         )
         emit_progress(100, "Reused the Modal result without starting a Sandbox")
         emit_result(
@@ -1496,8 +1565,15 @@ def run_job(
                 )
 
     cleanup_error = None
-    if terminate_error is None and (success or failure_path is not None):
-        cleanup_error = _cleanup_remote(volume_obj, job_id, redact)
+    cleanup_result: dict[str, Any] | None = None
+    if terminate_error is None:
+        if success or failure_path is not None:
+            cleanup_error = _cleanup_remote(volume_obj, job_id, redact)
+            cleanup_result = cleanup_record(cleanup_error)
+        elif remote_touched:
+            cleanup_result = cleanup_record(
+                "kept the remote folder because the failure log could not be written"
+            )
     if cleanup_error:
         if success:
             success = False
@@ -1529,6 +1605,7 @@ def run_job(
         error=error,
         exit_code=exit_code,
         reused=adopted,
+        cleanup=cleanup_result,
     )
 
     if success and result_payload is not None:
@@ -1546,7 +1623,7 @@ def terminate_job(
     sandbox_id: str | None = None,
     redact: Redactor | None = None,
 ) -> dict[str, Any]:
-    """Idempotently stop a Modal job: terminate its Sandbox or leave a cancel marker."""
+    """Idempotently stop a Modal job and remove its remote job folder."""
     redact = redact or redactor_from_env()
     validate_job_id(job_id)
     job_dir = Path(job_dir) if job_dir is not None else None
@@ -1556,16 +1633,59 @@ def terminate_job(
         sandbox_id = sidecar.get("sandboxId")
     sandbox_id = str(sandbox_id) if sandbox_id else None
     state = str((sidecar or {}).get("state") or "")
+    remote_dir = volume_job_dir(job_id)
 
+    def write_terminated(cleanup: dict[str, Any]) -> None:
+        if job_dir is None or sidecar is None:
+            return
+        sidecar_error = sidecar.get("error")
+        sidecar_name = sidecar.get("sandboxName")
+        write_sidecar(
+            job_dir,
+            job_id=job_id,
+            state="terminated",
+            sandbox_id=sandbox_id,
+            sandbox_name=redact(sidecar_name) if sidecar_name else None,
+            timeout=sidecar.get("timeout"),
+            error=redact(sidecar_error) if sidecar_error else None,
+            exit_code=sidecar.get("exitCode"),
+            reused=bool(sidecar.get("reused")),
+            started_at=sidecar.get("startedAt"),
+            cleanup=cleanup,
+        )
+
+    recorded_cleanup = (sidecar or {}).get("cleanup")
+    cleanup_done = isinstance(recorded_cleanup, dict) and recorded_cleanup.get("ok") is True
     if sidecar is not None and state == "terminated" and not explicit_sandbox:
+        cleanup = (
+            {"ok": True, "path": remote_dir}
+            if cleanup_done
+            else _cleanup_remote_report(None, job_id, redact)
+        )
+        if not cleanup_done:
+            write_terminated(cleanup)
         return {
             "jobId": job_id,
             "sandboxId": sandbox_id,
             "terminated": False,
             "reason": "already-terminated",
+            "cleanup": cleanup,
         }
     if sidecar is None and sandbox_id is None:
-        return {"jobId": job_id, "sandboxId": None, "terminated": False, "reason": "no-sidecar"}
+        if job_dir is None:
+            return {"jobId": job_id, "sandboxId": None, "terminated": False, "reason": "no-sidecar"}
+        atomic_write_json(
+            cancel_path(job_dir),
+            {"jobId": job_id, "reason": "terminate", "time": time.time()},
+        )
+        cleanup = _cleanup_remote_report(None, job_id, redact)
+        return {
+            "jobId": job_id,
+            "sandboxId": None,
+            "terminated": False,
+            "reason": "no-sidecar",
+            "cleanup": cleanup,
+        }
 
     if sandbox_id:
         modal = _load_modal()
@@ -1581,27 +1701,21 @@ def terminate_job(
                     "terminated": False,
                     "reason": "error",
                     "error": message,
+                    "cleanup": {
+                        "ok": False,
+                        "skipped": True,
+                        "path": remote_dir,
+                        "error": redact("kept the remote job folder because Sandbox termination failed"),
+                    },
                 }
-        if job_dir is not None and sidecar is not None:
-            sidecar_error = sidecar.get("error")
-            sidecar_name = sidecar.get("sandboxName")
-            write_sidecar(
-                job_dir,
-                job_id=job_id,
-                state="terminated",
-                sandbox_id=sandbox_id,
-                sandbox_name=redact(sidecar_name) if sidecar_name else None,
-                timeout=sidecar.get("timeout"),
-                error=redact(sidecar_error) if sidecar_error else None,
-                exit_code=sidecar.get("exitCode"),
-                reused=bool(sidecar.get("reused")),
-                started_at=sidecar.get("startedAt"),
-            )
+        cleanup = _cleanup_remote_report(modal, job_id, redact)
+        write_terminated(cleanup)
         return {
             "jobId": job_id,
             "sandboxId": sandbox_id,
             "terminated": True,
             "reason": "terminated",
+            "cleanup": cleanup,
         }
 
     if job_dir is None:
@@ -1610,11 +1724,13 @@ def terminate_job(
         cancel_path(job_dir),
         {"jobId": job_id, "reason": "terminate", "time": time.time()},
     )
+    cleanup = _cleanup_remote_report(None, job_id, redact)
     return {
         "jobId": job_id,
         "sandboxId": None,
         "terminated": False,
         "reason": "cancel-marker-written",
+        "cleanup": cleanup,
     }
 
 
@@ -2168,7 +2284,9 @@ def main(argv: list[str] | None = None) -> int:
                 redact=redact,
             )
             print(json.dumps(report, indent=2, sort_keys=True))
-            return 1 if report.get("reason") == "error" else 0
+            cleanup = report.get("cleanup")
+            cleanup_failed = isinstance(cleanup, dict) and cleanup.get("ok") is False
+            return 1 if report.get("reason") == "error" or cleanup_failed else 0
         if args.command == "build-image":
             report = build_image(image=args.image, redact=redact)
             print(json.dumps(report, indent=2, sort_keys=True))

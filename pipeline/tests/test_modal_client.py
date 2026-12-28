@@ -154,6 +154,25 @@ class FakeSandbox:
         return self.exit_code if wait else None
 
 
+class _FailingStreamAfter:
+    """Stdout replacement that fails after a number of progress lines."""
+
+    def __init__(self, allowed, error_cls=BrokenPipeError):
+        self.allowed = allowed
+        self.error_cls = error_cls
+        self.progress_lines = 0
+
+    def write(self, text):
+        if text.startswith("@@PROGRESS"):
+            self.progress_lines += 1
+        if self.progress_lines > self.allowed:
+            raise self.error_cls("progress output failed")
+        return len(text)
+
+    def flush(self):
+        pass
+
+
 def make_fake_modal():
     state = {
         "app_lookups": [],
@@ -337,9 +356,19 @@ class ModalRunnerTest(unittest.TestCase):
         volume.seed_file(f"hi3d-jobs/{self.job_id}/job.log", b"worker log line\n")
         return result
 
-    def _run(self, *extra):
-        out = io.StringIO()
-        err = io.StringIO()
+    def _seed_remote_job_files(self):
+        self.fake.state["initial_files"].update(
+            {
+                f"hi3d-jobs/{self.job_id}/input.png": b"old-input",
+                f"hi3d-jobs/{self.job_id}/result.json": b'{"ok": true}',
+                f"hi3d-jobs/{self.job_id}/refined.glb": b"glTF-refined",
+                f"hi3d-jobs/{self.job_id}/job.log": b"worker log line\n",
+            }
+        )
+
+    def _run(self, *extra, stdout=None, stderr=None):
+        out = stdout if stdout is not None else io.StringIO()
+        err = stderr if stderr is not None else io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = modal_hi3d.main(
                 [
@@ -357,7 +386,9 @@ class ModalRunnerTest(unittest.TestCase):
                     *extra,
                 ]
             )
-        return rc, out.getvalue(), err.getvalue()
+        out_text = out.getvalue() if hasattr(out, "getvalue") else ""
+        err_text = err.getvalue() if hasattr(err, "getvalue") else ""
+        return rc, out_text, err_text
 
     def _sidecar(self):
         return json.loads((self.job_dir / "modal-sandbox.json").read_text(encoding="utf-8"))
@@ -741,6 +772,8 @@ class ModalRunnerTest(unittest.TestCase):
         self.assertEqual(sidecar["state"], "terminated")
         self.assertIn("could not write the failure log", sidecar["error"])
         self.assertIn("kept the remote folder", sidecar["error"])
+        self.assertFalse(sidecar["cleanup"]["ok"])
+        self.assertIn("kept the remote folder", sidecar["cleanup"]["error"])
         volume = self._volume()
         self.assertIn("hi3d-jobs/job1/job.log", volume.files)
         self.assertIn("hi3d-jobs/job1/result.json", volume.files)
@@ -1020,6 +1053,191 @@ class ModalRunnerTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertTrue(json.loads(out2.getvalue())["terminated"])
         self.assertEqual(self._sidecar()["state"], "terminated")
+
+    def test_terminate_deletes_remote_job_dir_and_reports_cleanup(self):
+        self._seed_remote_job_files()
+        self._fake_existing_sandbox("sb-running")
+        self._write_running_sidecar("sb-running")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["terminated"])
+        self.assertEqual(report["reason"], "terminated")
+        self.assertEqual(report["cleanup"], {"ok": True, "path": f"hi3d-jobs/{self.job_id}"})
+        self.assertEqual(self.fake.state["terminate_calls"], ["sb-running"])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+        self.assertIn("hi3d-jobs/weights/hy3dgen/bake-manifest.json", volume.files)
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertEqual(sidecar["cleanup"], {"ok": True, "path": f"hi3d-jobs/{self.job_id}"})
+
+    def test_terminate_not_found_sandbox_still_cleans_seeded_remote_folder(self):
+        self._seed_remote_job_files()
+        self._write_running_sidecar("sb-gone")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["terminated"])
+        self.assertEqual(report["reason"], "terminated")
+        self.assertEqual(report["sandboxId"], "sb-gone")
+        self.assertEqual(report["cleanup"], {"ok": True, "path": f"hi3d-jobs/{self.job_id}"})
+        self.assertEqual(self.fake.state["from_id_calls"], ["sb-gone"])
+        self.assertEqual(self.fake.state["terminate_calls"], [])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertEqual(sidecar["cleanup"], {"ok": True, "path": f"hi3d-jobs/{self.job_id}"})
+
+    def test_terminate_already_terminated_sidecar_still_cleans_remote_folder(self):
+        self._seed_remote_job_files()
+        modal_hi3d.write_sidecar(
+            self.job_dir,
+            job_id=self.job_id,
+            state="terminated",
+            sandbox_id="sb-old",
+            sandbox_name="modefy-hi3d-job1",
+            timeout=300,
+            exit_code=0,
+            started_at=1.0,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["reason"], "already-terminated")
+        self.assertFalse(report["terminated"])
+        self.assertTrue(report["cleanup"]["ok"])
+        self.assertEqual(self.fake.state["from_id_calls"], [])
+        self.assertEqual(self.fake.state["terminate_calls"], [])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertTrue(sidecar["cleanup"]["ok"])
+
+    def test_terminate_no_sidecar_writes_cancel_marker_and_removes_remote_folder(self):
+        self._seed_remote_job_files()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+
+        self.assertEqual(rc, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["reason"], "no-sidecar")
+        self.assertTrue((self.job_dir / "modal-cancel").is_file())
+        self.assertFalse((self.job_dir / "modal-sandbox.json").exists())
+        self.assertTrue(report["cleanup"]["ok"])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+
+    def test_terminate_failure_reports_cleanup_not_done_and_keeps_remote_data(self):
+        self._seed_remote_job_files()
+        self._fake_existing_sandbox("sb-running")
+        self._write_running_sidecar("sb-running")
+        self.fake.state["terminate_error"] = RuntimeError("terminate api down")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+
+        self.assertEqual(rc, 1)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["reason"], "error")
+        self.assertFalse(report["terminated"])
+        self.assertFalse(report["cleanup"]["ok"])
+        self.assertTrue(report["cleanup"]["skipped"])
+        self.assertIn("terminate api down", report["error"])
+        self.assertEqual(self.fake.state["volume_calls"], [])
+        self.assertEqual(self._sidecar()["state"], "running")
+
+    def test_terminate_cleanup_failure_is_reported_and_retried(self):
+        self._seed_remote_job_files()
+        self._fake_existing_sandbox("sb-running")
+        self._write_running_sidecar("sb-running")
+        out = io.StringIO()
+        with mock.patch.object(modal_hi3d, "remove_remote_job_dir", side_effect=OSError("volume read-only")):
+            with contextlib.redirect_stdout(out):
+                rc = modal_hi3d.main(
+                    ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+                )
+
+        self.assertEqual(rc, 1)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["terminated"])
+        self.assertEqual(report["reason"], "terminated")
+        self.assertFalse(report["cleanup"]["ok"])
+        self.assertIn("volume read-only", report["cleanup"]["error"])
+        volume = self._volume()
+        self.assertIn(f"hi3d-jobs/{self.job_id}/input.png", volume.files)
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertFalse(sidecar["cleanup"]["ok"])
+
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = modal_hi3d.main(
+                ["terminate", "--job-id", self.job_id, "--job-dir", str(self.job_dir)]
+            )
+        self.assertEqual(rc2, 0)
+        report2 = json.loads(out2.getvalue())
+        self.assertEqual(report2["reason"], "already-terminated")
+        self.assertTrue(report2["cleanup"]["ok"])
+        volume2 = self._volume()
+        self.assertEqual([k for k in volume2.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+        self.assertTrue(self._sidecar()["cleanup"]["ok"])
+
+    def test_broken_pipe_during_progress_still_cleans_remote_folder(self):
+        self._wire_worker(ok=False, exit_code=1)
+        pipe = _FailingStreamAfter(4)
+
+        rc, _stdout, _stderr = self._run(stdout=pipe, stderr=pipe)
+
+        self.assertEqual(rc, 1)
+        failure_log = self.job_dir / "hi3d_modal_failure.log"
+        self.assertTrue(failure_log.is_file())
+        self.assertIn("worker exploded", failure_log.read_text(encoding="utf-8"))
+        self.assertEqual(self.fake.state["terminate_calls"], ["sb-1"])
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertTrue(sidecar["cleanup"]["ok"])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
+
+    def test_progress_oserror_also_still_cleans_remote_folder(self):
+        self._wire_worker(ok=False, exit_code=1)
+        pipe = _FailingStreamAfter(4, OSError)
+
+        rc, _stdout, _stderr = self._run(stdout=pipe, stderr=pipe)
+
+        self.assertEqual(rc, 1)
+        failure_log = self.job_dir / "hi3d_modal_failure.log"
+        self.assertTrue(failure_log.is_file())
+        self.assertIn("worker exploded", failure_log.read_text(encoding="utf-8"))
+        self.assertEqual(self.fake.state["terminate_calls"], ["sb-1"])
+        sidecar = self._sidecar()
+        self.assertEqual(sidecar["state"], "terminated")
+        self.assertTrue(sidecar["cleanup"]["ok"])
+        volume = self._volume()
+        self.assertEqual([k for k in volume.files if k.startswith(f"hi3d-jobs/{self.job_id}/")], [])
 
     def test_already_exists_error_adopts_the_named_running_sandbox(self):
         existing = self._fake_existing_sandbox("sb-named")
