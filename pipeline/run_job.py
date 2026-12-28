@@ -6,6 +6,9 @@ import hashlib
 import json
 import math
 import os
+import queue
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -315,6 +318,159 @@ def fail(msg: str) -> None:
     print(f"@@ERROR {msg}", flush=True)
     print(msg, file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+MODAL_HELPER = os.path.join(ROOT, "pipeline", "modal_hi3d.py")
+MODAL_PY_DEFAULT = os.path.join(ROOT, ".venv-modal", "bin", "python")
+MODAL_KEEPALIVE_SECONDS_DEFAULT = 30.0
+
+
+class ModalRunError(Exception):
+    pass
+
+
+def _modal_keepalive_seconds() -> float:
+    raw = os.environ.get("MODEFY_MODAL_KEEPALIVE_SECONDS", "")
+    try:
+        value = float(raw) if raw.strip() else MODAL_KEEPALIVE_SECONDS_DEFAULT
+    except ValueError:
+        value = MODAL_KEEPALIVE_SECONDS_DEFAULT
+    return max(0.01, value)
+
+
+def _modal_helper_python() -> str:
+    """Return the Python 3.11+ interpreter that runs the Modal helper."""
+    python = (os.environ.get("MODAL_PY") or "").strip() or MODAL_PY_DEFAULT
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        raise ModalRunError(
+            "Hi3D_GPU_BACKEND=modal requires MODAL_PY to point at an executable "
+            f"Python 3.11+ interpreter for the Modal SDK (got {python!r}). "
+            "Run install.sh to create .venv-modal or set MODAL_PY in /etc/modefy/modefy.env."
+        )
+    return python
+
+
+def _modal_refine(image: str, job_dir: str, emit, job_id: str, settings: dict) -> dict:
+    """Run one confirmed Hi3D job through the Modal helper.
+
+    The helper owns the Sandbox, the sidecar and remote cleanup. Its progress
+    lines are relayed so the server's stall timer keeps moving, and a missing or
+    failed helper is fatal: Modal mode never falls back to Vast or a static API.
+    """
+    python = _modal_helper_python()
+    if not os.path.isfile(MODAL_HELPER):
+        raise ModalRunError(f"Modal helper not found at {MODAL_HELPER}; reinstall Modefy.")
+    argv = [
+        python,
+        MODAL_HELPER,
+        "run",
+        "--job-id",
+        str(job_id),
+        "--input",
+        str(image),
+        "--job-dir",
+        str(job_dir),
+        "--settings-json",
+        json.dumps(settings, sort_keys=True, separators=(",", ":")),
+    ]
+    emit(20, "Starting the Modal H200 job")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        raise ModalRunError(
+            f"Could not start MODAL_PY {python!r}: {exc}. "
+            "Run install.sh to create .venv-modal or set MODAL_PY in /etc/modefy/modefy.env."
+        ) from exc
+    result = None
+    error = ""
+    parse_error = ""
+    diagnostics: list[str] = []
+    assert proc.stdout is not None
+    out_lines: queue.Queue = queue.Queue()
+    keepalive_seconds = _modal_keepalive_seconds()
+    last_progress = 20
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                out_lines.put(raw)
+        finally:
+            out_lines.put(None)
+
+    reader = threading.Thread(target=read_stdout, daemon=True, name="modal-stdout-reader")
+    reader.start()
+    while True:
+        try:
+            raw_line = out_lines.get(timeout=keepalive_seconds)
+        except queue.Empty:
+            # The helper polls a Sandbox silently after its initial progress
+            # lines. Keep the server's stall timer alive without losing place.
+            emit(last_progress, "Modal H200 job still running")
+            continue
+        if raw_line is None:
+            break
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            continue
+        if line.startswith("@@PROGRESS "):
+            match = re.match(r"^@@PROGRESS (\d+) (.*)$", line)
+            if match:
+                pct = max(0, min(100, int(match.group(1))))
+                message = match.group(2)
+                if pct >= 100:
+                    message = "Modal H200 job finished"
+                last_progress = max(last_progress, 20 + int(pct * 0.65))
+                emit(last_progress, message)
+        elif line.startswith("@@RESULT "):
+            try:
+                parsed = json.loads(line[len("@@RESULT "):])
+            except ValueError as exc:
+                parse_error = str(exc)
+            else:
+                if isinstance(parsed, dict):
+                    result = parsed
+        elif line.startswith("@@ERROR "):
+            error = line[len("@@ERROR "):].strip()
+        else:
+            diagnostics.append(line)
+            print(line, file=sys.stderr, flush=True)
+    reader.join(timeout=1.0)
+    code = proc.wait()
+    if parse_error:
+        raise ModalRunError(f"Modal helper emitted invalid @@RESULT JSON: {parse_error}")
+    if code != 0:
+        detail = error or "\n".join(diagnostics[-6:]).strip() or f"helper exited {code}"
+        raise ModalRunError(f"Modal Hi3D job failed: {detail}")
+    if result is None:
+        detail = error or "\n".join(diagnostics[-6:]).strip() or "no output"
+        raise ModalRunError(f"Modal helper exited 0 without a @@RESULT payload ({detail}).")
+    if result.get("ok") is False:
+        detail = str(result.get("error") or "helper reported ok=false")
+        raise ModalRunError(f"Modal Hi3D job failed: {detail}")
+    glb = result.get("glb")
+    if not isinstance(glb, str) or not glb.strip():
+        raise ModalRunError("Modal helper returned no refined GLB path.")
+    glb_path = glb if os.path.isabs(glb) else os.path.join(job_dir, glb)
+    if not os.path.isfile(glb_path) or os.path.getsize(glb_path) <= 0:
+        raise ModalRunError(f"Modal helper reported a refined GLB that is missing or empty: {glb_path}")
+    prepare = result.get("prepare")
+    return {
+        "glb": glb_path,
+        "id": str(result.get("id") or job_id),
+        "url": str(result.get("url") or "modal://modefy-hi3d/jobs/" + str(job_id)),
+        "prepare": prepare if isinstance(prepare, dict) else {},
+        "scheduler": str(result.get("scheduler") or settings.get("scheduler") or ""),
+        "sandboxId": result.get("sandboxId"),
+        "reused": bool(result.get("reused")),
+    }
 
 
 def _register_artifact(filename: str, rel_path: str, size_bytes: int, mime: str, stage: str) -> None:
@@ -1399,20 +1555,32 @@ def main() -> None:
                 and meta.get("input") == _file_digest(mesh_input)
                 and _generation_settings(meta.get("settings") or {}) == _generation_settings(settings)
             ):
-                reused = {"path": legacy, "url": str(meta.get("url") or "")}
-                _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, url=meta.get("url", ""))
+                legacy_prepare = meta.get("prepare") if isinstance(meta.get("prepare"), dict) else None
+                reused = {"path": legacy, "url": str(meta.get("url") or ""), "prepare": legacy_prepare}
+                legacy_checkpoint = {"url": meta.get("url", "")}
+                if legacy_prepare:
+                    legacy_checkpoint["prepare"] = legacy_prepare
+                _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, **legacy_checkpoint)
         try:
             backend = resolve_hi3d_gpu_backend()
         except ValueError as exc:
             fail(str(exc))
-        if backend == "modal":
-            fail("HI3D_GPU_BACKEND=modal is selected, but the Modal runner is not installed in this build.")
         pool_enabled = _gpu_pool_enabled() if backend == "vast" else False
         static_api = hi3d_api_configured() if backend == "static" else False
-        if not reused and backend == "static" and not static_api:
-            fail("HI3D_GPU_BACKEND=static requires HI3D_API_URL in /etc/modefy/modefy.env.")
-        if not reused and not (static_api or vast_hi3d_configured() or pool_enabled):
-            fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
+        if not reused:
+            if backend == "static" and not static_api:
+                fail("HI3D_GPU_BACKEND=static requires HI3D_API_URL in /etc/modefy/modefy.env.")
+            if backend == "vast":
+                # Explicit vast must not borrow a static HI3D_API_URL that happens
+                # to sit in the environment; the pool or the rental owns the URL.
+                inherited_static = os.environ.pop("HI3D_API_URL", None)
+                try:
+                    vast_configured = vast_hi3d_configured()
+                finally:
+                    if inherited_static is not None:
+                        os.environ["HI3D_API_URL"] = inherited_static
+                if not (vast_configured or pool_enabled):
+                    fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
         hi3d_url = ""
         if reused:
             emit(86, "Reusing the refined mesh from the last run")
@@ -1423,11 +1591,25 @@ def main() -> None:
             if args.resume:
                 emit(26, "The refined mesh is gone; running the GPU again")
             lease_job = job.get("id", os.path.basename(args.dir))
-            if pool_enabled and not static_api:
+            if backend == "modal":
+                try:
+                    out = _modal_refine(mesh_input, args.dir, emit, lease_job, settings)
+                except ModalRunError as exc:
+                    fail(str(exc))
+            elif backend == "static":
+                # The configured API URL is the whole provider; no Vast state or
+                # lease is touched in static mode.
+                emit(20, "Using the configured Hi3D API")
+                try:
+                    out = hi3d_generate(mesh_input, args.dir, emit, lease_job, settings=settings)
+                except Exception as exc:
+                    fail(f"Hi3D generation failed: {exc}")
+            elif pool_enabled:
                 # The pool daemon is the only owner of rentals. It reuses or starts
                 # a matching card before renting and hands this job that instance's
                 # URL and per-instance token; the single legacy state token is not
                 # copied here, and vast_hi3d is never called in pool mode.
+                os.environ.pop("HI3D_API_URL", None)
                 emit(20, f"Waiting for a {gpu_target} GPU from the pool")
                 payload = _pool_acquire(lease_job, gpu_target)
                 pool_url = str(payload.get("url") or "")
@@ -1448,6 +1630,10 @@ def main() -> None:
                     stop_beat.set()
                     _release_pool_gpu(lease_job)
             else:
+                # Legacy Vast rental. Explicit vast ignores an inherited static
+                # HI3D_API_URL, so ensure_ready rents instead of reusing that URL.
+                if backend == "vast":
+                    os.environ.pop("HI3D_API_URL", None)
                 emit(20, "Ensuring Hi3D GPU is ready")
                 # Hold a lease for the whole GPU section: start, submit, poll,
                 # download. Sweep never stops an instance while a lease is held,

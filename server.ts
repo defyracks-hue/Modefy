@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, normalize, resolve } from "node:path";
 
 const ROOT = import.meta.dir;
@@ -109,6 +109,163 @@ function writeSettings(patch: Partial<Record<SettingKey, string | null>>) {
 
 applySettings();
 hi3dGpuBackend();
+
+// --- Modal lifecycle -------------------------------------------------------
+// A one-shot Modal Sandbox is tracked by modal-sandbox.json in the job dir.
+// Cancelling must terminate the Sandbox (or leave a cancel marker before it was
+// created) and must never depend on the Vast path.
+const MODAL_SIDECAR = "modal-sandbox.json";
+const MODAL_CANCEL = "modal-cancel";
+const MODAL_MAX_PARALLEL_LIMIT = 8;
+type ModalTerminateStatus =
+  | "terminated"
+  | "cancel-marker"
+  | "already-terminated"
+  | "no-sidecar"
+  | "error";
+type ModalTerminateResult = {
+  jobId: string;
+  ok: boolean;
+  status: ModalTerminateStatus;
+  sandboxId?: string | null;
+  error?: string;
+};
+const modalTerminating = new Map<string, Promise<ModalTerminateResult>>();
+const modalTerminated = new Set<string>();
+
+function modalPython() {
+  return (process.env.MODAL_PY || "").trim() || join(ROOT, ".venv-modal", "bin", "python");
+}
+
+function modalMaxParallel(): number {
+  const raw = Number(process.env.MODAL_MAX_CONCURRENT_JOBS);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.max(1, Math.min(MODAL_MAX_PARALLEL_LIMIT, Math.floor(raw)));
+}
+
+function writeModalCancel(jobId: string, dir: string) {
+  const marker = join(dir, MODAL_CANCEL);
+  if (existsSync(marker)) return;
+  mkdirSync(dir, { recursive: true });
+  const tmp = marker + ".tmp";
+  writeFileSync(tmp, JSON.stringify({ jobId, reason: "terminate", time: Date.now() / 1000 }, null, 2) + "\n");
+  renameSync(tmp, marker);
+}
+
+async function runModalTerminate(jobId: string, dir: string): Promise<{ ok: boolean; error?: string }> {
+  const helper = join(ROOT, "pipeline", "modal_hi3d.py");
+  if (!existsSync(helper)) {
+    const error = `Modal helper not found at ${helper}`;
+    console.error(`[modal] cannot terminate job ${jobId}: ${error}`);
+    return { ok: false, error };
+  }
+  const python = modalPython();
+  try {
+    const proc = Bun.spawn([python, helper, "terminate", "--job-id", jobId, "--job-dir", dir], {
+      cwd: ROOT,
+      env: { ...process.env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (code !== 0) {
+      const detail = (err || out).trim().slice(-500) || `helper exited ${code}`;
+      const error = `Modal terminate helper failed: ${detail}`;
+      console.error(`[modal] terminate for job ${jobId} failed: ${error}`);
+      return { ok: false, error };
+    }
+    return { ok: true };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const error = `Could not start Modal terminate with MODAL_PY ${python}: ${detail}`;
+    console.error(`[modal] terminate for job ${jobId} failed: ${error}`);
+    return { ok: false, error };
+  }
+}
+
+function corruptSidecar(jobId: string, sidecarPath: string, detail: string): ModalTerminateResult {
+  const error = `Modal sidecar ${sidecarPath} is unreadable or corrupt: ${detail}`;
+  console.error(`[modal] job ${jobId}: ${error}`);
+  return { jobId, ok: false, status: "error", error };
+}
+
+async function terminateModalJobImpl(jobId: string): Promise<ModalTerminateResult> {
+  const dir = jobDir(jobId);
+  const sidecarPath = join(dir, MODAL_SIDECAR);
+  if (!existsSync(sidecarPath)) return { jobId, ok: true, status: "no-sidecar", sandboxId: null };
+  let sidecar: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(readFileSync(sidecarPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return corruptSidecar(jobId, sidecarPath, "the sidecar is not a JSON object");
+    }
+    sidecar = parsed as Record<string, unknown>;
+  } catch (err) {
+    return corruptSidecar(jobId, sidecarPath, err instanceof Error ? err.message : String(err));
+  }
+  const state = String(sidecar.state || "");
+  const rawSandbox = sidecar.sandboxId;
+  if (rawSandbox !== undefined && rawSandbox !== null && typeof rawSandbox !== "string") {
+    return corruptSidecar(jobId, sidecarPath, "sandboxId is not a string");
+  }
+  const sandboxId = typeof rawSandbox === "string" ? rawSandbox.trim() : "";
+  if (typeof rawSandbox === "string" && !sandboxId) {
+    return corruptSidecar(jobId, sidecarPath, "sandboxId is empty");
+  }
+  if (state === "terminated") {
+    return { jobId, ok: true, status: "already-terminated", sandboxId: sandboxId || null };
+  }
+  if (!sandboxId) {
+    // No Sandbox was recorded yet (still creating): the helper polls this marker
+    // before and after creation, so it stops without spawning an orphan.
+    writeModalCancel(jobId, dir);
+    return { jobId, ok: true, status: "cancel-marker", sandboxId: null };
+  }
+  const key = `${jobId}:${sandboxId}`;
+  if (modalTerminated.has(key)) {
+    return { jobId, ok: true, status: "already-terminated", sandboxId };
+  }
+  const outcome = await runModalTerminate(jobId, dir);
+  if (!outcome.ok) {
+    return { jobId, ok: false, status: "error", sandboxId, error: outcome.error };
+  }
+  modalTerminated.add(key);
+  return { jobId, ok: true, status: "terminated", sandboxId };
+}
+
+function terminateModalJob(jobId: string): Promise<ModalTerminateResult> {
+  // Idempotent: one shared termination per job, and a recorded Sandbox is never
+  // sent to the helper twice by this process.
+  const inFlight = modalTerminating.get(jobId);
+  if (inFlight) return inFlight;
+  const task = terminateModalJobImpl(jobId)
+    .then((result) => {
+      if (!result.ok) console.error(`[modal] termination for job ${jobId} failed: ${result.error || result.status}`);
+      return result;
+    })
+    .catch((err): ModalTerminateResult => {
+      const error = err instanceof Error ? err.message : String(err);
+      console.error(`[modal] terminate for job ${jobId} failed: ${error}`);
+      return { jobId, ok: false, status: "error", error };
+    })
+    .finally(() => {
+      if (modalTerminating.get(jobId) === task) modalTerminating.delete(jobId);
+    });
+  modalTerminating.set(jobId, task);
+  return task;
+}
+
+function jobUsesModal(id: string, job: Job | null): boolean {
+  const dir = jobDir(id);
+  if (existsSync(join(dir, MODAL_SIDECAR)) || existsSync(join(dir, MODAL_CANCEL))) return true;
+  const hi3d = String(((job?.stats as Record<string, unknown> | undefined) || {}).hi3d || "");
+  if (hi3d.startsWith("modal://")) return true;
+  return hi3dGpuBackend() === "modal";
+}
 
 function vastComfyHost() {
   const url = process.env.MODEFY_VAST_COMFY_URL || "";
@@ -277,8 +434,10 @@ if (artifactCols.length === 0) {
   // Table didn't exist, already created above
 }
 
+const RESTART_ERROR = "The server restarted before this job finished. Resume to pick up where it stopped.";
 // Mark stale queued/running jobs as failed (resumable)
-db.run(`UPDATE jobs SET status='failed', stage='Interrupted', resumable=1, error='The server restarted before this job finished. Resume to pick up where it stopped.' WHERE status IN ('queued','running')`);
+const staleRunningIds = (db.query(`SELECT id FROM jobs WHERE status IN ('queued','running')`).all() as { id: string }[]).map((row) => row.id);
+db.run(`UPDATE jobs SET status='failed', stage='Interrupted', resumable=1, error=? WHERE status IN ('queued','running')`, [RESTART_ERROR]);
 // Also update the on-disk job.json for any stale jobs so the pipeline sees the failed status
 for (const { id } of db.query(`SELECT id FROM jobs WHERE status='failed' AND stage='Interrupted'`).all() as { id: string }[]) {
   const file = join(JOBS, id, "job.json");
@@ -288,10 +447,39 @@ for (const { id } of db.query(`SELECT id FROM jobs WHERE status='failed' AND sta
     stale.status = "failed";
     stale.stage = "Interrupted";
     stale.resumable = true;
-    stale.error = "The server restarted before this job finished. Resume to pick up where it stopped.";
+    stale.error = RESTART_ERROR;
     writeFileSync(file, JSON.stringify(stale, null, 2));
   } catch {}
 }
+// Jobs that only exist on disk (written before the SQL migration, or by a job
+// directory seeded externally) need the same interruption marker on restart.
+try {
+  for (const entry of readdirSync(JOBS, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = join(JOBS, entry.name, "job.json");
+    if (!existsSync(file)) continue;
+    try {
+      const stale = JSON.parse(readFileSync(file, "utf8")) as Job;
+      if (stale.status !== "queued" && stale.status !== "running") continue;
+      stale.status = "failed";
+      stale.stage = "Interrupted";
+      stale.resumable = true;
+      stale.error = RESTART_ERROR;
+      const tmp = file + ".tmp";
+      writeFileSync(tmp, JSON.stringify(stale, null, 2));
+      renameSync(tmp, file);
+    } catch {}
+  }
+} catch {}
+// No Modal Sandbox may outlive the server process that started it. The sidecar
+// scan also covers jobs whose SQL row is missing or already failed.
+for (const id of staleRunningIds) void terminateModalJob(id);
+try {
+  for (const entry of readdirSync(JOBS, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (existsSync(join(JOBS, entry.name, MODAL_SIDECAR))) void terminateModalJob(entry.name);
+  }
+} catch {}
 
 type ChatMessage = { role: "assistant" | "user"; text: string; at: string };
 
@@ -328,7 +516,15 @@ type ActiveJob = { id: string; proc: ReturnType<typeof Bun.spawn> | null; starte
 // side and a cancel kills only the job it names.
 const active = new Map<string, ActiveJob>();
 const stalledJobs = new Set<string>();
-const STALL_MS = 5 * 60_000;
+function envMs(name: string, fallback: number, low: number): number {
+  const raw = Number(process.env[name]);
+  if (!Number.isFinite(raw) || raw < low) return fallback;
+  return Math.floor(raw);
+}
+// Test-only overrides shorten the no-progress window and its check period so the
+// stall path can be exercised without waiting five minutes.
+const STALL_MS = envMs("MODEFY_STALL_INTERVAL_MS", 5 * 60_000, 50);
+const STALL_CHECK_MS = envMs("MODEFY_STALL_CHECK_MS", Math.min(60_000, Math.max(10, Math.floor(STALL_MS / 4))), 10);
 let gpuOptionsCache: { at: number; data: unknown } | null = null;
 let vastStatusCache: { at: number; data: Record<string, unknown> } | null = null;
 const VAST_STATUS_TTL_MS = Number(process.env.VAST_STATUS_TTL_MS || "15000");
@@ -367,6 +563,11 @@ async function fetchMaxParallel(): Promise<number> {
 }
 
 function maxParallel(): Promise<number> {
+  if (hi3dGpuBackend() === "modal") {
+    // Modal concurrency is its own cap: Vast pool capacity never multiplies
+    // H200 spend, and the Vast daemon is not consulted at all.
+    return Promise.resolve(modalMaxParallel());
+  }
   if (maxParallelCache && Date.now() - maxParallelCache.at < MAX_PARALLEL_TTL_MS) {
     return Promise.resolve(maxParallelCache.value);
   }
@@ -1782,6 +1983,7 @@ async function handleFetch(req: Request): Promise<Response> {
 
         if (!rest && req.method === "GET") return json({ job });
         if (!rest && req.method === "DELETE") {
+          const modalJob = jobUsesModal(id, job);
           // A job between leaving the queue and its "running" write is still
           // ours to cancel; deleting its dir under the starting run would
           // strand the slot it holds in active.
@@ -1795,12 +1997,38 @@ async function handleFetch(req: Request): Promise<Response> {
             job.resumable = job.phase === "render" && hasHi3dCheckpoint(job);
             writeJob(job);
             await deleteKaggleKernel(id);
-            await cancelRemoteHi3dJob(id);
+            if (modalJob) {
+              const termination = await terminateModalJob(id);
+              if (!termination.ok) {
+                return json(
+                  {
+                    error: `The job is cancelled, but its Modal Sandbox could not be terminated: ${termination.error || termination.status}`,
+                    job,
+                    modalTermination: termination,
+                  },
+                  502,
+                );
+              }
+            } else {
+              await cancelRemoteHi3dJob(id);
+            }
             return json({ job });
           }
           const queuedAt = queue.indexOf(id);
           if (queuedAt >= 0) queue.splice(queuedAt, 1);
           await deleteKaggleKernel(id);
+          if (modalJob) {
+            const termination = await terminateModalJob(id);
+            if (!termination.ok) {
+              return json(
+                {
+                  error: `Cannot delete the job because its Modal Sandbox could not be terminated: ${termination.error || termination.status}`,
+                  modalTermination: termination,
+                },
+                502,
+              );
+            }
+          }
           rmSync(jobDir(id), { recursive: true, force: true });
           db.run("DELETE FROM jobs WHERE id = ?", [id]);
           return json({ ok: true });
@@ -2209,7 +2437,6 @@ async function sweepVast() {
 
 setInterval(() => void sweepVast(), hi3dVastSweepMs);
 
-const STALL_CHECK_MS = 60_000;
 setInterval(() => {
   const now = Date.now();
   for (const [id, entry] of active) {
@@ -2217,6 +2444,7 @@ setInterval(() => {
       console.error(`[stall] Job ${id} stalled (no progress for ${Math.round((now - entry.lastProgressAt) / 1000)}s), killing`);
       stalledJobs.add(id);
       try { entry.proc?.kill(); } catch {}
+      void terminateModalJob(id);
     }
   }
 }, STALL_CHECK_MS);
