@@ -32,12 +32,15 @@ const SETTINGS_FILE = join(DATA, "settings.json");
 const SETTING_KEYS = [
   "VAST_API_KEY",
   "HI3D_API_URL",
+  "HI3D_GPU_BACKEND",
   "MODEFY_VAST_COMFY_URL",
   "HI3D_VAST_IMAGE",
   "HI3D_VAST_IMAGE_5090D",
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_API_TOKEN",
   "BFL_API_KEY",
+  "MODAL_TOKEN_ID",
+  "MODAL_TOKEN_SECRET",
 ] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 type SettingSource = "settings" | "env" | null;
@@ -45,22 +48,28 @@ type SettingSource = "settings" | "env" | null;
 const bootEnv: Record<SettingKey, string | undefined> = {
   VAST_API_KEY: process.env.VAST_API_KEY,
   HI3D_API_URL: process.env.HI3D_API_URL,
+  HI3D_GPU_BACKEND: process.env.HI3D_GPU_BACKEND,
   MODEFY_VAST_COMFY_URL: process.env.MODEFY_VAST_COMFY_URL,
   HI3D_VAST_IMAGE: process.env.HI3D_VAST_IMAGE,
   HI3D_VAST_IMAGE_5090D: process.env.HI3D_VAST_IMAGE_5090D,
   CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
   CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN,
   BFL_API_KEY: process.env.BFL_API_KEY,
+  MODAL_TOKEN_ID: process.env.MODAL_TOKEN_ID,
+  MODAL_TOKEN_SECRET: process.env.MODAL_TOKEN_SECRET,
 };
 const settingSource: Record<SettingKey, SettingSource> = {
   VAST_API_KEY: null,
   HI3D_API_URL: null,
+  HI3D_GPU_BACKEND: null,
   MODEFY_VAST_COMFY_URL: null,
   HI3D_VAST_IMAGE: null,
   HI3D_VAST_IMAGE_5090D: null,
   CLOUDFLARE_ACCOUNT_ID: null,
   CLOUDFLARE_API_TOKEN: null,
   BFL_API_KEY: null,
+  MODAL_TOKEN_ID: null,
+  MODAL_TOKEN_SECRET: null,
 };
 
 function readSettings(): Partial<Record<SettingKey, string>> {
@@ -141,6 +150,23 @@ function modalMaxParallel(): number {
   const raw = Number(process.env.MODAL_MAX_CONCURRENT_JOBS);
   if (!Number.isFinite(raw) || raw < 1) return 1;
   return Math.max(1, Math.min(MODAL_MAX_PARALLEL_LIMIT, Math.floor(raw)));
+}
+
+const MODAL_DEFAULT_APP = "modefy-hi3d";
+const MODAL_DEFAULT_IMAGE = "modefy-hi3d-runtime";
+const MODAL_DEFAULT_VOLUME = "modefy-hi3d-data";
+const MODAL_DEFAULT_TIMEOUT_SECONDS = 1800;
+
+function modalName(raw: string | undefined, fallback: string) {
+  return (raw || "").trim() || fallback;
+}
+
+function modalSandboxTimeout() {
+  const raw = (process.env.MODAL_SANDBOX_TIMEOUT || "").trim();
+  if (!raw) return MODAL_DEFAULT_TIMEOUT_SECONDS;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return MODAL_DEFAULT_TIMEOUT_SECONDS;
+  return Math.max(1, Math.floor(value));
 }
 
 function writeModalCancel(jobId: string, dir: string) {
@@ -276,33 +302,39 @@ function vastComfyHost() {
   }
 }
 
-function settingsView() {
-  const key = process.env.VAST_API_KEY;
+function secretSetting(key: SettingKey) {
+  const value = process.env[key] || "";
   return {
-    vastApiKey: {
-      set: Boolean(key),
-      hint: key ? "••••" + key.slice(-4) : null,
-      source: settingSource.VAST_API_KEY,
-    },
+    set: Boolean(value),
+    hint: value ? "••••" + value.slice(-4) : null,
+    source: settingSource[key],
+  };
+}
+
+function settingsView() {
+  const backend = (process.env.HI3D_GPU_BACKEND || "").trim().toLowerCase();
+  return {
+    vastApiKey: secretSetting("VAST_API_KEY"),
     hi3dApiUrl: { value: process.env.HI3D_API_URL || null, source: settingSource.HI3D_API_URL },
     vastComfyUrl: { value: process.env.MODEFY_VAST_COMFY_URL || null, source: settingSource.MODEFY_VAST_COMFY_URL },
     vastImage: { value: process.env.HI3D_VAST_IMAGE || null, source: settingSource.HI3D_VAST_IMAGE },
     vastImage5090d: { value: process.env.HI3D_VAST_IMAGE_5090D || null, source: settingSource.HI3D_VAST_IMAGE_5090D },
     hi3dOnDemand: { imageSet: Boolean(process.env.HI3D_VAST_IMAGE) },
+    hi3dBackend: {
+      value: backend || null,
+      resolved: hi3dGpuBackend(),
+      source: settingSource.HI3D_GPU_BACKEND,
+    },
     cloudflare: {
       accountId: { value: process.env.CLOUDFLARE_ACCOUNT_ID || null, source: settingSource.CLOUDFLARE_ACCOUNT_ID },
-      apiToken: {
-        set: Boolean(process.env.CLOUDFLARE_API_TOKEN),
-        hint: process.env.CLOUDFLARE_API_TOKEN ? "••••" + process.env.CLOUDFLARE_API_TOKEN.slice(-4) : null,
-        source: settingSource.CLOUDFLARE_API_TOKEN,
-      },
+      apiToken: secretSetting("CLOUDFLARE_API_TOKEN"),
     },
     bfl: {
-      apiKey: {
-        set: Boolean(process.env.BFL_API_KEY),
-        hint: process.env.BFL_API_KEY ? "••••" + process.env.BFL_API_KEY.slice(-4) : null,
-        source: settingSource.BFL_API_KEY,
-      },
+      apiKey: secretSetting("BFL_API_KEY"),
+    },
+    modal: {
+      tokenId: secretSetting("MODAL_TOKEN_ID"),
+      tokenSecret: secretSetting("MODAL_TOKEN_SECRET"),
     },
   };
 }
@@ -1418,6 +1450,27 @@ function startResume(job: Job) {
   appendChat(job, "assistant", "Resuming from the last finished stage.");
 }
 
+function jobProviderLabel(job: Job) {
+  const engine = String(job.options.engine || "").toLowerCase();
+  const path = String(job.options.path || "direct");
+  if (engine === "hunyuan" || job.options.portrait || path === "multiview") return "Kaggle";
+  if (engine === "hi3d") {
+    const backend = hi3dGpuBackend();
+    if (backend === "modal") return "Modal H200";
+    if (backend === "static") return "the configured Hi3D API";
+    return "Vast GPU";
+  }
+  return "this host";
+}
+
+function confirmQueuedText(job: Job) {
+  const provider = jobProviderLabel(job);
+  if (provider === "Kaggle") {
+    return "Confirmed. Queued for reconstruction - Kaggle can take 15-30 minutes. I will post the result here when it lands.";
+  }
+  return `Confirmed. Queued for reconstruction on ${provider}. I will post the result here when it lands.`;
+}
+
 function stageStatus(job: Job) {
   const views = job.views || {};
   const prompt = String(job.options.stylePrompt || "").trim();
@@ -1428,7 +1481,14 @@ function stageStatus(job: Job) {
       const names = VIEW_NAMES.filter((n) => views[n]).join(", ");
       return `You are reviewing the FLUX views (${names || "none yet"}).\nPrompt: ${prompt || "(none - the photo's own look is kept)"}\nChange strength: ${strength.toFixed(2)}. Output: ${output}.\nAsk me to regenerate a view, change the prompt or strength, switch to geometry only, or say "send it" to run Hunyuan multiview.`;
     }
-    return `The uploaded photo is ready for the single-image path (no FLUX). Engine: ${job.engine}. Output: ${output}.\nSay "send it" to start Kaggle, or ask me to switch to the three-view multiview path.`;
+    const provider = jobProviderLabel(job);
+    const action =
+      provider === "Kaggle"
+        ? "start Kaggle"
+        : provider === "this host"
+          ? "run it locally"
+          : `run on ${provider}`;
+    return `The uploaded photo is ready for the single-image path (no FLUX). Engine: ${job.engine}. Output: ${output}.\nSay "send it" to ${action}, or ask me to switch to the three-view multiview path.`;
   }
   if (job.status === "running" || job.status === "queued") {
     return `The job is ${job.status}: ${job.stage} (${Math.round(job.progress || 0)}%). I can change the plan once it pauses for review.`;
@@ -1487,7 +1547,7 @@ function handleChat(job: Job, message: string): string {
   if (confirmIntent) {
     try {
       confirmJob(job);
-      return "Confirmed. Queued for reconstruction - Kaggle can take 15-30 minutes. I will post the result here when it lands.";
+      return confirmQueuedText(job);
     } catch (err) {
       return `I could not confirm yet: ${String(err)}`;
     }
@@ -1764,6 +1824,7 @@ async function handleFetch(req: Request): Promise<Response> {
           "tencent/Hunyuan3D-2.1/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin",
           "facebook/dinov2-giant/model.safetensors",
         ].every((rel) => existsSync(join(weightsDir, rel)));
+        const modalConfigured = Boolean(process.env.MODAL_TOKEN_ID && process.env.MODAL_TOKEN_SECRET);
         return json({
           flux: {
             configured: cf || bfl,
@@ -1785,7 +1846,10 @@ async function handleFetch(req: Request): Promise<Response> {
             licenseNote: "Hunyuan3D 2.1 excludes the UK, EU and South Korea.",
           },
           hi3d: {
-            configured: Boolean(process.env.HI3D_API_URL) || (Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE)),
+            configured:
+              Boolean(process.env.HI3D_API_URL) ||
+              (Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE)) ||
+              modalConfigured,
             backend: hi3dGpuBackend(),
             apiUrl: process.env.HI3D_API_URL || null,
             vast: {
@@ -1793,6 +1857,17 @@ async function handleFetch(req: Request): Promise<Response> {
               apiKeySet: Boolean(process.env.VAST_API_KEY),
               imageSet: Boolean(process.env.HI3D_VAST_IMAGE),
               idleSeconds: Math.max(30, Number(process.env.HI3D_VAST_IDLE_SECONDS || "300")),
+            },
+            modal: {
+              configured: modalConfigured,
+              tokenId: secretSetting("MODAL_TOKEN_ID"),
+              tokenSecret: secretSetting("MODAL_TOKEN_SECRET"),
+              gpu: "H200",
+              app: modalName(process.env.MODAL_APP_NAME, MODAL_DEFAULT_APP),
+              image: modalName(process.env.MODAL_IMAGE_NAME, MODAL_DEFAULT_IMAGE),
+              volume: modalName(process.env.MODAL_VOLUME_NAME, MODAL_DEFAULT_VOLUME),
+              maxConcurrent: modalMaxParallel(),
+              timeoutSeconds: modalSandboxTimeout(),
             },
             licenseNote: 'Hi3D v1.0 is geometry-only; commercial integrations must display "Powered by Hi3D 1.0".',
           },
@@ -1816,7 +1891,7 @@ async function handleFetch(req: Request): Promise<Response> {
 
       if (path === "/api/settings" && req.method === "PUT") {
         const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-        if (!body || typeof body !== "object") return json({ error: "Send a JSON object." }, 400);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "Send a JSON object." }, 400);
         const patch: Partial<Record<SettingKey, string | null>> = {};
         const readText = (name: string): string | null | undefined => {
           if (!(name in body)) return undefined;
@@ -1886,6 +1961,31 @@ async function handleFetch(req: Request): Promise<Response> {
             else if (image5090d.includes("://")) throw new Error("Use an image reference like ghcr.io/you/modefy-hi3d:sm120, not a URL.");
             else if (image5090d.length > 255) throw new Error("That image reference is too long.");
             else patch.HI3D_VAST_IMAGE_5090D = image5090d;
+          }
+          const modalTokenId = readText("modalTokenId");
+          if (modalTokenId !== undefined) {
+            if (!modalTokenId) patch.MODAL_TOKEN_ID = null;
+            else if (!/^[\x21-\x7e]{8,256}$/.test(modalTokenId)) {
+              throw new Error("A Modal token ID must be 8-256 visible characters with no spaces.");
+            } else patch.MODAL_TOKEN_ID = modalTokenId;
+          }
+          const modalTokenSecret = readText("modalTokenSecret");
+          if (modalTokenSecret !== undefined) {
+            if (!modalTokenSecret) patch.MODAL_TOKEN_SECRET = null;
+            else if (!/^[\x21-\x7e]{8,256}$/.test(modalTokenSecret)) {
+              throw new Error("A Modal token secret must be 8-256 visible characters with no spaces.");
+            } else patch.MODAL_TOKEN_SECRET = modalTokenSecret;
+          }
+          const backend = readText("hi3dBackend");
+          if (backend !== undefined) {
+            if (!backend) patch.HI3D_GPU_BACKEND = null;
+            else {
+              const normalized = backend.toLowerCase();
+              if (normalized !== "static" && normalized !== "vast" && normalized !== "modal") {
+                throw new Error("Hi3D GPU backend must be static, vast or modal.");
+              }
+              patch.HI3D_GPU_BACKEND = normalized;
+            }
           }
         } catch (err) {
           return json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1963,7 +2063,7 @@ async function handleFetch(req: Request): Promise<Response> {
           "assistant",
           pathMode === "multiview"
             ? "Generating three angled views with FLUX (left, right, back). I will pause here when they are ready so you can check the images and prompt before anything is sent to Kaggle."
-            : "Photo uploaded for the single-image path - no FLUX. Review the source and settings, then confirm to send it straight to Hunyuan. Ask me to switch to the three-view multiview path if you want a FLUX pass first.",
+            : `Photo uploaded for the single-image path - no FLUX. Review the source and settings, then confirm to send it straight to ${job.engine}. Ask me to switch to the three-view multiview path if you want a FLUX pass first.`,
         );
         writeJob(job);
         if (pathMode === "multiview") {
@@ -2200,7 +2300,7 @@ async function handleFetch(req: Request): Promise<Response> {
           } catch (err) {
             return json({ error: String(err) }, 409);
           }
-          appendChat(job, "assistant", "Confirmed. Queued for reconstruction - this can take 15-30 minutes on Kaggle.");
+          appendChat(job, "assistant", confirmQueuedText(job));
           writeJob(job);
           return json({ job });
         }
