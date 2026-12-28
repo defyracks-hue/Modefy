@@ -1,0 +1,148 @@
+name: Build Hi3D GPU image (GHCR, amd64 / sm_103 Blackwell Ultra B300)
+
+# x86_64 build for NVIDIA B300 (Blackwell Ultra, compute capability 10.3 = sm_103).
+# Uses the same CUDA 13.0 torch + pure-PyTorch spconv/flash-attn shim stack as the
+# sm120 image, so nothing is compiled and the build is minutes. Weights are NOT
+# baked in: the Modal Volume (or first-job download on Vast) supplies them, which
+# keeps the image around 3-4 GiB instead of 15+ GiB.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Extra image tag (b300, blackwell-ultra and sha-<short>-b300 are always pushed)
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "docker-hi3d/Dockerfile.b300"
+      - "docker-hi3d/constraints-b300.txt"
+      - "docker-hi3d/b300_smoke_test.py"
+      - "docker-hi3d/modal_job.py"
+      - "docker-hi3d/shims/**"
+      - "docker-hi3d/server.py"
+      - "docker-hi3d/postprocess.py"
+      - "docker-hi3d/bake_weights.py"
+      - "docker-hi3d/warm_triton.py"
+      - "docker-hi3d/remote_start_hi3d.sh"
+      - "docker-hi3d/entrypoint.sh"
+      - "docker-hi3d/debug_server.py"
+      - ".github/workflows/hi3d-image-b300.yml"
+
+concurrency:
+  group: hi3d-image-b300-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/modefy-hi3d
+
+jobs:
+  build:
+    name: Build and push linux/amd64 (sm_103 B300)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -eux
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h /
+
+      - name: Use a larger scratch disk when one is mounted
+        run: |
+          set -eux
+          root_avail=$(df --output=avail -B1 / | tail -n 1)
+          mnt_avail=0
+          if [ -d /mnt ]; then
+            mnt_avail=$(df --output=avail -B1 /mnt | tail -n 1)
+          fi
+          echo "available: root=${root_avail}B mnt=${mnt_avail}B"
+          if [ "${mnt_avail:-0}" -gt "${root_avail:-0}" ]; then
+            sudo systemctl stop docker.socket docker.service || true
+            sudo mkdir -p /mnt/docker
+            echo '{"data-root":"/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+            sudo systemctl start docker.socket docker.service
+          fi
+          docker info --format 'root={{.DockerRootDir}} driver={{.Driver}} arch={{.Architecture}}'
+          df -h /
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Build the image
+        run: |
+          set -eux
+          docker build --pull --progress=plain \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.title=Modefy Hi3D GPU API (amd64 / sm_103 B300)" \
+            --label "org.opencontainers.image.description=Hi3D refinement API for NVIDIA B300 (x86_64, sm_103, no baked weights)" \
+            -f docker-hi3d/Dockerfile.b300 \
+            -t "${IMAGE}:b300" \
+            docker-hi3d
+          docker image inspect "${IMAGE}:b300" \
+            --format 'arch={{.Architecture}} os={{.Os}} size={{.Size}}'
+
+      - name: Smoke test the built image
+        run: |
+          set -eux
+          docker run --rm "${IMAGE}:b300" python3 /app/b300_smoke_test.py
+
+      - name: Push to GHCR
+        id: push
+        run: |
+          set -euo pipefail
+          tags="${IMAGE}:b300"$'\n'"${IMAGE}:blackwell-ultra"$'\n'"${IMAGE}:sha-${GITHUB_SHA::7}-b300"
+          if [ -n "${{ inputs.tag }}" ]; then
+            tags="${tags}"$'\n'"${IMAGE}:${{ inputs.tag }}"
+          fi
+          while IFS= read -r tag; do
+            docker tag "${IMAGE}:b300" "$tag"
+            docker push "$tag"
+          done <<< "$tags"
+          digest=$(docker image inspect "${IMAGE}:b300" --format '{{index .RepoDigests 0}}')
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "pushed ${digest}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Hi3D amd64 / sm_103 (Blackwell Ultra B300) image"
+            echo ""
+            echo '```'
+            printf '%s\n' "${{ steps.push.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "Digest: `${{ steps.push.outputs.digest }}`"
+            echo ""
+            echo "Pull the image:"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${IMAGE}:b300"
+            echo '```'
+            echo ""
+            echo "Make the GHCR package public (once) so Modal and Vast can pull it without registry credentials:"
+            echo "<https://github.com/users/${{ github.repository_owner }}/packages/container/modefy-hi3d/settings>"
+          } >> "$GITHUB_STEP_SUMMARY"
