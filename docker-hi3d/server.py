@@ -40,6 +40,9 @@ COARSE_SUBFOLDER = os.environ.get("HI3D_COARSE_SUBFOLDER", "hunyuan3d-dit-v2-min
 DEVICE = os.environ.get("HI3D_DEVICE", "cuda")
 REMOVE_BG = os.environ.get("HI3D_REMOVE_BACKGROUND", "1").lower() not in {"0", "false", "no"}
 LOCAL_FILES_ONLY = os.environ.get("HI3D_LOCAL_FILES_ONLY", "0").lower() in {"1", "true", "yes"}
+# One-shot Modal workers run against a seeded Volume and must never download
+# weights on an H200: a missing manifest is an error, not a bake trigger.
+WEIGHTS_REQUIRED = os.environ.get("HI3D_WEIGHTS_REQUIRED", "0").lower() in {"1", "true", "yes"}
 SEQUENTIAL_OFFLOAD = os.environ.get("HI3D_SEQUENTIAL_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}
 FORCE_OFFLOAD = os.environ.get("HI3D_FORCE_SEQUENTIAL_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}
 
@@ -365,6 +368,12 @@ def _ensure_weights(job_id: str) -> None:
     reliably and still pays the 13 GB once per instance, into the persistent
     data volume. bake_weights.py prints a ``[bake] weights NN%`` line every 20%.
     """
+    if WEIGHTS_REQUIRED and (WEIGHTS_MANIFEST is None or not WEIGHTS_MANIFEST.is_file()):
+        manifest = str(WEIGHTS_MANIFEST) if WEIGHTS_MANIFEST else "(BAKE_ROOT is unset)"
+        raise RuntimeError(
+            f"HI3D_WEIGHTS_REQUIRED=1 and weight manifest {manifest} is missing; "
+            "seed the persistent volume before running a job (no weight download on the GPU)"
+        )
     if WEIGHTS_MANIFEST is None or WEIGHTS_MANIFEST.is_file():
         return
     with _weights_lock:
@@ -626,15 +635,69 @@ def _select_scheduler(pipeline: Any, name: str) -> str:
         return current
 
 
-def _process_job(job_id: str) -> None:
-    job = _get_job(job_id)
-    if not job or not job.input_path:
+def job_from_settings(job_id: str, input_path: Path, settings: dict[str, Any] | None = None) -> Job:
+    """Build a Job from the JSON settings the Modal runner passes on the CLI."""
+    raw = settings or {}
+
+    def _int(name: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(raw.get(name, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
+
+    def _float(name: str, default: float, low: float, high: float) -> float:
+        try:
+            value = float(raw.get(name, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
+
+    def _flag(name: str, default: bool) -> bool:
+        value = raw.get(name, default)
+        if isinstance(value, str):
+            return value.strip().lower() not in {"0", "false", "no", ""}
+        return bool(value)
+
+    resolution = _int("resolution", 1024, 0, 100000)
+    if resolution not in {512, 1024, 1536}:
+        resolution = 1024
+    scheduler = str(raw.get("scheduler") or "heun").strip().lower()
+    if scheduler not in {"heun", "euler"}:
+        scheduler = "heun"
+    return Job(
+        id=job_id,
+        status="queued",
+        input_path=Path(input_path),
+        resolution=resolution,
+        num_inference_steps=_int("num_inference_steps", 25, 1, 200),
+        seed=_int("seed", 0, -(2**63), 2**63 - 1),
+        coarse_steps=_int("coarse_steps", 30, 1, 80),
+        coarse_octree=_int("coarse_octree", 256, 64, 512),
+        remove_bg=_flag("remove_bg", REMOVE_BG),
+        target_faces=_int("target_faces", 0, 0, 5_000_000),
+        scheduler=scheduler,
+        prepare=_flag("prepare", True),
+        prepare_faces=_int("prepare_faces", 0, 0, 5_000_000),
+        target_mm=_float("target_mm", 225.0, 20.0, 300.0),
+    )
+
+
+def run_one_job(job: Job, output_path: Path | None = None) -> Job:
+    """Run one Hi3D job through coarse, refine and print prep, exporting a GLB.
+
+    Shared by the long-lived HTTP server worker and the one-shot Modal worker
+    (docker-hi3d/modal_job.py), so both take the same path. Progress and errors
+    are recorded on the Job's persisted record; returns the final snapshot.
+    """
+    job_id = job.id
+    if not job.input_path:
         _set_job(job_id, status="failed", error="missing input")
-        return
+        return _get_job(job_id) or job
     if job.cancelled:
         _set_job(job_id, status="cancelled", error=None)
         _job_log(job_id, "cancelled before start")
-        return
+        return _get_job(job_id) or job
     try:
         from PIL import Image
 
@@ -694,7 +757,8 @@ def _process_job(job_id: str) -> None:
                 _set_job(job_id, prepare_report={"error": f"{type(exc).__name__}: {exc}"})
                 _job_log(job_id, f"prepare skipped: {type(exc).__name__}: {exc}")
                 _log(f"prepare skipped job={job_id}: {exc}")
-        glb_path = _job_dir(job_id) / "refined.glb"
+        glb_path = output_path or (_job_dir(job_id) / "refined.glb")
+        glb_path.parent.mkdir(parents=True, exist_ok=True)
         mesh.export(str(glb_path))
         _log(
             f"export done job={job_id} faces={len(getattr(mesh, 'faces', []))} "
@@ -710,6 +774,14 @@ def _process_job(job_id: str) -> None:
         _set_job(job_id, status="failed", error=f"{type(exc).__name__}: {exc}", progress=min(job.progress, 99))
         _job_log(job_id, f"failed {type(exc).__name__}: {exc}")
         traceback.print_exc()
+    return _get_job(job_id) or job
+
+
+def _process_job(job_id: str) -> None:
+    job = _get_job(job_id)
+    if not job:
+        return
+    run_one_job(job)
 
 
 def _worker() -> None:
