@@ -309,6 +309,7 @@ def healthy_doctor_payload(**overrides):
         "baked_paths": [],
         "manifestExists": True,
         "bakeScriptExists": True,
+        "workerExists": True,
         "verifyExitCode": 0,
         "verifyOutput": "baked 0.13 GB -> /data/hi3d-jobs/weights/hi3d",
     }
@@ -378,6 +379,18 @@ class ModalImageTest(unittest.TestCase):
         for line in text.splitlines():
             if line.startswith("RUN") and "bake_weights.py" in line:
                 self.assertIn("BAKE_WEIGHTS", line, line)
+
+    def test_dockerfile_copies_modal_job_worker_before_entrypoint_and_chmod(self):
+        text = (ROOT / "docker-hi3d" / "Dockerfile").read_text(encoding="utf-8-sig")
+        self.assertIn("COPY modal_job.py /app/modal_job.py", text)
+        job_at = text.index("COPY modal_job.py /app/modal_job.py")
+        self.assertGreater(job_at, text.index("COPY server.py /app/server.py"))
+        self.assertGreater(job_at, text.index("COPY postprocess.py /app/postprocess.py"))
+        self.assertLess(job_at, text.index("COPY entrypoint.sh /app/entrypoint.sh"))
+        self.assertLess(job_at, text.index("RUN chmod +x /app/entrypoint.sh"))
+        self.assertIn("ARG BAKE_WEIGHTS=1", text)
+        self.assertIn('if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py;', text)
+        self.assertIn('if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py --verify;', text)
 
     def test_build_image_uses_no_bake_args_and_publishes_named_image(self):
         report = modal_hi3d.build_image()
@@ -559,6 +572,7 @@ class ModalImageTest(unittest.TestCase):
         )
         self.assertTrue(all(group["present"] for group in report["weight_groups"].values()))
         self.assertTrue(report["all_weight_groups_verified"])
+        self.assertIs(report["worker_present"], True)
         self.assertIs(report["baked_in_image"], False)
         self.assertTrue(report["verify"]["ok"])
         self.assertEqual(report["errors"], [])
@@ -567,6 +581,7 @@ class ModalImageTest(unittest.TestCase):
         sandbox_call = self.fake.state["sandbox_calls"][0]
         self.assertEqual(sandbox_call["args"][:2], ["python3", "-c"])
         self.assertIn("--verify", sandbox_call["args"][2])
+        self.assertIn("/app/modal_job.py", sandbox_call["args"][2])
         self.assertEqual(sandbox_call["kwargs"]["image"].name, "modefy-hi3d-runtime")
         self.assertEqual(sandbox_call["kwargs"]["volumes"], {"/data": volume})
         self.assertEqual(sandbox_call["kwargs"]["env"]["BAKE_ROOT"], "/data/hi3d-jobs/weights/hy3dgen")
@@ -574,6 +589,28 @@ class ModalImageTest(unittest.TestCase):
         self.assertEqual(len(self.fake.state["sandbox_terminations"]), 1)
         self.assertEqual(volume.read_calls, [modal_hi3d.MANIFEST_PATH])
         self.assertEqual(volume.reload_calls, 0)
+
+    def test_doctor_missing_worker_fails_with_rebuild_message(self):
+        self._seeded_volume()
+        self.fake.state["sandbox_stdout"] = healthy_doctor_payload(workerExists=False) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertIs(report["worker_present"], False)
+        joined = "\n".join(report["errors"])
+        self.assertIn("/app/modal_job.py", joined)
+        self.assertIn("python pipeline/modal_hi3d.py build-image", joined)
+
+    def test_doctor_requires_boolean_worker_check(self):
+        self._seeded_volume()
+        payload = json.loads(healthy_doctor_payload().split(modal_hi3d.DOCTOR_MARKER, 1)[1])
+        payload.pop("workerExists")
+        self.fake.state["sandbox_stdout"] = modal_hi3d.DOCTOR_MARKER + json.dumps(payload) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertIsNone(report["worker_present"])
+        self.assertTrue(any("workerExists" in error for error in report["errors"]), report["errors"])
 
     def test_doctor_missing_volume_fails_and_names_seed_command(self):
         self.fake.state["sandbox_stdout"] = healthy_doctor_payload(manifestExists=False) + "\n"
@@ -798,6 +835,78 @@ class ModalImageTest(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("seed --volume empty", stderr)
         self.assertIn("doctor:", stderr)
+
+
+class CleanupVolume:
+    def __init__(self, remove_error=None, listdir_error=None, files=None):
+        self.files = dict(files or {})
+        self.remove_error = remove_error
+        self.listdir_error = listdir_error
+        self.remove_calls = []
+        self.listdir_calls = []
+
+    def remove_file(self, path, recursive=False):
+        self.remove_calls.append((path, recursive))
+        if self.remove_error is not None:
+            raise self.remove_error
+        prefix = str(path).rstrip("/")
+        for key in list(self.files):
+            if key == prefix or key.startswith(prefix + "/"):
+                del self.files[key]
+
+    def listdir(self, path, recursive=False):
+        self.listdir_calls.append((path, recursive))
+        if self.listdir_error is not None:
+            raise self.listdir_error
+        prefix = str(path).rstrip("/")
+        return [
+            FakeFileEntry(key, len(value))
+            for key, value in sorted(self.files.items())
+            if key == prefix or key.startswith(prefix + "/")
+        ]
+
+
+class RemoteCleanupTest(unittest.TestCase):
+    def test_vanished_remote_folder_listdir_not_found_is_clean(self):
+        volume = CleanupVolume(listdir_error=NotFoundError('path "hi3d-jobs/job1" does not exist'))
+        self.assertEqual(modal_hi3d.remove_remote_job_dir(volume, "job1"), [])
+
+    def test_vanished_remote_folder_remove_not_found_is_clean(self):
+        error = NotFoundError('path "hi3d-jobs/job1" does not exist')
+        volume = CleanupVolume(remove_error=error, listdir_error=error)
+        self.assertEqual(modal_hi3d.remove_remote_job_dir(volume, "job1"), [])
+
+    def test_builtin_file_not_found_is_clean(self):
+        volume = CleanupVolume(
+            remove_error=FileNotFoundError("gone"),
+            listdir_error=FileNotFoundError("gone"),
+        )
+        self.assertEqual(modal_hi3d.remove_remote_job_dir(volume, "job1"), [])
+
+    def test_cleanup_remote_treats_vanished_folder_as_clean(self):
+        volume = CleanupVolume(
+            files={"hi3d-jobs/job1/refined.glb": b"x"},
+            listdir_error=NotFoundError('path "hi3d-jobs/job1" does not exist'),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            error = modal_hi3d._cleanup_remote(volume, "job1", modal_hi3d.Redactor([]))
+        self.assertIsNone(error)
+
+    def test_volume_not_found_is_not_treated_as_missing_folder(self):
+        error = NotFoundError("Volume 'modefy-hi3d-data' not found in environment 'main'")
+        volume = CleanupVolume(remove_error=error)
+        with self.assertRaises(NotFoundError):
+            modal_hi3d.remove_remote_job_dir(volume, "job1")
+
+    def test_real_cleanup_errors_still_fail(self):
+        volume = CleanupVolume(remove_error=RuntimeError("rpc exploded"))
+        with self.assertRaises(RuntimeError):
+            modal_hi3d.remove_remote_job_dir(volume, "job1")
+        volume = CleanupVolume(remove_error=RuntimeError("rpc exploded"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            error = modal_hi3d._cleanup_remote(volume, "job1", modal_hi3d.Redactor([]))
+        self.assertIsNotNone(error)
+        self.assertIn("remote cleanup failed", error)
 
 
 if __name__ == "__main__":

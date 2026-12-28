@@ -26,6 +26,7 @@ host .venv's Python 3.9.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -502,6 +503,7 @@ def _doctor_script() -> str:
             f"baked = [p for p in {list(BAKED_IMAGE_PATHS)!r} if os.path.exists(p)]",
             f"manifest_exists = os.path.isfile({MANIFEST_CONTAINER_PATH!r})",
             "bake_exists = os.path.isfile('/app/bake_weights.py')",
+            "worker_exists = os.path.isfile('/app/modal_job.py')",
             "code = None",
             "out = ''",
             "if manifest_exists and bake_exists:",
@@ -511,7 +513,8 @@ def _doctor_script() -> str:
             "    out = proc.stdout[-8000:]",
             "print(" + repr(DOCTOR_MARKER) + " + json.dumps({'baked_in_image': bool(baked), "
             "'baked_paths': baked, 'manifestExists': manifest_exists, "
-            "'bakeScriptExists': bake_exists, 'verifyExitCode': code, 'verifyOutput': out}))",
+            "'bakeScriptExists': bake_exists, 'workerExists': worker_exists, "
+            "'verifyExitCode': code, 'verifyOutput': out}))",
         ]
     ) + "\n"
 
@@ -612,16 +615,33 @@ def _entries_within(entries, remote_dir: str) -> list:
     return matched
 
 
+def _is_missing_remote_path(exc: BaseException) -> bool:
+    """True when the Volume API says the job folder itself is missing."""
+    if isinstance(exc, FileNotFoundError) or getattr(exc, "errno", None) == errno.ENOENT:
+        return True
+    if type(exc).__name__ != "NotFoundError":
+        return False
+    lowered = str(exc).lower()
+    if "path" in lowered:
+        return True
+    if "volume" in lowered and ("not found" in lowered or "does not exist" in lowered):
+        return False
+    return True
+
+
 def remove_remote_job_dir(volume, job_id: str) -> list[str]:
     """Delete hi3d-jobs/<job-id>; return [] only when it is verifiably gone."""
     remote_dir = volume_job_dir(job_id)
     try:
         volume.remove_file(remote_dir, recursive=True)
-    except FileNotFoundError:
-        pass
+    except Exception as exc:
+        if not _is_missing_remote_path(exc):
+            raise
     try:
         entries = volume.listdir(remote_dir, recursive=True)
-    except FileNotFoundError:
+    except Exception as exc:
+        if not _is_missing_remote_path(exc):
+            raise
         entries = []
     return [getattr(entry, "path", str(entry)) for entry in _entries_within(entries, remote_dir)]
 
@@ -1861,6 +1881,7 @@ def doctor(
         "image": image_n,
         "image_present": False,
         "image_id": None,
+        "worker_present": None,
         "volume": volume_n,
         "volume_present": False,
         "manifest": {"path": MANIFEST_CONTAINER_PATH, "present": False, "valid": False},
@@ -1987,6 +2008,16 @@ def doctor(
                         f"the image {image_n!r} contains baked weights ({found}); rebuild it with "
                         "`python pipeline/modal_hi3d.py build-image`"
                     )
+                worker = parsed.get("workerExists")
+                if isinstance(worker, bool):
+                    report["worker_present"] = worker
+                else:
+                    errors.append("the doctor Sandbox did not report workerExists as a boolean")
+                if worker is False:
+                    errors.append(
+                        f"the image {image_n!r} has no /app/modal_job.py worker; rebuild it with "
+                        "`python pipeline/modal_hi3d.py build-image`"
+                    )
                 verify_code = parsed.get("verifyExitCode")
                 verify_output = redact(str(parsed.get("verifyOutput") or "")[-4000:])
                 bake_script_exists = bool(parsed.get("bakeScriptExists"))
@@ -2038,6 +2069,7 @@ def doctor(
         and report["manifest"]["present"]
         and host_groups_ok
         and report["verify"]["ok"]
+        and report["worker_present"] is True
         and report["baked_in_image"] is False
         and not errors
     )
