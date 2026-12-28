@@ -15,7 +15,12 @@ const state = {
   model: null,
   hunyuanReady: false,
   hi3dReady: false,
-  hi3dOnDemand: false,
+  hi3dBackend: "vast",
+  hi3dModal: null,
+  modalSettings: null,
+  configError: false,
+  settingsError: false,
+  hunyuanNote: "",
   fluxReady: false,
   flux: null,
   chatOpen: false,
@@ -327,7 +332,7 @@ function setProgress(job) {
   $("job-stage").textContent = job.stage || "Working";
   $("job-pct").textContent = `${Math.round(job.progress || 0)}%`;
   $("job-bar").style.width = `${job.progress || 0}%`;
-  $("job-time").textContent = job.status === "done" ? formatDuration(job.durationMs) : job.status === "running" ? (String(job.engine || "").startsWith("Hunyuan") ? "Kaggle GPU · one job at a time" : "Local CPU · one job at a time") : "";
+  $("job-time").textContent = jobTimeLabel(job);
   $("cancel").hidden = job.status !== "running" && job.status !== "queued";
   $("resume").hidden = !job.resumable || job.status === "running" || job.status === "queued";
   $("job-error").hidden = !job.error;
@@ -340,6 +345,15 @@ function formatDuration(ms) {
   if (!ms) return "";
   const s = Math.round(ms / 1000);
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+function jobTimeLabel(job) {
+  if (job.status === "done") return formatDuration(job.durationMs);
+  if (job.status !== "running") return "";
+  const engine = String(job.engine || "");
+  if (engine.startsWith("Hunyuan")) return "Kaggle GPU · one job at a time";
+  if (engine.startsWith("Hi3D")) return `${hi3dProviderName()} · one job at a time`;
+  return "Local CPU · one job at a time";
 }
 
 function statsFor(job) {
@@ -470,7 +484,7 @@ function renderHistory() {
       const job = state.jobs.find((j) => j.id === btn.dataset.remove);
       if (!job) return;
       const label = job.name || "this model";
-      if (!confirm(`Remove "${label}"?\n\nThis deletes its saved files and its Kaggle kernel. This cannot be undone.`)) return;
+      if (!confirm(`Remove "${label}"?\n\nThis deletes its saved files and any remote GPU job. This cannot be undone.`)) return;
       btn.disabled = true;
       try {
         const res = await fetch(`${BASE}api/jobs/${job.id}`, { method: "DELETE" });
@@ -640,6 +654,9 @@ function showReview(job, scroll = false) {
   else if (state.hunyuanReady) $("engine").value = jobEngine === "hunyuan" ? "hunyuan" : "triposr";
   updatePathUI();
   const isHi3d = jobEngine === "hi3d";
+  const providerBackend = hi3dBackendName();
+  const modalHi3d = !state.configError && providerBackend === "modal";
+  const vastHi3d = !state.configError && providerBackend === "vast";
   $("review").hidden = false;
   $("stage-empty").hidden = true;
   $("loading").hidden = true;
@@ -648,7 +665,7 @@ function showReview(job, scroll = false) {
   $("review-sub").textContent = multi
     ? "Check every angle and the prompt. Regenerate anything that drifted, then confirm to send the reviewed views to Hunyuan multiview."
     : isHi3d
-      ? "Confirm to send the reviewed photo to Hi3D on Kaggle for high-resolution geometry refinement."
+      ? `Confirm to send the reviewed photo to ${hi3dProviderLabel()} for high-resolution geometry refinement.`
       : "Check the photo and settings. Confirm to send the single image straight to the engine — no FLUX pass.";
   const textureControl = $("review-texture")?.closest(".review-inline");
   if (textureControl) textureControl.hidden = isHi3d;
@@ -709,17 +726,30 @@ function showReview(job, scroll = false) {
     $("review-hi3d-upaxis").value = job.options?.hi3dUpAxis === "y" ? "y" : "z";
     $("review-hi3d-prepare").value = job.options?.hi3dPrepare === false ? "off" : "on";
   }
+  if ($("review-hi3d-gpu")) $("review-hi3d-gpu").hidden = !vastHi3d;
+  if ($("review-hi3d-gpu-label")) $("review-hi3d-gpu-label").hidden = !vastHi3d;
+  if ($("review-hi3d-h200-note")) {
+    $("review-hi3d-h200-note").hidden = !isHi3d || !modalHi3d;
+    $("review-hi3d-h200-note").textContent = hi3dH200Note();
+  }
   $("review-switch").textContent = multi ? "Use single image instead" : "Use three FLUX views";
   $("review-prompt").value = String(job.options?.stylePrompt || "");
   $("review-strength").value = String(strength);
   $("review-strength-out").textContent = strengthLabel(strength);
   setRangeFill($("review-strength"));
-  $("review-confirm").innerHTML = `<span>${multi ? "Confirm &amp; run multiview" : `Confirm &amp; send to ${escapeHtml(job.engine || "engine")}`}</span>`;
+  const confirmTarget = isHi3d ? hi3dProviderLabel() : job.engine || "engine";
+  $("review-confirm").innerHTML = `<span>${multi ? "Confirm &amp; run multiview" : `Confirm &amp; send to ${escapeHtml(confirmTarget)}`}</span>`;
   $("review-confirm").disabled = false;
   $("review-hint").textContent = multi
     ? "The prompt and change strength only affect the FLUX views. Geometry only skips Hunyuan's paint stage; textured bakes PBR on the second GPU."
     : isHi3d
-      ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. The Kaggle workspace generates its coarse mesh internally."
+      ? state.configError
+        ? "Hi3D is selected, but the server configuration could not be loaded. Check the Modal H200 section and reload before confirming."
+        : modalHi3d
+          ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. One Modal H200 runs only after you confirm and stops when the job finishes or is cancelled."
+          : vastHi3d
+            ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. The Vast GPU worker generates its coarse mesh internally."
+            : "Hi3D refines geometry from the reviewed image: geometry only, no texture. The configured Hi3D API generates its coarse mesh internally."
       : "No FLUX: the reviewed photo is exactly what the engine receives. Geometry only skips Hunyuan's paint stage; textured bakes PBR on the second GPU.";
   if (state.reviewKey !== job.id) {
     state.reviewKey = job.id;
@@ -1109,6 +1139,11 @@ function bind() {
     const button = event.target.closest("[data-chip]");
     if (button) sendChat(button.dataset.chip);
   });
+  $("modal-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveModalSettings();
+  });
+  $("modal-clear").addEventListener("click", () => saveModalSettings({ modalTokenId: null, modalTokenSecret: null }));
   $("vast-form").addEventListener("submit", (event) => {
     event.preventDefault();
     saveVastSettings();
@@ -1208,29 +1243,76 @@ function bind() {
   updateEngineUI();
 }
 
+function hi3dBackendName() {
+  return state.hi3dBackend === "modal" || state.hi3dBackend === "static" ? state.hi3dBackend : "vast";
+}
+
+function hi3dProviderName() {
+  if (state.configError) return "unavailable";
+  const backend = hi3dBackendName();
+  return backend === "modal" ? "Modal H200" : backend === "static" ? "Hi3D API" : "Vast GPU";
+}
+
+function hi3dProviderLabel() {
+  return `Hi3D v1.0 · ${hi3dProviderName()}`;
+}
+
+function hi3dH200Note() {
+  const raw = Number(state.hi3dModal?.timeoutSeconds);
+  const minutes = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.round(raw / 60)) : 30;
+  return `Runs on one Modal H200 per job (${minutes}-minute Sandbox timeout). The worker stops when the job finishes or is cancelled, and inputs are deleted after the result is copied back.`;
+}
+
 function updateEngineUI() {
   const pathMulti = currentPath() === "multiview";
   const hunyuan = pathMulti || $("engine").value === "hunyuan";
   const isHi3d = !pathMulti && $("engine").value === "hi3d";
+  const backend = hi3dBackendName();
+  const unknown = state.configError;
+  const modal = !unknown && backend === "modal";
+  const vast = !unknown && backend === "vast";
   const pill = $("engine-pill");
-  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? "Hi3D · Kaggle API" : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
+  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName()}` : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
   for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
   }
-  if ($("hi3d-gpu-field")) $("hi3d-gpu-field").hidden = !isHi3d || !state.hi3dOnDemand;
+  if ($("hi3d-gpu-field")) $("hi3d-gpu-field").hidden = !isHi3d || !vast;
+  if ($("hi3d-h200-note")) {
+    $("hi3d-h200-note").hidden = !isHi3d || !modal;
+    $("hi3d-h200-note").textContent = hi3dH200Note();
+  }
   $("texture-note").textContent = isHi3d
     ? "Hi3D v1.0 outputs geometry only — no texture pass is run."
     : hunyuan
       ? "Geometry only skips Hunyuan's paint stage — faster, and returns an untextured mesh."
       : "TripoSR always outputs geometry; High mode bakes view colours when texture is on.";
+  if (unknown) {
+    $("engine-note").textContent = "Engine configuration unavailable.";
+  } else if (isHi3d) {
+    $("engine-note").textContent = modal
+      ? "Hi3D v1.0 · Modal H200. Tokens and the backend are managed in the Modal H200 section. Geometry only."
+      : backend === "static"
+        ? "Hi3D v1.0 · configured Hi3D API. Geometry only."
+        : "Hi3D v1.0 · Vast GPU. Pick GB10 or RTX 5090D below; billing is per second. Geometry only.";
+  } else if (hunyuan) {
+    $("engine-note").textContent = state.hunyuanNote || "Hunyuan3D 2.1 runs on Kaggle GPU.";
+  } else {
+    $("engine-note").textContent = "Local CPU reconstruction, about 3 minutes.";
+  }
   if (pathMulti) {
     $("estimate").textContent =
       "FLUX views first, then Hunyuan3D multiview on Kaggle: roughly 15–30 min plus 1–3 min for the views. Nothing runs until you confirm the review.";
   } else if (isHi3d) {
     const choice = detailMap[Number($("detail").value)];
+    const where = unknown ? "the selected backend" : modal ? "Modal H200" : backend === "static" ? "the configured Hi3D API" : "Vast GPU";
+    const finish = modal
+      ? "One H200 runs only after you confirm and stops when the job ends."
+      : unknown
+        ? "The provider configuration could not be loaded."
+        : "Expect several minutes on a GPU.";
     $("estimate").textContent =
-      `Hi3D v1.0 on Kaggle refines high-resolution geometry from the reviewed photo (${choice.quality} → resolution ${choice.quality === "draft" ? 512 : choice.quality === "balanced" ? 1024 : 1536}). Expect several minutes on a GPU; geometry only. Nothing runs until you confirm the review.`;
+      `Hi3D v1.0 on ${where} refines high-resolution geometry from the reviewed photo (${choice.quality} → resolution ${choice.quality === "draft" ? 512 : choice.quality === "balanced" ? 1024 : 1536}). ${finish} Geometry only. Nothing runs until you confirm the review.`;
   } else if (hunyuan) {
     $("estimate").textContent =
       "Single image to Hunyuan3D 2.1 on Kaggle: roughly 15–30 min, textured PBR output. The licence excludes the UK, EU and South Korea. Nothing runs until you confirm the review.";
@@ -1315,6 +1397,101 @@ function renderVastSettings(data) {  const key = data.vastApiKey || {};
   $("vast-status").textContent = onDemand ? "on-demand ready" : key.set ? "image needed" : "key needed";
   renderBflSettings(data);
   renderCloudflareSettings(data);
+  renderModalSettings(data);
+}
+
+function updateModalStatus() {
+  const el = $("modal-status");
+  if (!el) return;
+  el.classList.toggle("err", state.configError || state.settingsError);
+  if (state.configError) {
+    el.textContent = "config unavailable";
+    return;
+  }
+  if (state.settingsError) {
+    el.textContent = "settings unavailable";
+    return;
+  }
+  const backend = hi3dBackendName();
+  const modal = state.modalSettings || {};
+  const idSet = Boolean(modal.tokenId?.set);
+  const secretSet = Boolean(modal.tokenSecret?.set);
+  const configured = Boolean(state.hi3dModal?.configured);
+  if (backend === "modal") {
+    if (configured) el.textContent = "ready · H200";
+    else if (idSet !== secretSet) el.textContent = "tokens incomplete";
+    else el.textContent = "tokens needed";
+    return;
+  }
+  const active = backend === "static" ? "Hi3D API active" : "Vast GPU active";
+  el.textContent = configured ? `${active} · Modal tokens saved` : active;
+}
+
+function renderModalSettings(data) {
+  const backend = data.hi3dBackend || {};
+  const modal = data.modal || {};
+  state.modalSettings = modal;
+  const select = $("modal-backend");
+  if (select) select.value = backend.value || "";
+  const id = modal.tokenId || {};
+  const secret = modal.tokenSecret || {};
+  $("modal-token-id").value = "";
+  $("modal-token-secret").value = "";
+  $("modal-token-id").placeholder = id.set
+    ? `Saved ${id.hint || "••••"} — paste a new ID to replace`
+    : "Paste a Modal token ID";
+  $("modal-token-secret").placeholder = secret.set
+    ? `Saved ${secret.hint || "••••"} — paste a new secret to replace`
+    : "Paste a Modal token secret";
+  const saved = [];
+  if (id.set) saved.push(`token ID ${id.hint || "••••"} (${id.source === "env" ? "from modefy.env" : "saved in settings"})`);
+  if (secret.set) saved.push(`secret ${secret.hint || "••••"} (${secret.source === "env" ? "from modefy.env" : "saved in settings"})`);
+  $("modal-token-note").textContent = saved.length
+    ? `${saved.join(" · ")}. Stored on this host; tokens are never returned unmasked or written to logs.`
+    : "Create a token at modal.com → Settings → API tokens. Stored on this host in the data folder, never in git or logs.";
+  $("modal-clear").hidden = id.source !== "settings" && secret.source !== "settings";
+  updateModalStatus();
+}
+
+function modalMessage(text, kind) {
+  const el = $("modal-msg");
+  el.textContent = text || "";
+  el.classList.toggle("ok", kind === "ok");
+  el.classList.toggle("err", kind === "err");
+}
+
+async function saveModalSettings(override) {
+  let body = override;
+  if (!body) {
+    body = { hi3dBackend: $("modal-backend").value };
+    const typedId = $("modal-token-id").value.trim();
+    const typedSecret = $("modal-token-secret").value.trim();
+    if (typedId) body.modalTokenId = typedId;
+    if (typedSecret) body.modalTokenSecret = typedSecret;
+  }
+  modalMessage("Saving…");
+  try {
+    const res = await fetch(`${BASE}api/settings`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Could not save.");
+    renderVastSettings(data);
+    await loadConfig();
+    if (state.configError) {
+      modalMessage("Saved, but the Hi3D configuration could not be reloaded.", "err");
+    } else if (override) {
+      const idSet = Boolean(state.modalSettings?.tokenId?.set);
+      const secretSet = Boolean(state.modalSettings?.tokenSecret?.set);
+      modalMessage(idSet || secretSet ? "Cleared saved tokens; modefy.env values apply." : "Tokens cleared.", "ok");
+    } else {
+      modalMessage("Saved.", "ok");
+    }
+  } catch (err) {
+    modalMessage(err.message || "Could not save.", "err");
+  }
 }
 
 function renderBflSettings(data) {
@@ -1415,9 +1592,13 @@ async function loadVastSettings() {
   try {
     const res = await fetch(`${BASE}api/settings`, { cache: "no-store" });
     if (!res.ok) throw new Error();
+    state.settingsError = false;
     renderVastSettings(await res.json());
   } catch {
+    state.settingsError = true;
     $("vast-status").textContent = "unavailable";
+    updateModalStatus();
+    modalMessage("Could not load the Modal settings.", "err");
   }
 }
 
@@ -1465,7 +1646,10 @@ async function loadGpuOptions() {
 async function loadConfig() {
   try {
     const res = await fetch(`${BASE}api/config`, { cache: "no-store" });
+    if (!res.ok) throw new Error("config " + res.status);
     const data = await res.json();
+    const hadConfigError = state.configError;
+    state.configError = false;
     const ready = Boolean(data.flux?.configured);
     state.fluxReady = ready;
     state.flux = data.flux || null;
@@ -1485,11 +1669,12 @@ async function loadConfig() {
     if (!state.hunyuanReady && $("engine").value === "hunyuan") $("engine").value = "triposr";
     const hi = data.hi3d || {};
     state.hi3dReady = Boolean(hi.configured);
-    state.hi3dOnDemand = Boolean(hi.vast?.configured);
+    state.hi3dBackend = hi.backend === "modal" || hi.backend === "static" ? hi.backend : "vast";
+    state.hi3dModal = hi.modal || null;
     const hi3dOption = document.querySelector('#engine option[value="hi3d"]');
     if (hi3dOption) {
       hi3dOption.disabled = !state.hi3dReady;
-      hi3dOption.textContent = state.hi3dReady ? "Hi3D v1.0 · Kaggle API" : "Hi3D v1.0 · not configured";
+      hi3dOption.textContent = state.hi3dReady ? hi3dProviderLabel() : `${hi3dProviderLabel()} · not configured`;
     }
     if (!state.hi3dReady && $("engine").value === "hi3d") $("engine").value = "triposr";
     const comfyServer = (data.comfy?.servers || []).find((s) => s.id === "vast");
@@ -1512,13 +1697,19 @@ async function loadConfig() {
         if (direct) direct.checked = true;
       }
     }
-    $("engine-note").textContent = state.hunyuanReady
+    state.hunyuanNote = state.hunyuanReady
       ? `Runs on Kaggle T4 GPUs${hy.weightsDataset ? " with the cached weights dataset" : hy.weightsLocal ? " — local weights cached, but the Kaggle dataset is not attached" : " — weights download once per job"}. ${hy.licenseNote || ""}`
       : "Add KAGGLE_API_TOKEN and KAGGLE_USERNAME in /etc/modefy/modefy.env to enable the Kaggle GPU engine.";
     updatePathUI();
+    updateModalStatus();
+    if (hadConfigError && $("modal-msg").textContent.startsWith("Could not load the Hi3D configuration")) modalMessage("");
+    if (state.job?.status === "review") showReview(state.job);
   } catch {
+    state.configError = true;
     $("flux-status").textContent = "FLUX: unavailable";
     $("engine-note").textContent = "Engine configuration unavailable.";
+    updateModalStatus();
+    modalMessage("Could not load the Hi3D configuration. Check the server and try again.", "err");
   }
 }
 

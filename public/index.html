@@ -81,7 +81,7 @@
             <select id="engine">
               <option value="triposr" selected>TripoSR · local CPU</option>
               <option value="hunyuan" disabled>Hunyuan3D 2.1 · Kaggle GPU</option>
-              <option value="hi3d" disabled>Hi3D v1.0 · Kaggle API</option>
+              <option value="hi3d" disabled>Hi3D v1.0 · not configured</option>
             </select>
             <p class="tip" id="engine-note">Local CPU reconstruction, about 3 minutes.</p>
           </div>
@@ -149,6 +149,7 @@
             </div>
             <p class="tip">The GPU this job rents on Vast. Prices are the cheapest usable offers (live when the API answers); billing is per second. Switching cards replaces the current GPU instance. Vast lists the 5090D as RTX 5090; the sm_120 image supports both.</p>
           </div>
+          <p class="tip" id="hi3d-h200-note" hidden></p>
           <div class="field" id="hi3d-seed-field" hidden>
             <label for="hi3d-seed">Seed</label>
             <div class="field-row">
@@ -208,6 +209,36 @@
             </div>
           </div>
           <p class="tip" id="estimate">Estimate: about 3 min on this CPU. Exports are watertight, millimetre-scaled and sit flat on the bed.</p>
+        </section>
+
+        <section class="section settings-section">
+          <div class="section-head"><h2>Modal H200</h2><span class="hint" id="modal-status">checking…</span></div>
+          <form id="modal-form" autocomplete="off">
+            <div class="field">
+              <label for="modal-backend">Hi3D GPU backend</label>
+              <select id="modal-backend">
+                <option value="">Auto · static if API URL is set, else Vast</option>
+                <option value="vast">Vast.ai GPU (GB10 / RTX 5090D)</option>
+                <option value="modal">Modal H200</option>
+                <option value="static">Configured Hi3D API</option>
+              </select>
+              <p class="tip">An explicit choice wins. Saving Modal tokens does not switch an existing Vast or static backend by itself.</p>
+            </div>
+            <div class="field">
+              <label for="modal-token-id">Modal token ID</label>
+              <input id="modal-token-id" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste a Modal token ID" />
+            </div>
+            <div class="field">
+              <label for="modal-token-secret">Modal token secret</label>
+              <input id="modal-token-secret" type="password" autocomplete="new-password" spellcheck="false" placeholder="Paste a Modal token secret" />
+            </div>
+            <p class="tip" id="modal-token-note">Create a token at modal.com → Settings → API tokens. Stored on this host in the data folder, never returned unmasked or written to logs.</p>
+            <div class="settings-actions">
+              <button class="ghost" type="submit" id="modal-save">Save</button>
+              <button class="link" type="button" id="modal-clear" hidden>Clear tokens</button>
+              <span class="hint" id="modal-msg"></span>
+            </div>
+          </form>
         </section>
 
         <section class="section settings-section">
@@ -365,12 +396,13 @@
               <div class="review-field" id="review-hi3d-field" hidden>
                 <div class="field-row"><label for="review-hi3d-steps">Refinement steps</label><output id="review-hi3d-steps-out">25</output></div>
                 <input id="review-hi3d-steps" type="range" min="10" max="50" step="5" value="25" />
-                <label class="review-inline" for="review-hi3d-gpu">GPU
+                <label class="review-inline" for="review-hi3d-gpu" id="review-hi3d-gpu-label">GPU
                   <select id="review-hi3d-gpu">
                     <option value="gb10">GB10</option>
                     <option value="5090d">RTX 5090D</option>
                   </select>
                 </label>
+                <p class="tip" id="review-hi3d-h200-note" hidden></p>
                 <label class="review-inline" for="review-hi3d-scheduler">Sampler
                   <select id="review-hi3d-scheduler">
                     <option value="heun">Heun · best quality</option>
@@ -452,6 +484,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v45.js"></script>
+  <script defer src="./dist/app.v46.js"></script>
 </body>
 </html>
