@@ -42,6 +42,7 @@ const SETTING_KEYS = [
   "BFL_API_KEY",
   "MODAL_TOKEN_ID",
   "MODAL_TOKEN_SECRET",
+  "MODAL_GPU",
 ] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 type SettingSource = "settings" | "env" | null;
@@ -58,6 +59,7 @@ const bootEnv: Record<SettingKey, string | undefined> = {
   BFL_API_KEY: process.env.BFL_API_KEY,
   MODAL_TOKEN_ID: process.env.MODAL_TOKEN_ID,
   MODAL_TOKEN_SECRET: process.env.MODAL_TOKEN_SECRET,
+  MODAL_GPU: process.env.MODAL_GPU,
 };
 const settingSource: Record<SettingKey, SettingSource> = {
   VAST_API_KEY: null,
@@ -71,6 +73,7 @@ const settingSource: Record<SettingKey, SettingSource> = {
   BFL_API_KEY: null,
   MODAL_TOKEN_ID: null,
   MODAL_TOKEN_SECRET: null,
+  MODAL_GPU: null,
 };
 
 function readSettings(): Partial<Record<SettingKey, string>> {
@@ -158,9 +161,15 @@ const MODAL_DEFAULT_APP = "modefy-hi3d";
 const MODAL_DEFAULT_IMAGE = "modefy-hi3d-runtime";
 const MODAL_DEFAULT_VOLUME = "modefy-hi3d-data";
 const MODAL_DEFAULT_TIMEOUT_SECONDS = 1800;
+const MODAL_DEFAULT_GPU = "H200";
+const MODAL_DEFAULT_B300_IMAGE = "ghcr.io/defyracks-hue/modefy-hi3d:b300";
 
 function modalName(raw: string | undefined, fallback: string) {
   return (raw || "").trim() || fallback;
+}
+
+function modalGpu(raw: string | undefined = process.env.MODAL_GPU): "H200" | "B300" {
+  return (raw || "").trim().toUpperCase() === "B300" ? "B300" : "H200";
 }
 
 function modalSandboxTimeout() {
@@ -379,10 +388,16 @@ function jobIsHi3d(job: Job | null): boolean {
 // Resolve and freeze the backend a Hi3D render is about to launch with. It is
 // written to the job before run_job.py spawns, so a later settings change cannot
 // reclassify the job while its Modal helper is still starting.
+function hi3dBackendForJob(job: Job | null | undefined): Hi3dGpuBackend {
+  const override = String(job?.options?.hi3dBackend || "").toLowerCase();
+  if (override === "static" || override === "vast" || override === "modal") return override;
+  return hi3dGpuBackend();
+}
+
 function resolveHi3dLaunchBackend(job: Job, phase: string): Hi3dGpuBackend | undefined {
   if (phase !== "render" || !jobIsHi3d(job)) return undefined;
   try {
-    return hi3dGpuBackend();
+    return hi3dBackendForJob(job);
   } catch {
     return undefined;
   }
@@ -442,6 +457,7 @@ function settingsView() {
     modal: {
       tokenId: secretSetting("MODAL_TOKEN_ID"),
       tokenSecret: secretSetting("MODAL_TOKEN_SECRET"),
+      gpu: modalGpu(),
     },
   };
 }
@@ -1287,13 +1303,14 @@ async function runJob(job: Job, resume = false) {
   const stdinData = JSON.stringify(jobMetadata);
 
   const baseUrl = `http://127.0.0.1:${PORT}${BASE}`;
-  const spawnEnv = {
+  const spawnEnv: Record<string, string | undefined> = {
     ...process.env,
     PYTHONUNBUFFERED: "1",
     OMP_NUM_THREADS: "4",
     MODEFY_API_URL: baseUrl,
     MODEFY_JOB_ID: job.id,
   };
+  if (job.hi3dBackend) spawnEnv.HI3D_GPU_BACKEND = job.hi3dBackend;
 
   const started = Date.now();
   let proc: ReturnType<typeof Bun.spawn>;
@@ -1455,7 +1472,15 @@ function drain(): Promise<void> {
 
 async function pump() {
   if (!queue.length) return;
-  const limit = await maxParallel();
+  const activeJobs = [...active.keys()].map((id) => readJob(id));
+  const queuedJobs = queue.map((id) => readJob(id));
+  let modalPending = false;
+  try {
+    modalPending = [...activeJobs, ...queuedJobs].some((job) => jobIsHi3d(job) && hi3dBackendForJob(job) === "modal");
+  } catch {
+    modalPending = false;
+  }
+  const limit = modalPending ? modalMaxParallel() : await maxParallel();
   while (active.size < limit && queue.length) {
     const id = queue.shift() as string;
     const job = readJob(id);
@@ -1492,8 +1517,11 @@ function parseOptions(form: FormData) {
     detail: num(form.get("detail"), 0.6, 0.2, 2),
     engine: (() => {
       const v = String(form.get("engine") || "triposr");
-      return v === "hunyuan" ? "hunyuan" : v === "hi3d" ? "hi3d" : "triposr";
+      return v === "hunyuan" ? "hunyuan" : v === "hi3d" || v === "hi3d-modal" ? "hi3d" : "triposr";
     })(),
+    // Per-job override: the "Hi3D v1.0 · Modal H200" engine option routes this
+    // job through Modal even when the default backend is Vast or static.
+    hi3dBackend: String(form.get("engine") || "") === "hi3d-modal" ? "modal" : null,
     // Hi3D-only tuning. Kept on every job so the review panel can adjust them;
     // the run_job.py Hi3D branch is the only reader.
     hi3dSteps: num(form.get("hi3dSteps"), 25, 1, 80),
@@ -1580,8 +1608,8 @@ function jobProviderLabel(job: Job) {
   const path = String(job.options.path || "direct");
   if (engine === "hunyuan" || job.options.portrait || path === "multiview") return "Kaggle";
   if (engine === "hi3d") {
-    const backend = hi3dGpuBackend();
-    if (backend === "modal") return "Modal H200";
+    const backend = hi3dBackendForJob(job);
+    if (backend === "modal") return `Modal ${modalGpu()}`;
     if (backend === "static") return "the configured Hi3D API";
     return "Vast GPU";
   }
@@ -1802,7 +1830,7 @@ async function handleFetch(req: Request): Promise<Response> {
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=46`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=48`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -1987,7 +2015,8 @@ async function handleFetch(req: Request): Promise<Response> {
               configured: modalConfigured,
               tokenId: secretSetting("MODAL_TOKEN_ID"),
               tokenSecret: secretSetting("MODAL_TOKEN_SECRET"),
-              gpu: "H200",
+              gpu: modalGpu(),
+              b300Image: modalName(process.env.MODAL_B300_IMAGE, MODAL_DEFAULT_B300_IMAGE),
               app: modalName(process.env.MODAL_APP_NAME, MODAL_DEFAULT_APP),
               image: modalName(process.env.MODAL_IMAGE_NAME, MODAL_DEFAULT_IMAGE),
               volume: modalName(process.env.MODAL_VOLUME_NAME, MODAL_DEFAULT_VOLUME),
@@ -2100,6 +2129,17 @@ async function handleFetch(req: Request): Promise<Response> {
             else if (!/^[\x21-\x7e]{8,256}$/.test(modalTokenSecret)) {
               throw new Error("A Modal token secret must be 8-256 visible characters with no spaces.");
             } else patch.MODAL_TOKEN_SECRET = modalTokenSecret;
+          }
+          const modalGpuRaw = readText("modalGpu");
+          if (modalGpuRaw !== undefined) {
+            if (!modalGpuRaw) patch.MODAL_GPU = null;
+            else {
+              const normalizedGpu = modalGpuRaw.toUpperCase();
+              if (normalizedGpu !== "H200" && normalizedGpu !== "B300") {
+                throw new Error("Modal GPU must be H200 or B300.");
+              }
+              patch.MODAL_GPU = normalizedGpu;
+            }
           }
           const backend = readText("hi3dBackend");
           if (backend !== undefined) {

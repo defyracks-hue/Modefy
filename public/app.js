@@ -352,7 +352,7 @@ function jobTimeLabel(job) {
   if (job.status !== "running") return "";
   const engine = String(job.engine || "");
   if (engine.startsWith("Hunyuan")) return "Kaggle GPU · one job at a time";
-  if (engine.startsWith("Hi3D")) return `${hi3dProviderName()} · one job at a time`;
+  if (engine.startsWith("Hi3D")) return `${hi3dProviderName(hi3dJobBackend(job))} · one job at a time`;
   return "Local CPU · one job at a time";
 }
 
@@ -567,7 +567,7 @@ async function generate() {
   fd.append("comfy", $("comfy").value);
   fd.append("path", path);
   fd.append("engine", path === "multiview" ? "hunyuan" : $("engine").value);
-  if (path !== "multiview" && $("engine").value === "hi3d") {
+  if (path !== "multiview" && engineIsHi3d($("engine").value)) {
     fd.append("hi3dSteps", $("hi3d-steps").value);
     fd.append("hi3dScheduler", $("hi3d-scheduler").value);
     fd.append("hi3dUpAxis", $("hi3d-upaxis").value);
@@ -650,11 +650,13 @@ function showReview(job, scroll = false) {
   $("height-out").textContent = `${height} mm`;
   setRangeFill($("height"));
   const jobEngine = String(job.options?.engine || "triposr");
-  if (jobEngine === "hi3d" && state.hi3dReady) $("engine").value = "hi3d";
-  else if (state.hunyuanReady) $("engine").value = jobEngine === "hunyuan" ? "hunyuan" : "triposr";
+  const jobBackend = hi3dJobBackend(job);
+  if (jobEngine === "hi3d" && state.hi3dReady) {
+    $("engine").value = jobBackend === "modal" && hi3dBackendName() !== "modal" && state.hi3dModal?.configured ? "hi3d-modal" : "hi3d";
+  } else if (state.hunyuanReady) $("engine").value = jobEngine === "hunyuan" ? "hunyuan" : "triposr";
   updatePathUI();
   const isHi3d = jobEngine === "hi3d";
-  const providerBackend = hi3dBackendName();
+  const providerBackend = jobBackend;
   const modalHi3d = !state.configError && providerBackend === "modal";
   const vastHi3d = !state.configError && providerBackend === "vast";
   $("review").hidden = false;
@@ -665,7 +667,7 @@ function showReview(job, scroll = false) {
   $("review-sub").textContent = multi
     ? "Check every angle and the prompt. Regenerate anything that drifted, then confirm to send the reviewed views to Hunyuan multiview."
     : isHi3d
-      ? `Confirm to send the reviewed photo to ${hi3dProviderLabel()} for high-resolution geometry refinement.`
+      ? `Confirm to send the reviewed photo to ${hi3dProviderLabel(jobBackend)} for high-resolution geometry refinement.`
       : "Check the photo and settings. Confirm to send the single image straight to the engine — no FLUX pass.";
   const textureControl = $("review-texture")?.closest(".review-inline");
   if (textureControl) textureControl.hidden = isHi3d;
@@ -737,7 +739,7 @@ function showReview(job, scroll = false) {
   $("review-strength").value = String(strength);
   $("review-strength-out").textContent = strengthLabel(strength);
   setRangeFill($("review-strength"));
-  const confirmTarget = isHi3d ? hi3dProviderLabel() : job.engine || "engine";
+  const confirmTarget = isHi3d ? hi3dProviderLabel(providerBackend) : job.engine || "engine";
   $("review-confirm").innerHTML = `<span>${multi ? "Confirm &amp; run multiview" : `Confirm &amp; send to ${escapeHtml(confirmTarget)}`}</span>`;
   $("review-confirm").disabled = false;
   $("review-hint").textContent = multi
@@ -746,7 +748,7 @@ function showReview(job, scroll = false) {
       ? state.configError
         ? "Hi3D is selected, but the server configuration could not be loaded. Check the Modal H200 section and reload before confirming."
         : modalHi3d
-          ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. One Modal H200 runs only after you confirm and stops when the job finishes or is cancelled."
+          ? `Hi3D refines geometry from the reviewed image: geometry only, no texture. One Modal ${modalGpuName()} runs only after you confirm and stops when the job finishes or is cancelled.`
           : vastHi3d
             ? "Hi3D refines geometry from the reviewed image: geometry only, no texture. The Vast GPU worker generates its coarse mesh internally."
             : "Hi3D refines geometry from the reviewed image: geometry only, no texture. The configured Hi3D API generates its coarse mesh internally."
@@ -1247,32 +1249,46 @@ function hi3dBackendName() {
   return state.hi3dBackend === "modal" || state.hi3dBackend === "static" ? state.hi3dBackend : "vast";
 }
 
-function hi3dProviderName() {
-  if (state.configError) return "unavailable";
-  const backend = hi3dBackendName();
-  return backend === "modal" ? "Modal H200" : backend === "static" ? "Hi3D API" : "Vast GPU";
+function hi3dJobBackend(job) {
+  const o = String(job?.options?.hi3dBackend || "");
+  if (o === "modal" || o === "static" || o === "vast") return o;
+  return hi3dBackendName();
 }
 
-function hi3dProviderLabel() {
-  return `Hi3D v1.0 · ${hi3dProviderName()}`;
+function engineIsHi3d(value) {
+  return value === "hi3d" || value === "hi3d-modal";
+}
+
+function modalGpuName() {
+  return state.hi3dModal?.gpu === "B300" ? "B300" : "H200";
+}
+
+function hi3dProviderName(backend = hi3dBackendName()) {
+  if (state.configError) return "unavailable";
+  return backend === "modal" ? `Modal ${modalGpuName()}` : backend === "static" ? "Hi3D API" : "Vast GPU";
+}
+
+function hi3dProviderLabel(backend = hi3dBackendName()) {
+  return `Hi3D v1.0 · ${hi3dProviderName(backend)}`;
 }
 
 function hi3dH200Note() {
   const raw = Number(state.hi3dModal?.timeoutSeconds);
   const minutes = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.round(raw / 60)) : 30;
-  return `Runs on one Modal H200 per job (${minutes}-minute Sandbox timeout). The worker stops when the job finishes or is cancelled, and inputs are deleted after the result is copied back.`;
+  return `Runs on one Modal ${modalGpuName()} per job (${minutes}-minute Sandbox timeout). The worker stops when the job finishes or is cancelled, and inputs are deleted after the result is copied back.`;
 }
 
 function updateEngineUI() {
   const pathMulti = currentPath() === "multiview";
-  const hunyuan = pathMulti || $("engine").value === "hunyuan";
-  const isHi3d = !pathMulti && $("engine").value === "hi3d";
-  const backend = hi3dBackendName();
+  const engineValue = $("engine").value;
+  const hunyuan = pathMulti || engineValue === "hunyuan";
+  const isHi3d = !pathMulti && engineIsHi3d(engineValue);
+  const backend = engineValue === "hi3d-modal" ? "modal" : hi3dBackendName();
   const unknown = state.configError;
   const modal = !unknown && backend === "modal";
   const vast = !unknown && backend === "vast";
   const pill = $("engine-pill");
-  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName()}` : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
+  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName(backend)}` : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
   for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
@@ -1291,7 +1307,7 @@ function updateEngineUI() {
     $("engine-note").textContent = "Engine configuration unavailable.";
   } else if (isHi3d) {
     $("engine-note").textContent = modal
-      ? "Hi3D v1.0 · Modal H200. Tokens and the backend are managed in the Modal H200 section. Geometry only."
+      ? `Hi3D v1.0 · Modal ${modalGpuName()}. Tokens and the backend are managed in the Modal H200 section. Geometry only.`
       : backend === "static"
         ? "Hi3D v1.0 · configured Hi3D API. Geometry only."
         : "Hi3D v1.0 · Vast GPU. Pick GB10 or RTX 5090D below; billing is per second. Geometry only.";
@@ -1305,9 +1321,9 @@ function updateEngineUI() {
       "FLUX views first, then Hunyuan3D multiview on Kaggle: roughly 15–30 min plus 1–3 min for the views. Nothing runs until you confirm the review.";
   } else if (isHi3d) {
     const choice = detailMap[Number($("detail").value)];
-    const where = unknown ? "the selected backend" : modal ? "Modal H200" : backend === "static" ? "the configured Hi3D API" : "Vast GPU";
+    const where = unknown ? "the selected backend" : modal ? `Modal ${modalGpuName()}` : backend === "static" ? "the configured Hi3D API" : "Vast GPU";
     const finish = modal
-      ? "One H200 runs only after you confirm and stops when the job ends."
+      ? `One ${modalGpuName()} runs only after you confirm and stops when the job ends.`
       : unknown
         ? "The provider configuration could not be loaded."
         : "Expect several minutes on a GPU.";
@@ -1418,7 +1434,7 @@ function updateModalStatus() {
   const secretSet = Boolean(modal.tokenSecret?.set);
   const configured = Boolean(state.hi3dModal?.configured);
   if (backend === "modal") {
-    if (configured) el.textContent = "ready · H200";
+    if (configured) el.textContent = `ready · ${modalGpuName()}`;
     else if (idSet !== secretSet) el.textContent = "tokens incomplete";
     else el.textContent = "tokens needed";
     return;
@@ -1432,7 +1448,10 @@ function renderModalSettings(data) {
   const modal = data.modal || {};
   state.modalSettings = modal;
   const select = $("modal-backend");
-  if (select) select.value = backend.value || "";
+  if (select) {
+    const gpu = modal.gpu === "B300" ? "B300" : "H200";
+    select.value = backend.value === "modal" ? (gpu === "B300" ? "modal-b300" : "modal") : backend.value || "";
+  }
   const id = modal.tokenId || {};
   const secret = modal.tokenSecret || {};
   $("modal-token-id").value = "";
@@ -1463,7 +1482,12 @@ function modalMessage(text, kind) {
 async function saveModalSettings(override) {
   let body = override;
   if (!body) {
-    body = { hi3dBackend: $("modal-backend").value };
+    const selected = $("modal-backend").value;
+    body = selected === "modal-b300"
+      ? { hi3dBackend: "modal", modalGpu: "B300" }
+      : selected === "modal"
+        ? { hi3dBackend: "modal", modalGpu: "H200" }
+        : { hi3dBackend: selected };
     const typedId = $("modal-token-id").value.trim();
     const typedSecret = $("modal-token-secret").value.trim();
     if (typedId) body.modalTokenId = typedId;
@@ -1676,7 +1700,16 @@ async function loadConfig() {
       hi3dOption.disabled = !state.hi3dReady;
       hi3dOption.textContent = state.hi3dReady ? hi3dProviderLabel() : `${hi3dProviderLabel()} · not configured`;
     }
-    if (!state.hi3dReady && $("engine").value === "hi3d") $("engine").value = "triposr";
+    const hi3dModalOption = document.querySelector('#engine option[value="hi3d-modal"]');
+    if (hi3dModalOption) {
+      const modalConfigured = Boolean(state.hi3dModal?.configured);
+      const duplicate = hi3dBackendName() === "modal";
+      hi3dModalOption.hidden = duplicate;
+      hi3dModalOption.disabled = duplicate || !state.hi3dReady || !modalConfigured;
+      hi3dModalOption.textContent = modalConfigured ? `Hi3D v1.0 · Modal ${modalGpuName()}` : `Hi3D v1.0 · Modal ${modalGpuName()} · not configured`;
+      if (hi3dModalOption.disabled && $("engine").value === "hi3d-modal") $("engine").value = state.hi3dReady ? "hi3d" : "triposr";
+    }
+    if (!state.hi3dReady && engineIsHi3d($("engine").value)) $("engine").value = "triposr";
     const comfyServer = (data.comfy?.servers || []).find((s) => s.id === "vast");
     const comfyVastOption = document.querySelector('#comfy option[value="vast"]');
     if (comfyServer && comfyVastOption) {

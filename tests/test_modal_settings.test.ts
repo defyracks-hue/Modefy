@@ -39,6 +39,8 @@ const CLEAN_ENV_KEYS = [
   "MODAL_VOLUME_NAME",
   "MODAL_MAX_CONCURRENT_JOBS",
   "MODAL_SANDBOX_TIMEOUT",
+  "MODAL_GPU",
+  "MODAL_B300_IMAGE",
   "MODAL_PY",
   "MODAL_POLL_SECONDS",
   "MODEFY_MODAL_KEEPALIVE_SECONDS",
@@ -212,6 +214,7 @@ test("GET /api/config keeps legacy Hi3D fields and reports Modal defaults withou
     expect(settings.body.modal).toEqual({
       tokenId: { set: false, hint: null, source: null },
       tokenSecret: { set: false, hint: null, source: null },
+      gpu: "H200",
     });
   } finally {
     await stopServer(srv);
@@ -581,3 +584,91 @@ test("stage and confirm text names the active provider instead of always saying 
   }
   expectNoSecrets(logs.stdout + "\n" + logs.stderr, [MODAL_ID, MODAL_SECRET]);
 }, 30_000);
+
+
+test("the hi3d-modal engine option routes one job through Modal while the default backend stays Vast", async () => {
+  const envOut = join(work, "spawn-env.txt");
+  const envStub = join(work, "env-stub.js");
+  writeFileSync(
+    envStub,
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(envOut)}, String(process.env.HI3D_GPU_BACKEND || ""));\nprocess.exit(1);\n`,
+  );
+  const srv = await startServer({
+    HI3D_GPU_BACKEND: "vast",
+    VAST_API_KEY: "vast-key-12345",
+    HI3D_VAST_IMAGE: "ghcr.io/example/modefy-hi3d:latest",
+    MODAL_TOKEN_ID: MODAL_ID,
+    MODAL_TOKEN_SECRET: MODAL_SECRET,
+    MODEFY_PIPELINE_SCRIPT: envStub,
+  });
+  try {
+    const cfg = await getJson(srv.base + "/api/config");
+    expect(cfg.body.hi3d.backend).toBe("vast");
+
+    const job = await createJob(srv.base, { engine: "hi3d-modal", path: "direct" });
+    expect(job.engine).toBe("Hi3D v1.0");
+    expect(job.options.engine).toBe("hi3d");
+    expect(job.options.hi3dBackend).toBe("modal");
+    const stage = await chat(srv.base, job.id, "status");
+    expect(stage.reply).toContain("Modal H200");
+    expect(stage.reply).not.toContain("Vast GPU");
+    const confirmed = await getJson(srv.base + `/api/jobs/${job.id}/confirm`, { method: "POST" });
+    expect(confirmed.res.status).toBe(200);
+    expect(chatText(confirmed.body.job)).toContain("Modal H200");
+
+    let spawned = "";
+    for (let i = 0; i < 100 && !spawned; i++) {
+      if (existsSync(envOut)) spawned = readFileSync(envOut, "utf8").trim();
+      else await Bun.sleep(50);
+    }
+    expect(spawned).toBe("modal");
+
+    const normal = await createJob(srv.base, { engine: "hi3d", path: "direct" });
+    expect(normal.options.hi3dBackend).toBeNull();
+    const normalStage = await chat(srv.base, normal.id, "status");
+    expect(normalStage.reply).toContain("Vast GPU");
+  } finally {
+    await stopServer(srv);
+  }
+}, 30_000);
+
+test("the Modal GPU setting selects B300 in config, settings and provider labels", async () => {
+  const srv = await startServer({
+    HI3D_GPU_BACKEND: "modal",
+    MODAL_TOKEN_ID: MODAL_ID,
+    MODAL_TOKEN_SECRET: MODAL_SECRET,
+  });
+  try {
+    const before = await getJson(srv.base + "/api/settings");
+    expect(before.body.modal.gpu).toBe("H200");
+    const cfgBefore = await getJson(srv.base + "/api/config");
+    expect(cfgBefore.body.hi3d.modal.gpu).toBe("H200");
+
+    const saved = await putSettings(srv.base, { hi3dBackend: "modal", modalGpu: "B300" });
+    expect(saved.res.status).toBe(200);
+    expect(saved.body.modal.gpu).toBe("B300");
+    const cfg = await getJson(srv.base + "/api/config");
+    expect(cfg.body.hi3d.backend).toBe("modal");
+    expect(cfg.body.hi3d.modal.gpu).toBe("B300");
+    expect(cfg.body.hi3d.modal.b300Image).toBe("ghcr.io/defyracks-hue/modefy-hi3d:b300");
+
+    const job = await createJob(srv.base, { engine: "hi3d", path: "direct" });
+    const stage = await chat(srv.base, job.id, "status");
+    expect(stage.reply).toContain("Modal B300");
+    expect(stage.reply).not.toContain("Modal H200");
+
+    const perJob = await createJob(srv.base, { engine: "hi3d-modal", path: "direct" });
+    const perJobStage = await chat(srv.base, perJob.id, "status");
+    expect(perJobStage.reply).toContain("Modal B300");
+
+    const bad = await putSettings(srv.base, { modalGpu: "H100" });
+    expect(bad.res.status).toBe(400);
+    expect(bad.text).toContain("Modal GPU must be H200 or B300");
+
+    const back = await putSettings(srv.base, { modalGpu: "H200" });
+    expect(back.res.status).toBe(200);
+    expect(back.body.modal.gpu).toBe("H200");
+  } finally {
+    await stopServer(srv);
+  }
+}, 20_000);

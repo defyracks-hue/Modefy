@@ -212,6 +212,11 @@ def make_fake_modal():
             state["image_lookups"].append({"name": name, **kwargs})
             return types.SimpleNamespace(name=name)
 
+        @staticmethod
+        def from_registry(tag, **kwargs):
+            state["image_lookups"].append({"registry": tag, **kwargs})
+            return types.SimpleNamespace(name=tag, registry=tag)
+
     class Volume:
         @staticmethod
         def from_name(name, create_if_missing=False, version=None, **kwargs):
@@ -414,6 +419,18 @@ class ModalRunnerTest(unittest.TestCase):
 
         self.fake.state["on_create"] = on_create
         return seen
+
+    def test_b300_gpu_uses_registry_image_and_b300_sandbox(self):
+        with mock.patch.dict(os.environ, {"MODAL_GPU": "B300"}):
+            self._wire_worker()
+            rc, stdout, _stderr = self._run()
+        self.assertEqual(rc, 0, stdout)
+        kwargs = self.fake.state["create_calls"][0]["kwargs"]
+        self.assertEqual(kwargs["gpu"], "B300")
+        self.assertEqual(
+            self.fake.state["image_lookups"][0],
+            {"registry": "ghcr.io/defyracks-hue/modefy-hi3d:b300"},
+        )
 
     def test_happy_lifecycle_creates_one_h200_sandbox_and_cleans_up(self):
         seen = self._wire_worker()

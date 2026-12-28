@@ -260,6 +260,8 @@ function cleanEnv(): Record<string, string | undefined> {
     "HI3D_GPU_DAEMON_AUTOSTART",
     "MODAL_PY",
     "MODAL_MAX_CONCURRENT_JOBS",
+    "MODAL_GPU",
+    "MODAL_B300_IMAGE",
     "MODEFY_PIPELINE_SCRIPT",
     "MODEFY_STALL_INTERVAL_MS",
     "MODEFY_STALL_CHECK_MS",

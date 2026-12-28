@@ -82,6 +82,7 @@
               <option value="triposr" selected>TripoSR · local CPU</option>
               <option value="hunyuan" disabled>Hunyuan3D 2.1 · Kaggle GPU</option>
               <option value="hi3d" disabled>Hi3D v1.0 · not configured</option>
+              <option value="hi3d-modal" hidden disabled>Hi3D v1.0 · Modal H200</option>
             </select>
             <p class="tip" id="engine-note">Local CPU reconstruction, about 3 minutes.</p>
           </div>
@@ -220,6 +221,7 @@
                 <option value="">Auto · static if API URL is set, else Vast</option>
                 <option value="vast">Vast.ai GPU (GB10 / RTX 5090D)</option>
                 <option value="modal">Modal H200</option>
+                <option value="modal-b300">Modal B300</option>
                 <option value="static">Configured Hi3D API</option>
               </select>
               <p class="tip">An explicit choice wins. Saving Modal tokens does not switch an existing Vast or static backend by itself.</p>
@@ -484,6 +486,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v46.js"></script>
+  <script defer src="./dist/app.v48.js"></script>
 </body>
 </html>

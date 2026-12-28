@@ -41,6 +41,9 @@ DEFAULT_APP_NAME = "modefy-hi3d"
 DEFAULT_IMAGE_NAME = "modefy-hi3d-runtime"
 DEFAULT_VOLUME_NAME = "modefy-hi3d-data"
 DEFAULT_TIMEOUT = 1800
+DEFAULT_GPU = "H200"
+MODAL_GPU_CHOICES = ("H200", "B300")
+DEFAULT_B300_IMAGE = "ghcr.io/defyracks-hue/modefy-hi3d:b300"
 WAIT_GRACE_SECONDS = 120
 VOLUME_MOUNT = "/data"
 JOB_ROOT = "hi3d-jobs"
@@ -146,6 +149,27 @@ def app_name() -> str:
 
 def image_name() -> str:
     return (os.environ.get("MODAL_IMAGE_NAME") or DEFAULT_IMAGE_NAME).strip() or DEFAULT_IMAGE_NAME
+
+
+def modal_gpu() -> str:
+    raw = (os.environ.get("MODAL_GPU") or DEFAULT_GPU).strip().upper()
+    if raw in ("H200", "H200-SXM"):
+        return "H200"
+    if raw == "B300":
+        return "B300"
+    raise ModalJobError(
+        f"MODAL_GPU={raw!r} is not supported; expected one of {', '.join(MODAL_GPU_CHOICES)}"
+    )
+
+
+def b300_image() -> str:
+    return (os.environ.get("MODAL_B300_IMAGE") or DEFAULT_B300_IMAGE).strip() or DEFAULT_B300_IMAGE
+
+
+def runtime_image(modal, gpu: str, override: str | None = None):
+    if gpu == "B300":
+        return modal.Image.from_registry(override or b300_image())
+    return modal.Image.from_name(override or image_name())
 
 
 def volume_name() -> str:
@@ -947,7 +971,8 @@ def run_job(
     job_dir.mkdir(parents=True, exist_ok=True)
 
     app_n = app or app_name()
-    image_n = image or image_name()
+    gpu = modal_gpu()
+    image_n = image or (b300_image() if gpu == "B300" else image_name())
     volume_n = volume or volume_name()
     timeout_s = sandbox_timeout(timeout)
     settings_d = dict(settings or {})
@@ -1355,7 +1380,7 @@ def run_job(
     if not manifest or not manifest.strip():
         return fail_after_modal(
             f"the Modal Volume {volume_n!r} has no weight manifest at {MANIFEST_PATH}; "
-            "seed it with `python pipeline/modal_hi3d.py seed` before creating an H200 Sandbox"
+            f"seed it with `python pipeline/modal_hi3d.py seed` before creating a {gpu} Sandbox"
         )
 
     sb = None
@@ -1411,9 +1436,9 @@ def run_job(
             if cancel_requested():
                 cancel_pending = True
                 raise _Cancelled("cancelled before Sandbox creation")
-            emit_progress(10, "Starting the Modal H200 Sandbox")
+            emit_progress(10, f"Starting the Modal {gpu} Sandbox")
             app_obj = modal.App.lookup(app_n, create_if_missing=True)
-            image_obj = modal.Image.from_name(image_n)
+            image_obj = runtime_image(modal, gpu, image)
             try:
                 sb = modal.Sandbox.create(
                     "python3",
@@ -1431,7 +1456,7 @@ def run_job(
                     app=app_obj,
                     name=sandbox_name,
                     image=image_obj,
-                    gpu="H200",
+                    gpu=gpu,
                     runtime="gvisor",
                     volumes={VOLUME_MOUNT: volume_obj},
                     timeout=timeout_s,
@@ -1459,7 +1484,7 @@ def run_job(
                 cancel_pending = True
                 raise _Cancelled("cancelled after Sandbox creation")
 
-        emit_progress(20, "Waiting for the Modal H200 worker")
+        emit_progress(20, f"Waiting for the Modal {gpu} worker")
         deadline = time.monotonic() + timeout_s + WAIT_GRACE_SECONDS
         interval = poll_seconds()
         while True:
@@ -2001,10 +2026,12 @@ def doctor(
 ) -> tuple[int, dict[str, Any]]:
     """Check the named image, Volume manifest, five weight groups and baked paths."""
     redact = redact or redactor_from_env()
-    image_n = image or image_name()
+    gpu = modal_gpu()
+    image_n = image or (b300_image() if gpu == "B300" else image_name())
     volume_n = volume or volume_name()
     report: dict[str, Any] = {
         "ok": False,
+        "gpu": gpu,
         "image": image_n,
         "image_present": False,
         "image_id": None,
@@ -2028,7 +2055,7 @@ def doctor(
         return 1, report
 
     try:
-        candidate = modal.Image.from_name(image_n)
+        candidate = runtime_image(modal, gpu, image)
         candidate.build()
         report["image_present"] = True
         report["image_id"] = getattr(candidate, "object_id", None)
@@ -2037,10 +2064,12 @@ def doctor(
             errors.append(_auth_error_message(exc, redact))
             return 1, report
         if _is_not_found(exc, modal):
-            errors.append(
-                f"the Modal image {image_n!r} does not exist; build it with "
-                "`python pipeline/modal_hi3d.py build-image`"
+            hint = (
+                "push it to GHCR with the hi3d-image-b300 workflow"
+                if gpu == "B300"
+                else "build it with `python pipeline/modal_hi3d.py build-image`"
             )
+            errors.append(f"the Modal image {image_n!r} does not exist; {hint}")
         else:
             errors.append(redact(f"could not check the Modal image {image_n!r}: {type(exc).__name__}: {exc}"))
 
@@ -2096,7 +2125,7 @@ def doctor(
                 "-c",
                 _doctor_script(),
                 app=app_obj,
-                image=modal.Image.from_name(image_n),
+                image=runtime_image(modal, gpu, image),
                 volumes=volumes,
                 timeout=DOCTOR_TIMEOUT,
                 env=weights_env(),

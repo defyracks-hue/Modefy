@@ -235,6 +235,12 @@ def make_fake_modal():
             return FakeImage(name, state)
 
         @staticmethod
+        def from_registry(tag, **kwargs):
+            state.setdefault("image_registry_calls", []).append({"tag": tag, **kwargs})
+            state["images"].setdefault(tag, "im-registry-1")
+            return FakeImage(tag, state)
+
+        @staticmethod
         def debian_slim(python_version=None, **kwargs):
             state["debian_slim_calls"].append({"python_version": python_version, **kwargs})
             return FakeImage("debian-slim", state, python_version=python_version)
@@ -582,6 +588,36 @@ class ModalImageTest(unittest.TestCase):
         self.assertEqual(self.fake.state["debian_slim_calls"][0]["python_version"], "3.11")
         self.assertEqual(report["seedPython"], "3.11")
         self.assertEqual(self.fake.state["image_name_calls"], [])
+
+    def test_doctor_with_b300_gpu_pulls_registry_image(self):
+        self._seeded_volume()
+        self.fake.state["sandbox_stdout"] = healthy_doctor_payload() + "\n"
+        with mock.patch.dict(os.environ, {"MODAL_GPU": "B300"}):
+            code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["gpu"], "B300")
+        self.assertEqual(report["image"], "ghcr.io/defyracks-hue/modefy-hi3d:b300")
+        self.assertEqual(
+            self.fake.state["image_registry_calls"][0]["tag"],
+            "ghcr.io/defyracks-hue/modefy-hi3d:b300",
+        )
+        sandbox_call = self.fake.state["sandbox_calls"][0]
+        self.assertEqual(
+            sandbox_call["kwargs"]["image"].name,
+            "ghcr.io/defyracks-hue/modefy-hi3d:b300",
+        )
+        self.assertNotIn("gpu", sandbox_call["kwargs"])
+
+    def test_b300_dockerfile_is_no_bake_and_targets_sm_103(self):
+        text = (ROOT / "docker-hi3d" / "Dockerfile.b300").read_text(encoding="utf-8-sig")
+        self.assertIn("FROM python:3.10-slim-bookworm", text)
+        self.assertIn("ARG TORCH_CUDA_ARCH_LIST=10.3", text)
+        self.assertIn("COPY modal_job.py /app/modal_job.py", text)
+        self.assertIn("COPY b300_smoke_test.py /app/b300_smoke_test.py", text)
+        self.assertIn("RUN python3 /app/b300_smoke_test.py", text)
+        self.assertNotIn("RUN python3 /app/bake_weights.py", text)
+        smoke = (ROOT / "docker-hi3d" / "b300_smoke_test.py").read_text(encoding="utf-8")
+        self.assertIn("sm_103", smoke)
 
     def test_doctor_happy_path_reports_five_groups_and_no_baked_weights(self):
         volume = self._seeded_volume()
