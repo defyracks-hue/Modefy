@@ -1,18 +1,21 @@
 # Hi3D Vast.ai GPU API image
 
-Docker image that runs Hi3D refinement on a CUDA GPU and exposes the Modefy Hi3D API contract (`docs/hi3d-api.md`).
+Docker image that runs Hi3D refinement on a CUDA GPU and exposes the Modefy Hi3D API contract (`docs/hi3d-api.md`). The same image also runs as a one-shot Modal H200 worker through `modal_job.py`.
 
 ## What it runs
 
 - Hi3D / SPARC3D refinement from `hi3d-official/Hi3Dv1.0`
 - Hunyuan3D-2 mini turbo coarse stage for image -> coarse mesh -> refined GLB
 - HTTP API on `HI3D_PORT` (default `8080`)
+- One-shot Modal H200 job worker (`modal_job.py`); it runs no HTTP server and needs weights on the Modal Volume
 
 ## Baked models
 
-`bake_weights.py` fetches every model the server loads at build time, so a newly
-rented instance starts working on its first job instead of downloading ~15 GB with
-the GPU idle. Nothing is fetched from Hugging Face at runtime.
+For the Vast.ai image (`BAKE_WEIGHTS=1`, the Dockerfile default), `bake_weights.py`
+fetches every model the server loads at build time, so a newly rented instance starts
+working on its first job instead of downloading ~15 GB with the GPU idle. Nothing is
+fetched from Hugging Face at runtime. The Modal image is built with `BAKE_WEIGHTS=0`
+and reads the same files from the persistent Volume instead; see **Modal H200** below.
 
 | Source | Path in image | Size | Loaded by |
 | --- | --- | --- | --- |
@@ -48,6 +51,90 @@ broken compile made jobs log "coarse done" and never start refinement. Now:
   when the server is started without the entrypoint.
 - `remote_start_hi3d.sh` does the same for Vast ai-dock/supervisor deployments
   (`/workspace/.triton_cache`), which start `server.py` directly.
+- On Modal the persistent Volume holds `/data/hi3d-jobs/triton-cache`; the job
+  environment sets `TRITON_CACHE_DIR` to it and `HI3D_WARM_TRITON=0`, so the cache
+  compiles on first use and survives the Sandbox.
+
+## Modal H200 (one-shot Sandbox)
+
+Modefy's `modal` Hi3D backend builds this Dockerfile without baked weights and runs
+`modal_job.py` as the only command in a one-shot H200 Sandbox. The helper is
+`pipeline/modal_hi3d.py`; run it with `/opt/modefy/.venv-modal/bin/python` (Python
+3.11-3.13, `modal==1.7.1`) and the Modal token variables in the environment.
+
+```bash
+/opt/modefy/.venv-modal/bin/python pipeline/modal_hi3d.py build-image
+/opt/modefy/.venv-modal/bin/python pipeline/modal_hi3d.py seed
+/opt/modefy/.venv-modal/bin/python pipeline/modal_hi3d.py doctor
+```
+
+- `build-image` builds `docker-hi3d/Dockerfile` from this directory for `linux/amd64`
+  with `BAKE_WEIGHTS=0` and `FLASH_ATTN_MAX_JOBS=4`, then publishes the named image
+  `modefy-hi3d-runtime` (`MODAL_IMAGE_NAME`). `BAKE_WEIGHTS` stays `1` by default for
+  Vast and GHCR builds; with `0` the bake RUN and its `--verify` step are skipped. The
+  lower `FLASH_ATTN_MAX_JOBS` is a Modal builder workaround: the default 64 OOM-killed
+  the flash-attn compile across four CUDA architectures.
+- `seed` creates or opens Volume v2 `modefy-hi3d-data` (`MODAL_VOLUME_NAME`) and runs
+  `bake_weights.py` in a CPU Modal function. The function image is Python 3.11
+  (`modal.Image.debian_slim(python_version="3.11")` plus `huggingface_hub` and
+  `/app/bake_weights.py`), not this Dockerfile's Python 3.10 runtime, because Modal
+  Functions do not support that runtime image. It sets `BAKE_ROOT`, `BAKE_SPARC3D_DIR`,
+  `U2NET_HOME`, `HY3DGEN_MODELS`, `HI3D_MODEL`, `HI3D_DINO_MODEL`, `HI3D_CLIP_MODEL`
+  and `HF_HOME` under `/data/hi3d-jobs/weights`, runs `/app/bake_weights.py`, verifies
+  with `bake_weights.py --verify`, and commits the Volume. Re-running `seed` verifies a
+  complete Volume and skips the download. The seeded payload is about 14.65 GB across
+  five groups: Hi3Dv1.0 (8 files), Hunyuan3D-2 mini turbo (2), DINOv2-large (3), CLIP
+  ViT-L/14 (3) and `u2net.onnx` (1).
+- `doctor` checks the named image, the Volume,
+  `/data/hi3d-jobs/weights/hy3dgen/bake-manifest.json`, the listed size of all five
+  groups, runs `bake_weights.py --verify` in a Sandbox from the named image, and checks
+  that `/opt/hi3d-models/Hi3Dv1.0`, `/root/.cache/hy3dgen/bake-manifest.json` and
+  `/opt/u2net-models/u2net.onnx` are absent (`baked_in_image: false`). It prints JSON and
+  exits nonzero with an error naming `build-image`, `seed` or a missing token when a
+  check fails.
+
+Volume v2 layout:
+
+```
+/data/hi3d-jobs/weights/hi3d                   hi3d-official/Hi3Dv1.0 (HI3D_MODEL, BAKE_SPARC3D_DIR)
+/data/hi3d-jobs/weights/hy3dgen                HY3DGEN_MODELS and BAKE_ROOT
+/data/hi3d-jobs/weights/hy3dgen/bake-manifest.json
+/data/hi3d-jobs/weights/hy3dgen/tencent/Hunyuan3D-2mini/hunyuan3d-dit-v2-mini-turbo
+/data/hi3d-jobs/weights/hy3dgen/local/facebook/dinov2-large
+/data/hi3d-jobs/weights/hy3dgen/local/openai/clip-vit-large-patch14
+/data/hi3d-jobs/weights/u2net                  U2NET_HOME (u2net.onnx)
+/data/hi3d-jobs/weights/hf                    HF_HOME
+/data/hi3d-jobs/triton-cache                   TRITON_CACHE_DIR
+/data/hi3d-jobs/<job-id>/                      transient input.*, refined.glb, result.json, job.log
+```
+
+`modal_job.py` accepts `--job-id`, `--input`, `--output`, `--result` and
+`--settings-json`. It calls `server.job_from_settings` and `server.run_one_job`, so it
+runs the same coarse, refine and print-prep code as the HTTP server, writes the GLB plus
+`result.json` (with `ok`, input/settings hashes, GLB size and sha256, `prepare` report and
+scheduler), runs `sync /data` before exit, and exits 1 on failure. The Sandbox is created
+by `pipeline/modal_hi3d.py` with `gpu="H200"`, `runtime="gvisor"`, the Volume at `/data`,
+an explicit timeout and `python3 /app/modal_job.py ...`; the HTTP server is not started.
+The job environment sets `HI3D_DATA_DIR=/data/hi3d-jobs`,
+`TRITON_CACHE_DIR=/data/hi3d-jobs/triton-cache`, `HI3D_WARM_TRITON=0`,
+`HI3D_LOCAL_FILES_ONLY=1`, `HI3D_WEIGHTS_REQUIRED=1` and the
+`/data/hi3d-jobs/weights/...` model paths. `HI3D_WEIGHTS_REQUIRED=1` makes
+`server._ensure_weights` raise before any download when the manifest is missing.
+
+Retention and cleanup: `pipeline/modal_hi3d.py` downloads and verifies `refined.glb`, reads
+`result.json`, writes the local metadata (`hi3d_refined.glb.json` and `hi3d_remote.json`),
+then deletes `hi3d-jobs/<job-id>/` on the Volume and verifies it is gone; when a started
+job fails, the runner writes `hi3d_modal_failure.log` locally and deletes the remote
+folder once that log is written (failures before start record the error in
+`modal-sandbox.json` instead). The weights and Triton cache persist.
+The runner terminates the Sandbox in `finally`; DELETE, the stall handler and boot
+reconciliation call the helper's `terminate` from `modal-sandbox.json` when a Sandbox ID
+is recorded, or write `modal-cancel` while the Sandbox is still being created. No
+container is kept warm. The default timeout is 1800 seconds
+(`MODAL_SANDBOX_TIMEOUT`); the authorized live validation is capped at 1200 seconds (20 minutes).
+`MODAL_MAX_CONCURRENT_JOBS` defaults to 1, clamped to 1-8. Modal bills H200 GPU time per
+second (H200 SXM list rate $0.001386/second, about $4.99/hour, plus active CPU and memory
+at the time of writing; see modal.com/pricing).
 
 ## Prebuilt images (GHCR)
 
@@ -137,6 +224,8 @@ Useful build args:
 
 - `TORCH_CUDA_ARCH_LIST` - narrow to your GPU for faster flash-attn build
 - `FLASH_ATTENTION_FORCE_BUILD=TRUE|FALSE`
+- `BAKE_WEIGHTS=0` - skip the weight bake and verify (Modal builds with this; the default is `1`)
+- `FLASH_ATTN_MAX_JOBS=4` - cap the flash-attn compile parallelism (Modal builds with this; the default is `64`)
 - `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `TORCH_INDEX_URL`
 
 ## Run
@@ -148,9 +237,10 @@ docker run --gpus all -p 8080:8080 \
   modefy-hi3d:latest
 ```
 
-Every model is in the image; the first request downloads nothing from Hugging
-Face. Mount a volume at `/data/hi3d-jobs` if you want the Triton cache and job
-logs to outlive the container.
+With the default `BAKE_WEIGHTS=1`, every model is in the image; the first request
+downloads nothing from Hugging Face (a `BAKE_WEIGHTS=0` image needs the weights on the
+`/data/hi3d-jobs/weights` Volume, as Modal does). Mount a volume at `/data/hi3d-jobs` if
+you want the Triton cache and job logs to outlive the container.
 
 ## API
 
@@ -183,6 +273,7 @@ Implements the contract in `../docs/hi3d-api.md`:
 - `TRITON_CACHE_DIR` default `/data/hi3d-jobs/triton-cache` (persisted JIT cache)
 - `HI3D_WARM_TRITON=0` skips the startup voxelizer warmup
 - `HI3D_LOCAL_FILES_ONLY=1` disables HF network fetches
+- `HI3D_WEIGHTS_REQUIRED=1` fails before downloading when `BAKE_ROOT/bake-manifest.json` is missing (Modal sets this)
 - `HI3D_SEQUENTIAL_CPU_OFFLOAD=1` reduces VRAM at cost of speed
 
 ## Vast.ai
@@ -214,5 +305,5 @@ run the arm64 image. To keep an amd64 pool apart from GB10 machines, add
 
 Vast bills disk for as long as an instance exists, **including stopped instances**.
 Modefy destroys idle instances, so no instance disk or snapshot is left behind. Modefy
-rents no volume at all: every model is baked into this image, so there is nothing to keep
-the cache for.
+rents no volume at all: Vast builds use the default `BAKE_WEIGHTS=1`, so every model is
+baked into this image and there is nothing to keep the cache for.
