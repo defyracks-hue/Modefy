@@ -16,6 +16,12 @@ host .venv's Python 3.9.
     terminate  idempotently stops a job: terminates the recorded Sandbox, or
                writes the modal-cancel marker while the runner is still creating.
     inspect    prints the sidecar, live Sandbox status and remote job folder.
+    build-image  builds docker-hi3d/Dockerfile with BAKE_WEIGHTS=0 on linux/amd64
+               and publishes the named image modefy-hi3d-runtime.
+    seed       runs /app/bake_weights.py in a Python 3.11 CPU Modal function
+               against Volume v2 modefy-hi3d-data, verifies and commits it.
+    doctor     verifies the image, the Volume, all five weight groups and that
+               /opt/hi3d-models/Hi3Dv1.0 is not baked into the image.
 """
 from __future__ import annotations
 
@@ -40,6 +46,61 @@ JOB_ROOT = "hi3d-jobs"
 SANDBOX_JOB_ROOT = f"{VOLUME_MOUNT}/{JOB_ROOT}"
 SANDBOX_WEIGHTS_DIR = f"{SANDBOX_JOB_ROOT}/weights"
 MANIFEST_PATH = f"{JOB_ROOT}/weights/hy3dgen/bake-manifest.json"
+MANIFEST_CONTAINER_PATH = f"{VOLUME_MOUNT}/{MANIFEST_PATH}"
+DEFAULT_DOCKERFILE = Path(__file__).resolve().parent.parent / "docker-hi3d" / "Dockerfile"
+DEFAULT_CONTEXT_DIR = DEFAULT_DOCKERFILE.parent
+BAKE_WEIGHTS_SCRIPT = DEFAULT_CONTEXT_DIR / "bake_weights.py"
+SEED_IMAGE_PYTHON = "3.11"
+BUILD_PLATFORM = "linux/amd64"
+# Modal's builder OOM-kills the flash-attn compile when the Dockerfile default
+# MAX_JOBS=64 fans nvcc out across four CUDA architectures; cap it for Modal.
+BUILD_ARGS = {"BAKE_WEIGHTS": "0", "FLASH_ATTN_MAX_JOBS": "4"}
+SEED_TIMEOUT = 3600
+DOCTOR_TIMEOUT = 900
+DOCTOR_MARKER = "@@DOCTOR "
+BAKED_IMAGE_PATHS = (
+    "/opt/hi3d-models/Hi3Dv1.0",
+    "/root/.cache/hy3dgen/bake-manifest.json",
+    "/opt/u2net-models/u2net.onnx",
+)
+SPARC3D_FILES = (
+    "model_index.json",
+    "scheduler/scheduler_config.json",
+    "vae/config.json",
+    "vae/model.safetensors",
+    "transformer_512/config.json",
+    "transformer_512/model.safetensors",
+    "transformer_1024/config.json",
+    "transformer_1024/model.safetensors",
+)
+COARSE_FILES = (
+    "hunyuan3d-dit-v2-mini-turbo/config.yaml",
+    "hunyuan3d-dit-v2-mini-turbo/model.fp16.safetensors",
+)
+ENCODER_FILES = ("config.json", "model.safetensors", "preprocessor_config.json")
+WEIGHT_GROUP_SPECS = (
+    ("hi3d", "hi3d-official/Hi3Dv1.0", f"{JOB_ROOT}/weights/hi3d", SPARC3D_FILES),
+    (
+        "coarse",
+        "tencent/Hunyuan3D-2mini",
+        f"{JOB_ROOT}/weights/hy3dgen/tencent/Hunyuan3D-2mini",
+        COARSE_FILES,
+    ),
+    (
+        "dino",
+        "facebook/dinov2-large",
+        f"{JOB_ROOT}/weights/hy3dgen/local/facebook/dinov2-large",
+        ENCODER_FILES,
+    ),
+    (
+        "clip",
+        "openai/clip-vit-large-patch14",
+        f"{JOB_ROOT}/weights/hy3dgen/local/openai/clip-vit-large-patch14",
+        ENCODER_FILES,
+    ),
+    ("u2net", "rembg/u2net.onnx", f"{JOB_ROOT}/weights/u2net", ("u2net.onnx",)),
+)
+WEIGHT_GROUP_NAMES = tuple(spec[0] for spec in WEIGHT_GROUP_SPECS)
 JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 GLB_NAME = "hi3d_refined.glb"
 FAILURE_LOG_NAME = "hi3d_modal_failure.log"
@@ -124,6 +185,12 @@ def weights_env() -> dict[str, str]:
         "HI3D_CLIP_MODEL": f"{root}/local/openai/clip-vit-large-patch14",
         "HF_HOME": f"{SANDBOX_WEIGHTS_DIR}/hf",
     }
+
+
+def seed_env() -> dict[str, str]:
+    env = weights_env()
+    env.update({"BAKE_PROGRESS": "1", "PYTHONUNBUFFERED": "1"})
+    return env
 
 
 def job_env() -> dict[str, str]:
@@ -320,8 +387,174 @@ def _is_not_found(exc: BaseException, modal) -> bool:
     return _exception_name(exc) == "NotFoundError" or (isinstance(not_found, type) and isinstance(exc, not_found))
 
 
+def _is_auth_error(exc: BaseException, modal) -> bool:
+    exception_mod = getattr(modal, "exception", None)
+    auth_error = getattr(exception_mod, "AuthError", None)
+    return _exception_name(exc) == "AuthError" or (isinstance(auth_error, type) and isinstance(exc, auth_error))
+
+
+def _auth_error_message(exc: BaseException, redact: Redactor) -> str:
+    return redact(
+        "Modal authentication failed: set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET "
+        f"(or configure them in Modefy settings). {type(exc).__name__}: {exc}"
+    )
+
+
+def seed_command(volume: str | None = None) -> str:
+    name = volume or volume_name()
+    command = "python pipeline/modal_hi3d.py seed"
+    if name != DEFAULT_VOLUME_NAME:
+        command += f" --volume {name}"
+    return command
+
+
+def _volume_missing_message(volume: str) -> str:
+    return f"the Modal Volume {volume!r} does not exist; seed it with `{seed_command(volume)}`"
+
+
+def _manifest_missing_message(volume: str) -> str:
+    return (
+        f"the Modal Volume {volume!r} has no weight manifest at {MANIFEST_CONTAINER_PATH}; "
+        f"seed it with `{seed_command(volume)}`"
+    )
+
+
+def _valid_manifest_entry(files: Any, name: str) -> int | None:
+    if not isinstance(files, dict):
+        return None
+    entry = files.get(name)
+    if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+        return None
+    size, digest = entry
+    try:
+        size_int = int(size)
+    except (TypeError, ValueError):
+        return None
+    if size_int <= 0 or not isinstance(digest, str) or not digest.strip():
+        return None
+    return size_int
+
+
+def manifest_weight_report(manifest: Any) -> dict[str, dict[str, Any]]:
+    source = manifest if isinstance(manifest, dict) else {}
+    report: dict[str, dict[str, Any]] = {}
+    for name, repo, path, files in WEIGHT_GROUP_SPECS:
+        entry = source.get(repo)
+        recorded = entry.get("files") if isinstance(entry, dict) else None
+        missing = [filename for filename in files if _valid_manifest_entry(recorded, filename) is None]
+        report[name] = {
+            "repo": repo,
+            "path": f"{VOLUME_MOUNT}/{path}",
+            "files": len(files),
+            "present": not missing,
+            "missing": missing,
+        }
+    return report
+
+
+def _listed_sizes(entries: Any, root: str) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    prefix = root.rstrip("/") + "/"
+    for entry in entries or []:
+        raw = str(getattr(entry, "path", entry)).lstrip("/")
+        if raw.startswith(prefix):
+            relative = raw[len(prefix) :]
+        elif raw == root or raw.startswith(root):
+            continue
+        else:
+            relative = raw
+        if not relative:
+            continue
+        try:
+            sizes[relative] = int(getattr(entry, "size", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+    return sizes
+
+
+def volume_weight_report(volume_obj, manifest: Any) -> dict[str, dict[str, Any]]:
+    source = manifest if isinstance(manifest, dict) else {}
+    report = manifest_weight_report(source)
+    for name, repo, path, files in WEIGHT_GROUP_SPECS:
+        group = report[name]
+        group["missingInVolume"] = []
+        try:
+            entries = volume_obj.listdir(path, recursive=True) if volume_obj is not None else []
+        except FileNotFoundError:
+            entries = []
+        sizes = _listed_sizes(entries, path)
+        recorded = source.get(repo, {}).get("files") if isinstance(source.get(repo), dict) else None
+        missing_volume = []
+        for filename in files:
+            expected = _valid_manifest_entry(recorded, filename)
+            actual = sizes.get(filename)
+            if expected is None or actual is None or actual != expected:
+                missing_volume.append(filename)
+        group["missingInVolume"] = missing_volume
+        group["present"] = bool(group["present"] and not missing_volume)
+    return report
+
+
+def _doctor_script() -> str:
+    return "\n".join(
+        [
+            "import json, os, subprocess, sys",
+            f"baked = [p for p in {list(BAKED_IMAGE_PATHS)!r} if os.path.exists(p)]",
+            f"manifest_exists = os.path.isfile({MANIFEST_CONTAINER_PATH!r})",
+            "bake_exists = os.path.isfile('/app/bake_weights.py')",
+            "code = None",
+            "out = ''",
+            "if manifest_exists and bake_exists:",
+            "    proc = subprocess.run([sys.executable, '/app/bake_weights.py', '--verify'], "
+            "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)",
+            "    code = proc.returncode",
+            "    out = proc.stdout[-8000:]",
+            "print(" + repr(DOCTOR_MARKER) + " + json.dumps({'baked_in_image': bool(baked), "
+            "'baked_paths': baked, 'manifestExists': manifest_exists, "
+            "'bakeScriptExists': bake_exists, 'verifyExitCode': code, 'verifyOutput': out}))",
+        ]
+    ) + "\n"
+
+
+def _parse_doctor_output(output: str) -> dict[str, Any] | None:
+    for line in reversed((output or "").splitlines()):
+        line = line.strip()
+        if not line.startswith(DOCTOR_MARKER):
+            continue
+        try:
+            value = json.loads(line[len(DOCTOR_MARKER) :])
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def _stream_text(stream: Any) -> str:
+    if stream is None:
+        return ""
+    try:
+        data = stream.read()
+    except Exception:
+        return ""
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return str(data)
+
+
 def open_volume(modal, name: str):
     return modal.Volume.from_name(name, create_if_missing=True, version=2)
+
+
+def seed_image(modal):
+    """A small Python 3.11 CPU image that runs /app/bake_weights.py; Modal
+    Functions do not support the Python 3.10 runtime image used by Sandboxes."""
+    return (
+        modal.Image.debian_slim(python_version=SEED_IMAGE_PYTHON)
+        .pip_install("huggingface_hub")
+        .add_local_file(str(BAKE_WEIGHTS_SCRIPT), "/app/bake_weights.py", copy=True)
+    )
 
 
 def read_remote_file(volume, path: str) -> bytes | None:
@@ -1420,6 +1653,398 @@ def inspect_job(
     return report
 
 
+def build_image(
+    *,
+    image: str | None = None,
+    dockerfile: Path | None = None,
+    context_dir: Path | None = None,
+    redact: Redactor | None = None,
+) -> dict[str, Any]:
+    """Build docker-hi3d/Dockerfile with BAKE_WEIGHTS=0 and publish the named image."""
+    redact = redact or redactor_from_env()
+    modal = _load_modal()
+    dockerfile_p = Path(dockerfile) if dockerfile is not None else DEFAULT_DOCKERFILE
+    context_dir_p = Path(context_dir) if context_dir is not None else DEFAULT_CONTEXT_DIR
+    image_n = image or image_name()
+    if not dockerfile_p.is_file():
+        raise ModalJobError(f"Dockerfile not found: {dockerfile_p}")
+    if not context_dir_p.is_dir():
+        raise ModalJobError(f"Docker build context not found: {context_dir_p}")
+    build_args = dict(BUILD_ARGS)
+    try:
+        image_obj = modal.Image.from_dockerfile(
+            str(dockerfile_p),
+            context_dir=str(context_dir_p),
+            build_args=build_args,
+            platform=BUILD_PLATFORM,
+        )
+        with modal.enable_output():
+            built = image_obj.build() or image_obj
+            built.publish(image_n)
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            raise ModalJobError(_auth_error_message(exc, redact)) from exc
+        raise ModalJobError(
+            redact(f"building or publishing image {image_n!r} failed: {type(exc).__name__}: {exc}")
+        ) from exc
+    return {
+        "ok": True,
+        "image": image_n,
+        "imageId": str(getattr(built, "object_id", "")),
+        "dockerfile": str(dockerfile_p),
+        "contextDir": str(context_dir_p),
+        "buildArgs": build_args,
+        "platform": BUILD_PLATFORM,
+    }
+
+
+def seed_volume(
+    *,
+    volume: str | None = None,
+    redact: Redactor | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Seed the persistent Modal Volume with Hi3D weights from a CPU Modal function."""
+    redact = redact or redactor_from_env()
+    volume_n = volume or volume_name()
+    report: dict[str, Any] = {
+        "ok": False,
+        "seedPython": SEED_IMAGE_PYTHON,
+        "volume": volume_n,
+        "manifest": MANIFEST_CONTAINER_PATH,
+        "manifest_present": False,
+        "downloaded": False,
+        "verify": {"ok": False, "output": ""},
+        "weight_groups": manifest_weight_report(None),
+        "errors": [],
+    }
+    errors: list[str] = report["errors"]
+    try:
+        modal = _load_modal()
+    except Exception as exc:
+        errors.append(redact(f"{type(exc).__name__}: {exc}"))
+        return 1, report
+    try:
+        volume_obj = open_volume(modal, volume_n)
+        volume_obj.listdir("", recursive=False)
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            errors.append(_auth_error_message(exc, redact))
+        else:
+            errors.append(redact(f"could not open the Modal Volume {volume_n!r}: {type(exc).__name__}: {exc}"))
+        return 1, report
+
+    existing_manifest = None
+    try:
+        existing_manifest = read_remote_json(volume_obj, MANIFEST_PATH)
+    except Exception:
+        existing_manifest = None
+    existing_groups = (
+        volume_weight_report(volume_obj, existing_manifest)
+        if existing_manifest
+        else manifest_weight_report(None)
+    )
+    already_complete = bool(existing_manifest) and all(
+        existing_groups[name]["present"] for name in WEIGHT_GROUP_NAMES
+    )
+
+    env = seed_env()
+    app = modal.App(app_name())
+    image_obj = seed_image(modal)
+
+    @app.function(
+        image=image_obj,
+        volumes={VOLUME_MOUNT: volume_obj},
+        env=env,
+        timeout=SEED_TIMEOUT,
+        cpu=4.0,
+        memory=4096,
+        serialized=True,
+    )
+    def seed_weights(download: bool) -> dict[str, Any]:
+        import subprocess
+        import sys
+
+        def run_bake(args):
+            proc = subprocess.Popen(
+                [sys.executable, "/app/bake_weights.py", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            lines = []
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    print(line, end="", flush=True)
+                    lines.append(line)
+            return proc.wait(), "".join(lines)
+
+        if not download:
+            code, output = run_bake(["--verify"])
+            if code == 0:
+                volume_obj.commit()
+                return {"downloaded": False, "verifyExitCode": 0, "verifyOutput": output[-8000:]}
+        code, output = run_bake([])
+        if code != 0:
+            raise RuntimeError(f"bake_weights.py failed with exit code {code}:\n{output[-4000:]}")
+        verify_code, verify_output = run_bake(["--verify"])
+        if verify_code != 0:
+            raise RuntimeError(
+                f"bake_weights.py --verify failed with exit code {verify_code}:\n{verify_output[-4000:]}"
+            )
+        volume_obj.commit()
+        return {
+            "downloaded": True,
+            "verifyExitCode": verify_code,
+            "verifyOutput": verify_output[-8000:],
+        }
+
+    try:
+        with modal.enable_output():
+            with app.run():
+                result = seed_weights.remote(download=not already_complete)
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            errors.append(_auth_error_message(exc, redact))
+        else:
+            errors.append(redact(f"Modal seed failed: {type(exc).__name__}: {exc}"))
+        return 1, report
+
+    try:
+        verify_volume = open_volume(modal, volume_n)
+        manifest = read_remote_json(verify_volume, MANIFEST_PATH)
+        groups = volume_weight_report(verify_volume, manifest) if manifest else manifest_weight_report(None)
+        report["weight_groups"] = groups
+        report["manifest_present"] = bool(manifest)
+        if not manifest:
+            errors.append(_manifest_missing_message(volume_n))
+        else:
+            missing_groups = [name for name in WEIGHT_GROUP_NAMES if not groups[name]["present"]]
+            if missing_groups:
+                errors.append(
+                    f"the weight manifest on Volume {volume_n!r} is missing weight group(s) "
+                    f"{', '.join(missing_groups)} after seeding; rerun `{seed_command(volume_n)}`"
+                )
+        result_doc = result if isinstance(result, dict) else {}
+        verify_code = result_doc.get("verifyExitCode")
+        verify_output = str(result_doc.get("verifyOutput") or "")
+        report["downloaded"] = bool(result_doc.get("downloaded"))
+        groups_present = bool(manifest) and all(groups[name]["present"] for name in WEIGHT_GROUP_NAMES)
+        verify_ok = groups_present and verify_code == 0
+        report["verify"] = {"ok": verify_ok, "output": redact(verify_output[-4000:])}
+        if not verify_ok and manifest:
+            errors.append(
+                f"bake_weights.py --verify did not confirm Volume {volume_n!r}; "
+                f"rerun `{seed_command(volume_n)}`"
+            )
+        errors[:] = list(dict.fromkeys(errors))
+        report["ok"] = verify_ok
+        return (0 if verify_ok else 1), report
+    except Exception as exc:
+        errors.append(redact(f"could not verify the seeded Modal Volume: {type(exc).__name__}: {exc}"))
+        errors[:] = list(dict.fromkeys(errors))
+        return 1, report
+
+
+def doctor(
+    *,
+    image: str | None = None,
+    volume: str | None = None,
+    redact: Redactor | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Check the named image, Volume manifest, five weight groups and baked paths."""
+    redact = redact or redactor_from_env()
+    image_n = image or image_name()
+    volume_n = volume or volume_name()
+    report: dict[str, Any] = {
+        "ok": False,
+        "image": image_n,
+        "image_present": False,
+        "image_id": None,
+        "volume": volume_n,
+        "volume_present": False,
+        "manifest": {"path": MANIFEST_CONTAINER_PATH, "present": False, "valid": False},
+        "weight_groups": manifest_weight_report(None),
+        "all_weight_groups_verified": False,
+        "baked_in_image": None,
+        "verify": {"ok": False, "exitCode": None, "output": ""},
+        "errors": [],
+    }
+    errors: list[str] = report["errors"]
+    try:
+        modal = _load_modal()
+    except Exception as exc:
+        errors.append(redact(f"{type(exc).__name__}: {exc}"))
+        return 1, report
+
+    try:
+        candidate = modal.Image.from_name(image_n)
+        candidate.build()
+        report["image_present"] = True
+        report["image_id"] = getattr(candidate, "object_id", None)
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            errors.append(_auth_error_message(exc, redact))
+            return 1, report
+        if _is_not_found(exc, modal):
+            errors.append(
+                f"the Modal image {image_n!r} does not exist; build it with "
+                "`python pipeline/modal_hi3d.py build-image`"
+            )
+        else:
+            errors.append(redact(f"could not check the Modal image {image_n!r}: {type(exc).__name__}: {exc}"))
+
+    volume_obj = None
+    try:
+        volume_obj = modal.Volume.from_name(volume_n, create_if_missing=False, version=2)
+        volume_obj.listdir("", recursive=False)
+        report["volume_present"] = True
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            errors.append(_auth_error_message(exc, redact))
+            return 1, report
+        if _is_not_found(exc, modal):
+            errors.append(_volume_missing_message(volume_n))
+        else:
+            errors.append(redact(f"could not check the Modal Volume {volume_n!r}: {type(exc).__name__}: {exc}"))
+        volume_obj = None
+
+    manifest: dict[str, Any] | None = None
+    if volume_obj is not None:
+        try:
+            loaded = read_remote_json(volume_obj, MANIFEST_PATH)
+        except Exception as exc:
+            errors.append(
+                redact(f"could not read the weight manifest from the Modal Volume: {type(exc).__name__}: {exc}")
+            )
+            loaded = None
+        if isinstance(loaded, dict) and loaded:
+            manifest = loaded
+            report["manifest"]["present"] = True
+            report["manifest"]["valid"] = True
+        else:
+            errors.append(_manifest_missing_message(volume_n))
+
+    groups = volume_weight_report(volume_obj, manifest) if manifest else manifest_weight_report(None)
+    report["weight_groups"] = groups
+    host_groups_ok = bool(manifest) and all(groups[name]["present"] for name in WEIGHT_GROUP_NAMES)
+    if manifest:
+        missing_groups = [name for name in WEIGHT_GROUP_NAMES if not groups[name]["present"]]
+        if missing_groups:
+            errors.append(
+                f"the weight manifest on Volume {volume_n!r} is missing weight group(s) "
+                f"{', '.join(missing_groups)}; seed it with `{seed_command(volume_n)}`"
+            )
+
+    if report["image_present"]:
+        sandbox = None
+        try:
+            app_obj = modal.App.lookup(app_name(), create_if_missing=True)
+            volumes = {VOLUME_MOUNT: volume_obj} if volume_obj is not None else {}
+            sandbox = modal.Sandbox.create(
+                "python3",
+                "-c",
+                _doctor_script(),
+                app=app_obj,
+                image=modal.Image.from_name(image_n),
+                volumes=volumes,
+                timeout=DOCTOR_TIMEOUT,
+                env=weights_env(),
+                cpu=2.0,
+            )
+            deadline = time.monotonic() + DOCTOR_TIMEOUT + WAIT_GRACE_SECONDS
+            interval = poll_seconds()
+            exit_code = None
+            while True:
+                code = sandbox.poll()
+                if code is not None:
+                    exit_code = int(code)
+                    break
+                if time.monotonic() > deadline:
+                    raise ModalJobError(
+                        f"the doctor Sandbox did not finish within "
+                        f"{DOCTOR_TIMEOUT + WAIT_GRACE_SECONDS}s"
+                    )
+                time.sleep(interval)
+            stdout_text = _stream_text(getattr(sandbox, "stdout", None))
+            parsed = _parse_doctor_output(stdout_text)
+            report["verify"]["exitCode"] = exit_code
+            if parsed is None:
+                errors.append(
+                    f"the doctor Sandbox exited {exit_code} without a result marker: "
+                    f"{redact(_sandbox_output(sandbox)[-2000:])}"
+                )
+            else:
+                baked = parsed.get("baked_in_image")
+                baked_paths = parsed.get("baked_paths")
+                if isinstance(baked, bool):
+                    report["baked_in_image"] = baked
+                else:
+                    errors.append("the doctor Sandbox did not report baked_in_image as a boolean")
+                if baked is True:
+                    found = ", ".join(str(path) for path in (baked_paths or [])) or "/opt/hi3d-models/Hi3Dv1.0"
+                    errors.append(
+                        f"the image {image_n!r} contains baked weights ({found}); rebuild it with "
+                        "`python pipeline/modal_hi3d.py build-image`"
+                    )
+                verify_code = parsed.get("verifyExitCode")
+                verify_output = redact(str(parsed.get("verifyOutput") or "")[-4000:])
+                bake_script_exists = bool(parsed.get("bakeScriptExists"))
+                sandbox_manifest = bool(parsed.get("manifestExists"))
+                verify_ok = (
+                    exit_code == 0
+                    and verify_code == 0
+                    and bake_script_exists
+                    and sandbox_manifest
+                )
+                report["verify"] = {
+                    "ok": verify_ok,
+                    "exitCode": verify_code,
+                    "sandboxExitCode": exit_code,
+                    "output": verify_output,
+                }
+                if not verify_ok:
+                    if volume_obj is not None and not sandbox_manifest:
+                        errors.append(_manifest_missing_message(volume_n))
+                    elif not bake_script_exists:
+                        errors.append(f"the image {image_n!r} has no /app/bake_weights.py; rebuild it")
+                    elif verify_code is not None and verify_code != 0:
+                        errors.append(
+                            f"bake_weights.py --verify failed in the doctor Sandbox (exit {verify_code}); "
+                            f"seed the Volume with `{seed_command(volume_n)}`"
+                        )
+                    elif volume_obj is not None:
+                        errors.append(f"the doctor Sandbox exited {exit_code} without confirming the weights")
+                report["all_weight_groups_verified"] = (
+                    host_groups_ok and verify_ok and report["baked_in_image"] is False
+                )
+        except Exception as exc:
+            if _is_auth_error(exc, modal):
+                errors.append(_auth_error_message(exc, redact))
+            else:
+                errors.append(redact(f"the doctor Sandbox failed: {type(exc).__name__}: {exc}"))
+        finally:
+            if sandbox is not None:
+                try:
+                    sandbox.terminate(wait=True)
+                except Exception as exc:
+                    errors.append(
+                        redact(f"could not terminate the doctor Sandbox: {type(exc).__name__}: {exc}")
+                    )
+
+    report["ok"] = (
+        report["image_present"]
+        and report["volume_present"]
+        and report["manifest"]["present"]
+        and host_groups_ok
+        and report["verify"]["ok"]
+        and report["baked_in_image"] is False
+        and not errors
+    )
+    errors[:] = list(dict.fromkeys(errors))
+    return (0 if report["ok"] else 1), report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Modefy Hi3D Modal H200 runner (one-shot Sandboxes)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1443,6 +2068,16 @@ def build_parser() -> argparse.ArgumentParser:
     insp_p.add_argument("--job-id", required=True)
     insp_p.add_argument("--job-dir", default=None)
     insp_p.add_argument("--sandbox-id", default=None)
+
+    build_p = sub.add_parser("build-image", help="build and publish the no-bake Modal image")
+    build_p.add_argument("--image", default=None)
+
+    seed_p = sub.add_parser("seed", help="seed and verify the Hi3D weights on the Modal Volume")
+    seed_p.add_argument("--volume", default=None)
+
+    doctor_p = sub.add_parser("doctor", help="verify the Modal image, Volume and weight groups")
+    doctor_p.add_argument("--image", default=None)
+    doctor_p.add_argument("--volume", default=None)
     return parser
 
 
@@ -1472,6 +2107,24 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(report, indent=2, sort_keys=True))
             return 1 if report.get("reason") == "error" else 0
+        if args.command == "build-image":
+            report = build_image(image=args.image, redact=redact)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        if args.command == "seed":
+            code, report = seed_volume(volume=args.volume, redact=redact)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            if code != 0:
+                for error in report.get("errors", []):
+                    print(f"seed: {error}", file=sys.stderr)
+            return code
+        if args.command == "doctor":
+            code, report = doctor(image=args.image, volume=args.volume, redact=redact)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            if code != 0:
+                for error in report.get("errors", []):
+                    print(f"doctor: {error}", file=sys.stderr)
+            return code
         report = inspect_job(
             job_id=args.job_id,
             job_dir=Path(args.job_dir) if args.job_dir else None,

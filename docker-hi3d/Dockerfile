@@ -1,7 +1,7 @@
-﻿FROM nvcr.io/nvidia/cuda:12.4.1-devel-ubuntu22.04
+FROM nvcr.io/nvidia/cuda:12.4.1-devel-ubuntu22.04
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
-ARG PIP_EXTRA_INDEX_URL=
+ARG PIP_EXTRA_INDEX_URL=https://pypi.org/simple
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
 ARG TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0"
 ARG FLASH_ATTENTION_FORCE_BUILD=TRUE
@@ -9,6 +9,7 @@ ARG HI3D_REPO=https://github.com/hi3d-official/Hi3Dv1.0.git
 ARG HI3D_REF=main
 ARG HUNYUAN_REPO=https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git
 ARG HUNYUAN_REF=main
+ARG BAKE_WEIGHTS=1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -51,8 +52,9 @@ ENV PIP_CONSTRAINT=/etc/sparc3d-constraints.txt
 RUN pip3 install --extra-index-url "${TORCH_INDEX_URL}" \
         torch==2.5.0+cu124 torchvision==0.20.0+cu124
 
+ARG FLASH_ATTN_MAX_JOBS=64
 RUN pip3 install packaging ninja psutil \
-    && FLASH_ATTENTION_FORCE_BUILD="${FLASH_ATTENTION_FORCE_BUILD}" \
+    && MAX_JOBS="${FLASH_ATTN_MAX_JOBS}" FLASH_ATTENTION_FORCE_BUILD="${FLASH_ATTENTION_FORCE_BUILD}" \
        pip3 install --no-build-isolation flash-attn==2.7.4.post1 \
     && pip3 install ".[inference,demo]"
 
@@ -65,7 +67,7 @@ RUN git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan
 # DINOv2/CLIP conditioners and rembg's u2net. The ENV above points the server at
 # the baked local paths.
 COPY bake_weights.py /app/bake_weights.py
-RUN python3 /app/bake_weights.py
+RUN if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py; else echo "BAKE_WEIGHTS=${BAKE_WEIGHTS}: skipping the weight bake"; fi
 
 WORKDIR /app
 COPY server.py /app/server.py
@@ -74,7 +76,7 @@ COPY entrypoint.sh /app/entrypoint.sh
 COPY warm_triton.py /app/warm_triton.py
 COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh
 RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh \
-    && python3 /app/bake_weights.py --verify
+    && if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py --verify; else echo "BAKE_WEIGHTS=${BAKE_WEIGHTS}: skipping the weight verify"; fi
 
 EXPOSE 22 8080
 VOLUME ["/data/hi3d-jobs", "/root/.cache/huggingface"]
