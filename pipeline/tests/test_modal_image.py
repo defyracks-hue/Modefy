@@ -310,6 +310,8 @@ def healthy_doctor_payload(**overrides):
         "manifestExists": True,
         "bakeScriptExists": True,
         "workerExists": True,
+        "backgroundImports": {"rembg": True, "onnxruntime": True},
+        "backgroundError": "",
         "verifyExitCode": 0,
         "verifyOutput": "baked 0.13 GB -> /data/hi3d-jobs/weights/hi3d",
     }
@@ -391,6 +393,31 @@ class ModalImageTest(unittest.TestCase):
         self.assertIn("ARG BAKE_WEIGHTS=1", text)
         self.assertIn('if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py;', text)
         self.assertIn('if [ "${BAKE_WEIGHTS}" = "1" ]; then python3 /app/bake_weights.py --verify;', text)
+
+    def test_dockerfile_pins_background_removal_deps_in_the_dependency_layer(self):
+        text = (ROOT / "docker-hi3d" / "Dockerfile").read_text(encoding="utf-8-sig")
+        lines = text.splitlines()
+        blocks = []
+        for index, line in enumerate(lines):
+            if "pip3 install -c /etc/sparc3d-constraints.txt" in line:
+                block = line
+                cursor = index
+                while block.rstrip().endswith("\\") and cursor + 1 < len(lines):
+                    cursor += 1
+                    block += "\n" + lines[cursor]
+                blocks.append(block)
+        self.assertEqual(len(blocks), 1, blocks)
+        layer = blocks[0]
+        self.assertIn("onnxruntime==1.23.0", layer)
+        self.assertIn("rembg==2.0.69", layer)
+        self.assertIn("pymeshlab", layer)
+        self.assertIn("fast-simplification==0.2.0", layer)
+        for variant in ("Dockerfile.arm64", "Dockerfile.sm120"):
+            variant_text = (ROOT / "docker-hi3d" / variant).read_text(encoding="utf-8-sig")
+            self.assertIn("onnxruntime==1.23.0", variant_text)
+            self.assertIn("rembg==2.0.69", variant_text)
+        self.assertIn("ARG BAKE_WEIGHTS=1", text)
+        self.assertIn("COPY modal_job.py /app/modal_job.py", text)
 
     def test_build_image_uses_no_bake_args_and_publishes_named_image(self):
         report = modal_hi3d.build_image()
@@ -573,6 +600,8 @@ class ModalImageTest(unittest.TestCase):
         self.assertTrue(all(group["present"] for group in report["weight_groups"].values()))
         self.assertTrue(report["all_weight_groups_verified"])
         self.assertIs(report["worker_present"], True)
+        self.assertIs(report["background_removal_present"], True)
+        self.assertIsNone(report["background_removal_error"])
         self.assertIs(report["baked_in_image"], False)
         self.assertTrue(report["verify"]["ok"])
         self.assertEqual(report["errors"], [])
@@ -582,6 +611,8 @@ class ModalImageTest(unittest.TestCase):
         self.assertEqual(sandbox_call["args"][:2], ["python3", "-c"])
         self.assertIn("--verify", sandbox_call["args"][2])
         self.assertIn("/app/modal_job.py", sandbox_call["args"][2])
+        self.assertIn("rembg", sandbox_call["args"][2])
+        self.assertIn("onnxruntime", sandbox_call["args"][2])
         self.assertEqual(sandbox_call["kwargs"]["image"].name, "modefy-hi3d-runtime")
         self.assertEqual(sandbox_call["kwargs"]["volumes"], {"/data": volume})
         self.assertEqual(sandbox_call["kwargs"]["env"]["BAKE_ROOT"], "/data/hi3d-jobs/weights/hy3dgen")
@@ -611,6 +642,55 @@ class ModalImageTest(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIsNone(report["worker_present"])
         self.assertTrue(any("workerExists" in error for error in report["errors"]), report["errors"])
+
+    def test_doctor_missing_background_removal_deps_fails_with_rebuild_message(self):
+        self._seeded_volume()
+        self.fake.state["sandbox_stdout"] = healthy_doctor_payload(
+            backgroundImports={"rembg": False, "onnxruntime": True},
+            backgroundError="rembg: ModuleNotFoundError: No module named 'rembg'",
+        ) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertIs(report["background_removal_present"], False)
+        self.assertIn("rembg", report["background_removal_error"])
+        joined = "\n".join(report["errors"])
+        self.assertIn("background removal", joined)
+        self.assertIn("rembg", joined)
+        self.assertIn("python pipeline/modal_hi3d.py build-image", joined)
+
+    def test_doctor_missing_onnxruntime_only_fails(self):
+        self._seeded_volume()
+        self.fake.state["sandbox_stdout"] = healthy_doctor_payload(
+            backgroundImports={"rembg": True, "onnxruntime": False},
+            backgroundError="onnxruntime: ModuleNotFoundError: No module named 'onnxruntime'",
+        ) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertIs(report["background_removal_present"], False)
+        self.assertIn("onnxruntime", report["background_removal_error"])
+
+    def test_doctor_requires_boolean_background_imports(self):
+        self._seeded_volume()
+        payload = json.loads(healthy_doctor_payload().split(modal_hi3d.DOCTOR_MARKER, 1)[1])
+        payload.pop("backgroundImports")
+        self.fake.state["sandbox_stdout"] = modal_hi3d.DOCTOR_MARKER + json.dumps(payload) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertIsNone(report["background_removal_present"])
+        self.assertTrue(any("backgroundImports" in error for error in report["errors"]), report["errors"])
+
+    def test_doctor_requires_both_background_modules_reported(self):
+        self._seeded_volume()
+        self.fake.state["sandbox_stdout"] = healthy_doctor_payload(
+            backgroundImports={"rembg": True}
+        ) + "\n"
+        code, report = modal_hi3d.doctor()
+        self.assertEqual(code, 1)
+        self.assertIsNone(report["background_removal_present"])
+        self.assertTrue(any("backgroundImports" in error for error in report["errors"]), report["errors"])
 
     def test_doctor_missing_volume_fails_and_names_seed_command(self):
         self.fake.state["sandbox_stdout"] = healthy_doctor_payload(manifestExists=False) + "\n"

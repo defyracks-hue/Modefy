@@ -504,6 +504,16 @@ def _doctor_script() -> str:
             f"manifest_exists = os.path.isfile({MANIFEST_CONTAINER_PATH!r})",
             "bake_exists = os.path.isfile('/app/bake_weights.py')",
             "worker_exists = os.path.isfile('/app/modal_job.py')",
+            "bg_imports = {}",
+            "bg_errors = []",
+            "for _module in ('rembg', 'onnxruntime'):",
+            "    try:",
+            "        __import__(_module)",
+            "        bg_imports[_module] = True",
+            "    except Exception as _exc:",
+            "        bg_imports[_module] = False",
+            "        bg_errors.append(f'{_module}: {type(_exc).__name__}: {_exc}')",
+            "bg_error = '; '.join(bg_errors)",
             "code = None",
             "out = ''",
             "if manifest_exists and bake_exists:",
@@ -514,6 +524,7 @@ def _doctor_script() -> str:
             "print(" + repr(DOCTOR_MARKER) + " + json.dumps({'baked_in_image': bool(baked), "
             "'baked_paths': baked, 'manifestExists': manifest_exists, "
             "'bakeScriptExists': bake_exists, 'workerExists': worker_exists, "
+            "'backgroundImports': bg_imports, 'backgroundError': bg_error, "
             "'verifyExitCode': code, 'verifyOutput': out}))",
         ]
     ) + "\n"
@@ -1882,6 +1893,8 @@ def doctor(
         "image_present": False,
         "image_id": None,
         "worker_present": None,
+        "background_removal_present": None,
+        "background_removal_error": None,
         "volume": volume_n,
         "volume_present": False,
         "manifest": {"path": MANIFEST_CONTAINER_PATH, "present": False, "valid": False},
@@ -2018,6 +2031,22 @@ def doctor(
                         f"the image {image_n!r} has no /app/modal_job.py worker; rebuild it with "
                         "`python pipeline/modal_hi3d.py build-image`"
                     )
+                bg_imports = parsed.get("backgroundImports")
+                bg_error = redact(str(parsed.get("backgroundError") or ""))
+                if isinstance(bg_imports, dict) and all(
+                    isinstance(bg_imports.get(module), bool) for module in ("rembg", "onnxruntime")
+                ):
+                    bg_ok = bg_imports["rembg"] and bg_imports["onnxruntime"]
+                    report["background_removal_present"] = bool(bg_ok)
+                    if not bg_ok:
+                        report["background_removal_error"] = bg_error or "rembg or onnxruntime import failed"
+                        errors.append(
+                            f"the image {image_n!r} cannot import background removal dependencies "
+                            f"(rembg, onnxruntime): {report['background_removal_error']}; rebuild it with "
+                            "`python pipeline/modal_hi3d.py build-image`"
+                        )
+                else:
+                    errors.append("the doctor Sandbox did not report backgroundImports as booleans")
                 verify_code = parsed.get("verifyExitCode")
                 verify_output = redact(str(parsed.get("verifyOutput") or "")[-4000:])
                 bake_script_exists = bool(parsed.get("bakeScriptExists"))
@@ -2070,6 +2099,7 @@ def doctor(
         and host_groups_ok
         and report["verify"]["ok"]
         and report["worker_present"] is True
+        and report["background_removal_present"] is True
         and report["baked_in_image"] is False
         and not errors
     )

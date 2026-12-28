@@ -59,7 +59,7 @@ RUN pip3 install packaging ninja psutil \
     && pip3 install ".[inference,demo]"
 
 RUN git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2 \
-    && pip3 install -c /etc/sparc3d-constraints.txt einops diffusers opencv-python-headless pymeshlab scikit-image tqdm pyyaml scipy==1.14.1 fast-simplification==0.2.0 \
+    && pip3 install -c /etc/sparc3d-constraints.txt einops diffusers opencv-python-headless pymeshlab onnxruntime==1.23.0 rembg==2.0.69 scikit-image tqdm pyyaml scipy==1.14.1 fast-simplification==0.2.0 \
     && pip3 install --no-deps -e /opt/Hunyuan3D-2
 
 # Every model the server loads is baked here so a rented instance is not idle
