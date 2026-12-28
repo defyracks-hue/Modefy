@@ -12,6 +12,17 @@ const MAX_UPLOAD = 20 * 1024 * 1024;
 const PY = process.env.MODEFY_PYTHON || join(ROOT, ".venv", "bin", "python");
 const KAGGLE = process.env.KAGGLE_BIN || "/opt/modefy/.venv-kaggle/bin/kaggle";
 
+type Hi3dGpuBackend = "static" | "vast" | "modal";
+function hi3dGpuBackend(env: Record<string, string | undefined> = process.env): Hi3dGpuBackend {
+  const raw = env.HI3D_GPU_BACKEND;
+  const explicit = (raw || "").trim().toLowerCase();
+  if (explicit) {
+    if (explicit === "static" || explicit === "vast" || explicit === "modal") return explicit;
+    throw new Error(`Invalid HI3D_GPU_BACKEND=${JSON.stringify(raw)}; expected static, vast or modal.`);
+  }
+  return env.HI3D_API_URL ? "static" : "vast";
+}
+
 mkdirSync(JOBS, { recursive: true });
 
 // Vast / Hi3D settings saved from the UI. Kept out of modefy.env so the
@@ -97,6 +108,7 @@ function writeSettings(patch: Partial<Record<SettingKey, string | null>>) {
 }
 
 applySettings();
+hi3dGpuBackend();
 
 function vastComfyHost() {
   const url = process.env.MODEFY_VAST_COMFY_URL || "";
@@ -1573,6 +1585,7 @@ async function handleFetch(req: Request): Promise<Response> {
           },
           hi3d: {
             configured: Boolean(process.env.HI3D_API_URL) || (Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE)),
+            backend: hi3dGpuBackend(),
             apiUrl: process.env.HI3D_API_URL || null,
             vast: {
               configured: Boolean(process.env.VAST_API_KEY) && Boolean(process.env.HI3D_VAST_IMAGE),

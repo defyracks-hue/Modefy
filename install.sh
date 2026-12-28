@@ -13,6 +13,8 @@ SOURCE=${MODEFY_SOURCE:-$SCRIPT_DIR}
 REPO_URL=${MODEFY_REPO_URL:-}
 REF=${MODEFY_REF:-main}
 PYTHON_BIN=${MODEFY_PYTHON_BIN:-}
+MODAL_PYTHON_BIN=${MODEFY_MODAL_PYTHON_BIN:-}
+MODAL_PYTHON_VERSION=
 BUN_BIN=${MODEFY_BUN_BIN:-}
 EDGE_BIND=${MODEFY_EDGE_BIND:-}
 EDGE_HOSTS=${MODEFY_EDGE_HOSTS:-8gb.defyracks.com}
@@ -27,6 +29,7 @@ WITH_EDGE=0
 TAILSCALE_SERVE=0
 SKIP_PACKAGES=0
 SKIP_PYTHON=0
+SKIP_MODAL=0
 SKIP_BUILD=0
 SKIP_MODELS=0
 NO_SERVICE=0
@@ -101,6 +104,7 @@ Core options
   --python PATH           Python 3.9-3.11 interpreter to use
   --bun PATH              Bun binary to use (installed if absent)
   --skip-python           keep the existing .venv and do not install Python deps
+  --skip-modal            do not create .venv-modal or install the Modal SDK
   --skip-build            do not run bun install / bun run build
   --skip-packages         never install OS packages
   --skip-models           do not download u2netp.onnx or TripoSR weights
@@ -157,6 +161,7 @@ while [ $# -gt 0 ]; do
     --tailscale-serve) TAILSCALE_SERVE=1; shift ;;
     --skip-packages) SKIP_PACKAGES=1; shift ;;
     --skip-python) SKIP_PYTHON=1; shift ;;
+    --skip-modal) SKIP_MODAL=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --skip-models) SKIP_MODELS=1; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
@@ -253,6 +258,34 @@ find_python() {
   return 1
 }
 
+find_modal_python() {
+  if [ -n "$MODAL_PYTHON_BIN" ]; then
+    [ -x "$MODAL_PYTHON_BIN" ] || die "MODEFY_MODAL_PYTHON_BIN is not executable: $MODAL_PYTHON_BIN"
+    MODAL_PYTHON_VERSION=$("$MODAL_PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+    case "$MODAL_PYTHON_VERSION" in
+      3.11|3.12|3.13) ;;
+      *) die "Modal needs Python 3.11-3.13; $MODAL_PYTHON_BIN is Python $MODAL_PYTHON_VERSION" ;;
+    esac
+    info "modal python: $MODAL_PYTHON_BIN (Python $MODAL_PYTHON_VERSION; 3.11 or newer)"
+    return 0
+  fi
+  local candidate version
+  for candidate in python3.13 python3.12 python3.11; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    version=$("$candidate" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)
+    case "$version" in
+      3.11|3.12|3.13)
+        MODAL_PYTHON_BIN=$(command -v "$candidate")
+        MODAL_PYTHON_VERSION=$version
+        info "modal python: $MODAL_PYTHON_BIN (Python $MODAL_PYTHON_VERSION; 3.11 or newer)"
+        return 0
+        ;;
+    esac
+  done
+  info "missing: Python 3.11 or newer for the Modal SDK (tried python3.13, python3.12, python3.11)"
+  return 1
+}
+
 find_bun() {
   if [ -n "$BUN_BIN" ]; then
     [ -x "$BUN_BIN" ] || die "--bun is not executable: $BUN_BIN"
@@ -271,6 +304,11 @@ find_bun() {
 }
 
 find_python || true
+if (( SKIP_MODAL )); then
+  info "modal python: skipped (--skip-modal)"
+else
+  find_modal_python || true
+fi
 find_bun || true
 
 if (( CHECK_ONLY )); then
@@ -292,6 +330,19 @@ if (( CHECK_ONLY )); then
     info "env file exists; it will be preserved"
   fi
   [ -d "$INSTALL_DIR" ] && info "install dir exists; runtime dirs and weights will be preserved"
+  if (( SKIP_MODAL )); then
+    info "modal:    skipped (--skip-modal)"
+  elif [ -n "$MODAL_PYTHON_BIN" ]; then
+    info "modal:    $INSTALL_DIR/.venv-modal using $MODAL_PYTHON_BIN (Python $MODAL_PYTHON_VERSION)"
+    if [ -x "$INSTALL_DIR/.venv-modal/bin/python" ]; then
+      info "modal venv exists; it will be checked/reinstalled from pipeline/requirements-modal.txt"
+    else
+      info "modal venv missing; it will be created"
+    fi
+  else
+    warn "missing Python 3.11-3.13 for the Modal SDK; install python3.11 (or newer) or pass --skip-modal"
+    CHECK_FAILED=1
+  fi
   if (( CHECK_FAILED )); then
     exit 1
   fi
@@ -408,6 +459,7 @@ else
       --exclude=.git \
       --exclude=node_modules \
       --exclude=.venv \
+      --exclude=.venv-modal \
       --exclude=.venv-kaggle \
       --exclude=weights \
       --exclude=weights-hunyuan \
@@ -500,6 +552,43 @@ PY
 fi
 
 VPY=$VENV/bin/python
+
+# ---------------------------------------------------------------------------
+# Modal client environment (separate Python >=3.11 venv)
+# ---------------------------------------------------------------------------
+
+MVENV=$INSTALL_DIR/.venv-modal
+if (( SKIP_MODAL )); then
+  say "Skipping the Modal runtime (--skip-modal)"
+  info "modal: skipped"
+else
+  if [ -z "$MODAL_PYTHON_BIN" ]; then
+    if (( DRY_RUN )); then
+      MODAL_PYTHON_BIN=python3.11
+      warn "Python 3.11 or newer was not found; dry-run assumes python3.11"
+    else
+      die "Python 3.11 or newer is required for the Modal SDK (tried python3.13, python3.12, python3.11). Install one or re-run with --skip-modal."
+    fi
+  fi
+  say "Creating Modal venv (Python 3.11 or newer) at $MVENV"
+  if [ ! -x "$MVENV/bin/python" ]; then
+    run "$MODAL_PYTHON_BIN" -m venv "$MVENV"
+  fi
+  MODAL_REQ=$INSTALL_DIR/pipeline/requirements-modal.txt
+  if (( DRY_RUN )) && [ ! -f "$MODAL_REQ" ]; then
+    MODAL_REQ=$SOURCE/pipeline/requirements-modal.txt
+  fi
+  [ -f "$MODAL_REQ" ] || die "missing $MODAL_REQ"
+  run "$MVENV/bin/python" -m pip install --upgrade pip
+  run "$MVENV/bin/python" -m pip install -r "$MODAL_REQ"
+  if (( ! DRY_RUN )); then
+    "$MVENV/bin/python" - <<'PY'
+import modal
+assert modal.__version__ == "1.7.1", "modal %s != 1.7.1" % modal.__version__
+print("modal deps ok: modal %s" % modal.__version__)
+PY
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Optional: TripoSR local engine
@@ -603,6 +692,7 @@ else
 PORT=$PORT
 MODEFY_DATA=$DATA_DIR
 MODEFY_PYTHON=$INSTALL_DIR/.venv/bin/python
+MODAL_PY=$INSTALL_DIR/.venv-modal/bin/python
 KAGGLE_BIN=$INSTALL_DIR/.venv-kaggle/bin/kaggle
 U2NET_HOME=$DATA_DIR/.u2net
 HF_HOME=$DATA_DIR/.cache/huggingface
@@ -625,6 +715,16 @@ HF_HOME=$DATA_DIR/.cache/huggingface
 # Hi3D workspace API (optional)
 # HI3D_API_URL=
 # HI3D_API_TOKEN=
+
+# Hi3D GPU backend: static, vast or modal (unset keeps static when HI3D_API_URL is set, else vast)
+# HI3D_GPU_BACKEND=modal
+# MODAL_TOKEN_ID=
+# MODAL_TOKEN_SECRET=
+# Modal app/image/volume names used by the H200 backend
+MODAL_APP_NAME=modefy-hi3d
+MODAL_IMAGE_NAME=modefy-hi3d-runtime
+MODAL_VOLUME_NAME=modefy-hi3d-data
+MODAL_MAX_CONCURRENT_JOBS=1
 
 # Vast.ai GPU pool daemon (modefy-gpu.service, loopback only)
 # VAST_API_KEY=
@@ -669,6 +769,7 @@ Environment=OMP_NUM_THREADS=4
 Environment=PORT=$PORT
 Environment=MODEFY_DATA=$DATA_DIR
 Environment=MODEFY_PYTHON=$INSTALL_DIR/.venv/bin/python
+Environment=MODAL_PY=$INSTALL_DIR/.venv-modal/bin/python
 Environment=KAGGLE_BIN=$INSTALL_DIR/.venv-kaggle/bin/kaggle
 Environment=U2NET_HOME=$DATA_DIR/.u2net
 Environment=HF_HOME=$DATA_DIR/.cache/huggingface
@@ -869,6 +970,11 @@ say "Modefy install complete"
 info "app:      $INSTALL_DIR"
 info "data:     $DATA_DIR"
 info "env:      $ENV_FILE"
+if (( SKIP_MODAL )); then
+  info "modal:    skipped (--skip-modal)"
+else
+  info "modal:    $MVENV (Python $MODAL_PYTHON_VERSION or newer, modal 1.7.1)"
+fi
 info "health:   http://127.0.0.1:$PORT/Modefy/healthz"
 info "logs:     journalctl -u modefy -f"
 if (( ! NO_SERVICE )); then

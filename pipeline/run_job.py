@@ -61,6 +61,25 @@ HI3D_FACE_DEFAULT = 0  # 0 = keep Hi3D's own per-resolution face target
 # it for tests or a tighter cap).
 GPU_HEARTBEAT_SECONDS_DEFAULT = 30.0
 
+# One explicit Hi3D GPU provider contract shared with server.ts. An explicit
+# HI3D_GPU_BACKEND wins; unset keeps the historic precedence (static when
+# HI3D_API_URL is set, else vast). Malformed values fail instead of guessing.
+HI3D_GPU_BACKENDS = ("static", "vast", "modal")
+
+
+def resolve_hi3d_gpu_backend(environ=None) -> str:
+    """Return the Hi3D GPU backend: static, vast or modal."""
+    env = os.environ if environ is None else environ
+    raw = env.get("HI3D_GPU_BACKEND")
+    explicit = (raw or "").strip().lower()
+    if explicit:
+        if explicit in HI3D_GPU_BACKENDS:
+            return explicit
+        raise ValueError(
+            f"Invalid HI3D_GPU_BACKEND={raw!r}; expected static, vast or modal."
+        )
+    return "static" if env.get("HI3D_API_URL") else "vast"
+
 # Mid-pipeline stages persist their result here so a job killed after one finished
 # (an OOM kill, a service restart, a crash during export) can pick up from that
 # stage instead of paying for the GPU run again. Each file stores the fingerprint
@@ -1382,8 +1401,16 @@ def main() -> None:
             ):
                 reused = {"path": legacy, "url": str(meta.get("url") or "")}
                 _checkpoint_put(args.dir, "hi3d-refine", refine_key, legacy, url=meta.get("url", ""))
-        pool_enabled = _gpu_pool_enabled()
-        static_api = hi3d_api_configured()
+        try:
+            backend = resolve_hi3d_gpu_backend()
+        except ValueError as exc:
+            fail(str(exc))
+        if backend == "modal":
+            fail("HI3D_GPU_BACKEND=modal is selected, but the Modal runner is not installed in this build.")
+        pool_enabled = _gpu_pool_enabled() if backend == "vast" else False
+        static_api = hi3d_api_configured() if backend == "static" else False
+        if not reused and backend == "static" and not static_api:
+            fail("HI3D_GPU_BACKEND=static requires HI3D_API_URL in /etc/modefy/modefy.env.")
         if not reused and not (static_api or vast_hi3d_configured() or pool_enabled):
             fail("Hi3D API is not configured. Set HI3D_API_URL or VAST_API_KEY+HI3D_VAST_IMAGE in /etc/modefy/modefy.env.")
         hi3d_url = ""
