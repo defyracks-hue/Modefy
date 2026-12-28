@@ -88,6 +88,8 @@ def test_watertight_gpu_report_skips_host_repair(monkeypatch, tmp_path):
     import hi3d_api
     import vast_hi3d
 
+    monkeypatch.setenv("HI3D_GPU_BACKEND", "static")
+    monkeypatch.setenv("HI3D_API_URL", "http://gpu.local")
     monkeypatch.setattr(hi3d_api, "configured", lambda: True)
     monkeypatch.setattr(vast_hi3d, "configured", lambda: False)
     monkeypatch.setattr(vast_hi3d, "ensure_ready", fake_ensure)
@@ -179,6 +181,8 @@ def test_in_place_repair_report_skips_host_repair(monkeypatch, tmp_path):
     import hi3d_api
     import vast_hi3d
 
+    monkeypatch.setenv("HI3D_GPU_BACKEND", "static")
+    monkeypatch.setenv("HI3D_API_URL", "http://gpu.local")
     monkeypatch.setattr(hi3d_api, "configured", lambda: True)
     monkeypatch.setattr(vast_hi3d, "configured", lambda: False)
     monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda emit=None, **k: "http://gpu.local")

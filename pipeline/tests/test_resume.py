@@ -99,6 +99,10 @@ def test_fresh_hi3d_job_calls_generate_and_checkpoints(monkeypatch, tmp_path):
     # This test drives the legacy single-instance path (it fakes ensure_ready);
     # leaving the pool on would lease from a live daemon instead.
     monkeypatch.setenv("HI3D_GPU_POOL", "0")
+    monkeypatch.setenv("HI3D_GPU_BACKEND", "vast")
+    # Record these so pytest restores the URL and token run_job.main() writes directly.
+    monkeypatch.setenv("HI3D_API_URL", "")
+    monkeypatch.setenv("HI3D_API_TOKEN", "")
     monkeypatch.setattr(hi3d_api, "configured", lambda: False)
     monkeypatch.setattr(vast_hi3d, "configured", lambda: True)
     monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda emit=None: "http://gpu:8080")

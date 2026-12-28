@@ -202,8 +202,10 @@ def _pool_env(monkeypatch, daemon_url):
     monkeypatch.setenv("HI3D_GPU_POOL", "1")
     monkeypatch.setenv("HI3D_GPU_DAEMON_URL", daemon_url)
     monkeypatch.setenv("HI3D_GPU_DAEMON_AUTOSTART", "0")
-    monkeypatch.delenv("HI3D_API_URL", raising=False)
-    monkeypatch.delenv("HI3D_API_TOKEN", raising=False)
+    # run_job.main() writes these directly; set them so pytest restores them.
+    monkeypatch.setenv("HI3D_GPU_BACKEND", "")
+    monkeypatch.setenv("HI3D_API_URL", "")
+    monkeypatch.setenv("HI3D_API_TOKEN", "")
     monkeypatch.delenv("VAST_API_KEY", raising=False)
     monkeypatch.setenv("HI3D_POLL_SECONDS", "0.02")
     monkeypatch.setenv("HI3D_GPU_HEARTBEAT_SECONDS", "0.01")

@@ -73,6 +73,8 @@ def test_fresh_hi3d_job_calls_generate(monkeypatch, tmp_path):
     import hi3d_api
     import vast_hi3d
 
+    monkeypatch.setenv("HI3D_GPU_BACKEND", "static")
+    monkeypatch.setenv("HI3D_API_URL", "http://gpu.local")
     monkeypatch.setattr(hi3d_api, "configured", lambda: True)
     monkeypatch.setattr(vast_hi3d, "configured", lambda: False)
     monkeypatch.setattr(vast_hi3d, "ensure_ready", lambda **k: "http://gpu.local")
