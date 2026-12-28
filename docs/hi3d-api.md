@@ -105,9 +105,11 @@ the same environment as `modefy.service` (`MODAL_TOKEN_ID` and `MODAL_TOKEN_SECR
 `/app/bake_weights.py` in a Python 3.11 CPU Modal function image (Modal Functions do not
 support the Python 3.10 runtime image used by Sandboxes), verifies the manifest and
 commits the Volume. `doctor` checks the image, Volume, all five weight groups,
-`bake_weights.py --verify` and `baked_in_image: false`; its errors name `build-image` or
-`seed` when those are missing. Modal tokens and the backend are also editable in the
-Modal H200 settings panel; see **Settings panel** below.
+`bake_weights.py --verify`, `baked_in_image: false`, that the one-shot worker
+`/app/modal_job.py` is present (`worker_present: true`), and that `rembg` and
+`onnxruntime` import in the image (`background_removal_present: true`); its errors name
+`build-image` or `seed` when those are missing. Modal tokens and the backend are also
+editable in the Modal H200 settings panel; see **Settings panel** below.
 
 ## HTTP API
 

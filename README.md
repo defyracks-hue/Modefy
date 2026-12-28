@@ -183,7 +183,7 @@ sudo ./install.sh
 
 - `build-image` builds `docker-hi3d/Dockerfile` from the `docker-hi3d` context for `linux/amd64` with `BAKE_WEIGHTS=0` and `FLASH_ATTN_MAX_JOBS=4`, then publishes the named image `modefy-hi3d-runtime`. `BAKE_WEIGHTS` still defaults to `1` for Vast and GHCR builds.
 - `seed` runs a Python 3.11 CPU Modal function (not the Python 3.10 runtime image used by Sandboxes, because Modal Functions do not support it) that runs `/app/bake_weights.py` against the persistent Volume v2 `modefy-hi3d-data`, verifies `bake-manifest.json` and commits the Volume. Re-running `seed` verifies a complete Volume and skips the download.
-- `doctor` prints a JSON report and exits nonzero unless the named image, the Volume, the manifest and all five weight groups pass, `bake_weights.py --verify` passes in a Sandbox, and `baked_in_image` is `false` (the image must not contain `/opt/hi3d-models/Hi3Dv1.0`, `/root/.cache/hy3dgen/bake-manifest.json` or `/opt/u2net-models/u2net.onnx`).
+- `doctor` prints a JSON report and exits nonzero unless the named image, the Volume, the manifest and all five weight groups pass, `bake_weights.py --verify` passes in a Sandbox, `baked_in_image` is `false` (the image must not contain `/opt/hi3d-models/Hi3Dv1.0`, `/root/.cache/hy3dgen/bake-manifest.json` or `/opt/u2net-models/u2net.onnx`), the one-shot worker `/app/modal_job.py` is present (`worker_present: true`), and `rembg` and `onnxruntime` import in the image (`background_removal_present: true`).
 
 Volume v2 layout (mounted at `/data` in the Sandbox):
 

@@ -87,11 +87,13 @@ Modefy's `modal` Hi3D backend builds this Dockerfile without baked weights and r
   ViT-L/14 (3) and `u2net.onnx` (1).
 - `doctor` checks the named image, the Volume,
   `/data/hi3d-jobs/weights/hy3dgen/bake-manifest.json`, the listed size of all five
-  groups, runs `bake_weights.py --verify` in a Sandbox from the named image, and checks
+  groups, runs `bake_weights.py --verify` in a Sandbox from the named image, checks
   that `/opt/hi3d-models/Hi3Dv1.0`, `/root/.cache/hy3dgen/bake-manifest.json` and
-  `/opt/u2net-models/u2net.onnx` are absent (`baked_in_image: false`). It prints JSON and
-  exits nonzero with an error naming `build-image`, `seed` or a missing token when a
-  check fails.
+  `/opt/u2net-models/u2net.onnx` are absent (`baked_in_image: false`), checks that the
+  one-shot worker `/app/modal_job.py` is present (`worker_present: true`), and checks
+  that `rembg` and `onnxruntime` import in the image
+  (`background_removal_present: true`). It prints JSON and exits nonzero with an error
+  naming `build-image`, `seed` or a missing token when a check fails.
 
 Volume v2 layout:
 
