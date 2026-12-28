@@ -868,6 +868,217 @@ def test_hi3d_modal_failure_never_falls_back_to_vast(tmp_path, monkeypatch, caps
     assert not os.path.exists(os.environ["HI3D_VAST_STATE_PATH"])
 
 
+class _DeterministicClock:
+    """Monotonic clock that only moves when modal_hi3d sleeps."""
+
+    def __init__(self, max_sleeps: int = 8):
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self.max_sleeps = max_sleeps
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.sleeps.append(seconds)
+        if len(self.sleeps) > self.max_sleeps:
+            raise AssertionError("timeout polling exceeded the deterministic clock budget")
+
+
+class _NeverExitingSandbox:
+    """Fake Modal Sandbox whose poll() never returns an exit code."""
+
+    def __init__(self, sandbox_id: str, clock: _DeterministicClock):
+        self.object_id = sandbox_id
+        self.name: str | None = None
+        self.poll_times: list[float] = []
+        self.terminate_calls: list[bool] = []
+        self.terminated = False
+        self.clock = clock
+        self.stdout = types.SimpleNamespace(read=lambda: "sandbox stdout tail\n")
+        self.stderr = types.SimpleNamespace(read=lambda: "sandbox stderr tail\n")
+
+    def poll(self):
+        self.poll_times.append(self.clock.now)
+        return None
+
+    def terminate(self, wait: bool = False):
+        self.terminate_calls.append(bool(wait))
+        self.terminated = True
+        return None
+
+    def status(self):
+        if not self.terminated:
+            return types.SimpleNamespace(
+                state_name="running",
+                exit_code=None,
+                termination_reason_name=None,
+                message=None,
+                is_running=True,
+            )
+        return types.SimpleNamespace(
+            state_name="terminated",
+            exit_code=None,
+            termination_reason_name="timeout",
+            message="Sandbox deadline exceeded",
+            is_running=False,
+        )
+
+
+def _fake_timeout_modal(clock: _DeterministicClock):
+    state = {"create_calls": [], "sandbox": None}
+    volume = types.SimpleNamespace()
+    volume.files = {"hi3d-jobs/weights/hy3dgen/bake-manifest.json": b'{"version": 1}'}
+    volume.uploaded = []
+    volume.remove_calls = []
+
+    class Batch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def put_file(self, local_file, remote_path):
+            key = str(remote_path).lstrip("/")
+            volume.files[key] = Path(local_file).read_bytes()
+            volume.uploaded.append(key)
+
+    def read_file(path):
+        key = str(path).lstrip("/")
+        if key not in volume.files:
+            raise FileNotFoundError(key)
+        data = volume.files[key]
+        return iter(data[i : i + 4] for i in range(0, len(data), 4))
+
+    def listdir(path, recursive=False):
+        prefix = str(path).rstrip("/")
+        return [
+            types.SimpleNamespace(path=key, size=len(value))
+            for key, value in sorted(volume.files.items())
+            if key == prefix or key.startswith(prefix + "/")
+        ]
+
+    def remove_file(path, recursive=False):
+        prefix = str(path).rstrip("/")
+        volume.remove_calls.append((prefix, recursive))
+        for key in list(volume.files):
+            if key == prefix or (recursive and key.startswith(prefix + "/")):
+                del volume.files[key]
+
+    volume.batch_upload = lambda force=False: Batch()
+    volume.read_file = read_file
+    volume.listdir = listdir
+    volume.remove_file = remove_file
+
+    def volume_from_name(name, create_if_missing=False, version=None, **kwargs):
+        return volume
+
+    def app_lookup(name, create_if_missing=False, **kwargs):
+        return types.SimpleNamespace(name=name)
+
+    def image_from_name(name, **kwargs):
+        return types.SimpleNamespace(name=name)
+
+    def sandbox_create(*args, **kwargs):
+        state["create_calls"].append({"args": list(args), "kwargs": kwargs})
+        sandbox = _NeverExitingSandbox("sb-timeout-1", clock)
+        sandbox.name = kwargs.get("name")
+        state["sandbox"] = sandbox
+        return sandbox
+
+    fake = types.ModuleType("modal")
+    fake.Volume = types.SimpleNamespace(from_name=volume_from_name)
+    fake.App = types.SimpleNamespace(lookup=app_lookup)
+    fake.Image = types.SimpleNamespace(from_name=image_from_name)
+    fake.Sandbox = types.SimpleNamespace(create=sandbox_create)
+    return fake, state, volume
+
+
+def test_modal_hi3d_hard_timeout_terminates_once_and_writes_failure_log(tmp_path, monkeypatch, capsys):
+    job_id = "timeoutjob1"
+    job_dir = tmp_path / job_id
+    input_path = _write_png(job_dir / "input.png")
+    provider_calls = _forbid_gpu(monkeypatch)
+    monkeypatch.setenv("VAST_API_KEY", "vast-should-not-run")
+    monkeypatch.setenv("HI3D_VAST_IMAGE", "ghcr.io/should/not:run")
+    monkeypatch.setenv("HI3D_API_URL", "http://static.should.not:18188")
+    timeout_s = 30
+    monkeypatch.setenv("MODAL_POLL_SECONDS", "60")
+
+    clock = _DeterministicClock()
+    fake_modal, state, volume = _fake_timeout_modal(clock)
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setattr(
+        modal_hi3d,
+        "time",
+        types.SimpleNamespace(time=lambda: 1000.0, monotonic=clock.monotonic, sleep=clock.sleep),
+    )
+
+    rc = modal_hi3d.main(
+        [
+            "run",
+            "--job-id",
+            job_id,
+            "--input",
+            str(input_path),
+            "--job-dir",
+            str(job_dir),
+            "--settings-json",
+            json.dumps({"resolution": 512, "scheduler": "euler"}),
+            "--timeout",
+            str(timeout_s),
+        ]
+    )
+
+    assert rc == 1
+    deadline = timeout_s + modal_hi3d.WAIT_GRACE_SECONDS
+    expected_error = f"Sandbox sb-timeout-1 did not finish within {deadline}s"
+    sandbox = state["sandbox"]
+    assert sandbox is not None
+    assert len(state["create_calls"]) == 1
+    assert state["create_calls"][0]["kwargs"]["timeout"] == timeout_s
+    assert state["create_calls"][0]["kwargs"]["gpu"] == "H200"
+    assert len(sandbox.poll_times) >= 2
+    assert clock.now > deadline
+    assert sandbox.terminate_calls == [True]
+    assert sandbox.terminated is True
+    assert volume.uploaded == [f"hi3d-jobs/{job_id}/input.png"]
+
+    sidecar = modal_hi3d.read_sidecar(job_dir)
+    assert sidecar is not None
+    assert sidecar["state"] == "terminated"
+    assert sidecar["sandboxId"] == "sb-timeout-1"
+    assert sidecar["timeout"] == timeout_s
+    assert sidecar["exitCode"] is None
+    assert sidecar["error"].startswith("ModalJobError: ")
+    assert expected_error in sidecar["error"]
+
+    failure_log = job_dir / modal_hi3d.FAILURE_LOG_NAME
+    assert failure_log.is_file()
+    text = failure_log.read_text(encoding="utf-8")
+    assert expected_error in text
+    assert "--- stdout ---" in text
+    assert "sandbox stdout tail" in text
+    assert "--- stderr ---" in text
+    assert "sandbox stderr tail" in text
+    assert '"state": "terminated"' in text
+    assert '"terminationReason": "timeout"' in text
+
+    out = capsys.readouterr()
+    assert "@@ERROR" in out.out
+    assert expected_error in out.out
+    assert expected_error in out.err
+
+    assert provider_calls == []
+    assert not os.path.exists(os.environ["HI3D_VAST_STATE_PATH"])
+    assert not (job_dir / "hi3d_refined.glb").exists()
+    assert not (job_dir / "hi3d_remote.json").exists()
+    assert volume.remove_calls == [(f"hi3d-jobs/{job_id}", True)]
+    assert not [key for key in volume.files if key.startswith(f"hi3d-jobs/{job_id}/")]
+
+
 @pytest.mark.parametrize("kind", ["missing", "directory", "noexec"])
 def test_hi3d_modal_missing_or_malformed_modal_py_fails_without_vast(tmp_path, monkeypatch, capsys, kind):
     job_dir, image = _setup_hi3d_job(tmp_path)
