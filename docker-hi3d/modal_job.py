@@ -103,7 +103,11 @@ def run_worker(
     with server._jobs_lock:
         server._jobs[job_id] = job
     try:
-        job = server.run_one_job(job, output_path=output_path)
+        os.environ["HI3D_ONE_SHOT"] = "1"
+        try:
+            job = server.run_one_job(job, output_path=output_path)
+        finally:
+            os.environ.pop("HI3D_ONE_SHOT", None)
     except Exception as exc:
         # run_one_job records pipeline failures itself; anything raised outside
         # its try block must still leave a failure record on the Volume.

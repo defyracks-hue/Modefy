@@ -504,24 +504,33 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     started = time.time()
     faces_before = int(len(mesh.faces))
     report: dict[str, Any] = {"facesBefore": faces_before}
+    step_times: dict[str, float] = {}
 
+    def _step(name: str, step_started: float) -> float:
+        now = time.time()
+        step_times[name] = round(now - step_started, 2)
+        return now
+
+    step_started = time.time()
     result, dropped_planes = filter_planes(mesh)
     report["planesRemoved"] = int(dropped_planes)
+    step_started = _step("filter_planes_s", step_started)
 
     result, specks = drop_specks(result)
     report["specksRemoved"] = int(specks)
+    step_started = _step("drop_specks_s", step_started)
 
     result, applied = clean(result)
     report["filters"] = applied
+    step_started = _step("clean_s", step_started)
 
     result, repair = repair_surface(result)
     report.update(repair)
+    step_started = _step("repair_surface_s", step_started)
 
-    # Closing holes adds faces with an arbitrary winding (a real job came back with
-    # 2,671 same-direction edges), and trimesh's own repair would then walk all 2M
-    # faces on the host for 15 minutes. Orient here, where the mesh is prepared.
     result, oriented = orient_faces(result)
     report["orient"] = oriented
+    step_started = _step("orient_s", step_started)
 
     rough, measured = needs_smoothing(result)
     report["roughness"] = measured
@@ -530,6 +539,7 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
         report.update(smoothing)
     else:
         report["smoothing"] = "skipped: surface already smooth"
+    step_started = _step("smooth_s", step_started)
 
     closed_enough, closure = clipped_surface(result)
     report["closure"] = closure
@@ -542,30 +552,26 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
             "fromFaces": int(len(repaired.faces)),
         }
     report["inPlaceRepair"] = "voxel" not in report
+    step_started = _step("closure_s", step_started)
 
     result, decimator = decimate(result, int(target_faces))
     report["decimator"] = decimator
     if decimator:
         try:
-            # Fast simplification can leave boundary loops; trimesh's fill winds
-            # the new faces against the hole, unlike pymeshlab's close_holes, which
-            # left the decimated surface with thousands of same-direction edges.
             trimesh.repair.fill_holes(result)
         except Exception:
             pass
         result, reoriented = orient_faces(result)
         report["orientAfterDecimate"] = reoriented
+    step_started = _step("decimate_s", step_started)
 
     result.update_faces(result.nondegenerate_faces())
     result.remove_unreferenced_vertices()
     report["facesAfter"] = int(len(result.faces))
     report["watertight"] = bool(result.is_watertight and result.is_winding_consistent)
     report["windingConsistent"] = bool(result.is_winding_consistent)
-    # The GPU has already run the print prep; the host only scales, cuts the base
-    # and writes the artifacts. Running its clean again can only damage a mesh
-    # the decimator produced, and on a pre-decimation artifact it used to cost
-    # minutes.
     report["hostClean"] = False
     report["printReady"] = bool(report["watertight"] or report["inPlaceRepair"])
+    report["timings"] = step_times
     report["seconds"] = round(time.time() - started, 2)
     return result, report

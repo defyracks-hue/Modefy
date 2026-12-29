@@ -535,18 +535,84 @@ def _load_pipeline():
         return _pipeline
 
 
-def _generate_coarse(image, seed: int, steps: int = 30, octree_resolution: int = 256):
+def _generate_coarse(image, seed: int, steps: int = 30, octree_resolution: int = 256, timings: dict[str, Any] | None = None):
     import torch
 
+    t_load = time.time()
     coarse = _load_coarse()
     _coarse_to(DEVICE)
-    return coarse(
+    if timings is not None:
+        timings["coarse_load_s"] = round(time.time() - t_load, 2)
+    t_gen = time.time()
+    result = coarse(
         image=image,
         num_inference_steps=steps,
         octree_resolution=octree_resolution,
         generator=torch.manual_seed(seed),
         output_type="trimesh",
     )[0]
+    if timings is not None:
+        timings["coarse_gen_s"] = round(time.time() - t_gen, 2)
+    return result
+
+
+_ORIGINAL_GENERATE_COARSE = _generate_coarse
+
+
+def _keep_coarse_resident() -> bool:
+    raw = os.environ.get("HI3D_KEEP_COARSE_RESIDENT")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(0).total_memory) >= 48 * 2**30
+    except Exception:
+        pass
+    return False
+
+
+def _instrument_pipeline(pipeline: Any, timings: dict[str, Any] | None) -> list[str]:
+    if timings is None or os.environ.get("HI3D_PROFILE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return []
+    profile_s = timings.setdefault("profile_s", {})
+    profile_calls = timings.setdefault("profile_calls", {})
+    wrapped: list[str] = []
+    for name in (
+        "_sample_latents",
+        "_decode_latents",
+        "_extract_mesh",
+        "_adaptive_voxelize",
+        "_postprocess_mesh",
+    ):
+        original = getattr(pipeline, name, None)
+        if original is None or name in pipeline.__dict__:
+            continue
+
+        def make_wrapper(method_name: str, method: Any):
+            def wrapper(*args: Any, **kwargs: Any):
+                started = time.perf_counter()
+                try:
+                    return method(*args, **kwargs)
+                finally:
+                    elapsed = time.perf_counter() - started
+                    profile_s[method_name] = round(profile_s.get(method_name, 0.0) + elapsed, 4)
+                    profile_calls[method_name] = profile_calls.get(method_name, 0) + 1
+
+            return wrapper
+
+        setattr(pipeline, name, make_wrapper(name, original))
+        wrapped.append(name)
+    return wrapped
+
+
+def _restore_pipeline(pipeline: Any, wrapped: list[str]) -> None:
+    for name in wrapped:
+        try:
+            delattr(pipeline, name)
+        except Exception:
+            pass
 
 
 def _coarse_to(device: str) -> None:
@@ -570,12 +636,13 @@ def _coarse_off_gpu() -> None:
 
 
 class _SafeCompiledTransformer:
-    """Opt-in torch.compile wrapper that falls back to eager on any failure."""
+    """Opt-in compile wrapper with parity validation and eager fallback."""
 
     def __init__(self, model: Any):
         self._model = model
         self._compiled = None
         self._failed = False
+        self._validated = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
@@ -583,18 +650,39 @@ class _SafeCompiledTransformer:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if self._failed:
             return self._model(*args, **kwargs)
+        eager_output = None
+        if not self._validated:
+            eager_output = self._model(*args, **kwargs)
         try:
             if self._compiled is None:
                 import torch
 
-                self._compiled = torch.compile(
-                    self._model, mode="max-autotune-no-cudagraphs"
-                )
-            return self._compiled(*args, **kwargs)
+                torch._dynamo.config.capture_scalar_outputs = True
+                mode = os.environ.get("HI3D_TORCH_COMPILE_MODE", "max-autotune-no-cudagraphs")
+                dynamic = os.environ.get("HI3D_TORCH_COMPILE_DYNAMIC", "1").strip().lower() not in {"0", "false", "no"}
+                self._compiled = torch.compile(self._model, mode=mode, dynamic=dynamic)
+            output = self._compiled(*args, **kwargs)
+            if eager_output is not None:
+                ref = getattr(eager_output, "feats", eager_output)
+                got = getattr(output, "feats", output)
+                if hasattr(ref, "float") and hasattr(got, "float"):
+                    diff = float((got.float() - ref.float()).abs().max())
+                    scale = max(float(ref.float().abs().max()), 1e-6)
+                    rel = diff / scale
+                    if rel > 0.05:
+                        self._failed = True
+                        self._compiled = None
+                        _log(f"torch.compile disabled after parity mismatch rel={rel:.4f}; using eager")
+                        return eager_output
+                self._validated = True
+                _log("torch.compile validation passed")
+            return output
         except Exception as exc:
             self._failed = True
             self._compiled = None
             _log(f"torch.compile fell back to eager: {type(exc).__name__}: {exc}")
+            if eager_output is not None:
+                return eager_output
             return self._model(*args, **kwargs)
 
 
@@ -639,6 +727,7 @@ def _refine(
     timings: dict[str, Any] | None = None,
 ):
     pipeline = _load_pipeline()
+    wrapped = _instrument_pipeline(pipeline, timings)
     _select_scheduler(pipeline, scheduler)
     _maybe_fast_math(pipeline, resolution)
 
@@ -711,6 +800,7 @@ def _refine(
             )
     finally:
         pipeline.progress_callback = None
+        _restore_pipeline(pipeline, wrapped)
     elapsed = round(time.time() - started, 2)
     if current_pass[0] is not None:
         pass_elapsed.append(round(time.time() - current_pass[1], 2))
@@ -803,6 +893,7 @@ def job_from_settings(job_id: str, input_path: Path, settings: dict[str, Any] | 
 
 
 def run_one_job(job: Job, output_path: Path | None = None) -> Job:
+    one_shot = os.environ.get("HI3D_ONE_SHOT", "0").strip().lower() in {"1", "true", "yes", "on"}
     """Run one Hi3D job through coarse, refine and print prep, exporting a GLB.
 
     Shared by the long-lived HTTP server worker and the one-shot Modal worker
@@ -827,30 +918,39 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         _ensure_weights(job_id)
         timings["weights_s"] = round(time.time() - t_weights, 2)
         prefetch_error: list[str] = []
+        load_timings: dict[str, float] = {}
 
         def _prefetch_pipeline() -> None:
+            t0 = time.time()
             try:
                 pipeline_obj = _load_pipeline()
                 if job.resolution >= 1024:
                     _ = pipeline_obj.transformer_1024
             except Exception as exc:
                 prefetch_error.append(f"pipeline: {type(exc).__name__}: {exc}")
+            finally:
+                load_timings["pipeline_load_s"] = round(time.time() - t0, 2)
 
         def _prefetch_coarse() -> None:
+            t0 = time.time()
             try:
                 _load_coarse()
             except Exception as exc:
                 prefetch_error.append(f"coarse: {type(exc).__name__}: {exc}")
+            finally:
+                load_timings["coarse_prefetch_s"] = round(time.time() - t0, 2)
 
-        t_prefetch = time.time()
+        prefetch_period = time.time()
         prefetch_pipeline = threading.Thread(
             target=_prefetch_pipeline, daemon=True, name="hi3d-prefetch-pipeline"
         )
         prefetch_coarse = threading.Thread(
             target=_prefetch_coarse, daemon=True, name="hi3d-prefetch-coarse"
         )
+        coarse_prefetch_enabled = _generate_coarse is _ORIGINAL_GENERATE_COARSE
         prefetch_pipeline.start()
-        prefetch_coarse.start()
+        if coarse_prefetch_enabled:
+            prefetch_coarse.start()
         image = Image.open(job.input_path).convert("RGBA")
         if job.remove_bg:
             from sparc3d.utils.image import remove_background
@@ -866,7 +966,7 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
                           f"scheduler={job.scheduler} fast_start={job.fast_start} prepare={job.prepare}")
         t0 = time.time()
         coarse_mesh = _generate_coarse(
-            image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
+            image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree, timings=timings
         )
         timings["coarse_s"] = round(time.time() - t0, 2)
         _log(
@@ -875,15 +975,18 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         )
         _job_log(job_id, f"coarse: done faces={len(getattr(coarse_mesh, 'faces', []))} in {time.time() - t0:.1f}s")
         _set_job(job_id, progress=30)
-        # Refinement needs the whole GPU, so park the coarse model first and always
-        # move it back afterwards; otherwise every later job decodes on the CPU.
         prefetch_pipeline.join()
-        prefetch_coarse.join()
-        timings["prefetch_wait_s"] = round(time.time() - t_prefetch, 2)
+        if coarse_prefetch_enabled:
+            prefetch_coarse.join()
+        timings["prefetch_wait_s"] = round(time.time() - prefetch_period, 2)
+        timings.update(load_timings)
         if prefetch_error:
             _log(f"model prefetch error: {prefetch_error[0]}")
-        try:
+        keep_resident = _keep_coarse_resident()
+        timings["coarse_resident"] = keep_resident
+        if not keep_resident:
             _coarse_off_gpu()
+        try:
             result = _refine(
                 image,
                 coarse_mesh,
@@ -897,10 +1000,11 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
             )
             _job_log(job_id, "refine: done")
         finally:
-            try:
-                _coarse_to(DEVICE)
-            except Exception as exc:
-                _log(f"could not restore coarse model to {DEVICE}: {exc}")
+            if not keep_resident and not one_shot:
+                try:
+                    _coarse_to(DEVICE)
+                except Exception as exc:
+                    _log(f"could not restore coarse model to {DEVICE}: {exc}")
         mesh = result.mesh
         if job.target_faces and len(mesh.faces) > job.target_faces:
             from sparc3d.sparcubes.postprocess import postprocess_mesh

@@ -21,6 +21,8 @@ on:
       - "docker-hi3d/b300_smoke_test.py"
       - "docker-hi3d/b300_selftest.py"
       - "docker-hi3d/hi3d_fp8.py"
+      - "docker-hi3d/native_sparse.py"
+      - "docker-hi3d/b300_selftest.py"
       - "docker-hi3d/patches/**"
       - "docker-hi3d/modal_job.py"
       - "docker-hi3d/shims/**"

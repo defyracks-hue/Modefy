@@ -47,6 +47,27 @@ def main() -> int:
     except Exception as exc:
         _log(f"warmup failed after {time.time() - started:.1f}s: {type(exc).__name__}: {exc}")
         return 0
+    try:
+        import native_sparse
+
+        x = torch.randn(128, 128, device="cuda", dtype=torch.float16)
+        w = native_sparse.pack_weight(torch.randn(128, 3, 3, 3, 128, device="cuda", dtype=torch.float16))
+        src = torch.zeros((27, 128), device="cuda", dtype=torch.int32)
+        src += torch.arange(128, device="cuda", dtype=torch.int32)
+        native_sparse.triton_subm_conv3d(x, w, None, src)
+        torch.cuda.synchronize()
+        _log("native sparse kernel warm")
+    except Exception as exc:
+        _log(f"native sparse warmup skipped: {type(exc).__name__}: {exc}")
+    try:
+        import hi3d_fp8
+
+        qx = torch.randn(64, 256, device="cuda", dtype=torch.float16)
+        hi3d_fp8.row_quantize(qx)
+        torch.cuda.synchronize()
+        _log("fp8 quantization kernel warm")
+    except Exception as exc:
+        _log(f"fp8 quant warmup skipped: {type(exc).__name__}: {exc}")
     return 0
 
 

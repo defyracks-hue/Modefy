@@ -37,8 +37,10 @@ def check_imports() -> None:
     import cv2  # noqa: F401
     import diffusers
     import flash_attn
+    import hi3d_fp8  # noqa: F401
     import huggingface_hub
     import fast_simplification  # noqa: F401
+    import native_sparse  # noqa: F401
     import pymeshlab  # noqa: F401
     import rembg  # noqa: F401
     import spconv

@@ -16,6 +16,7 @@ large-input path.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -237,6 +238,9 @@ class SubMConv3d(nn.Module):
         self.output_padding = (0, 0, 0)
         self.indice_key = indice_key
         self.groups = 1
+        self._native_weight = None
+        self._native_key = None
+        self._native_failed = False
 
         weight = torch.empty(self.out_channels, *self.kernel_size, self.in_channels)
         nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
@@ -287,6 +291,47 @@ class SubMConv3d(nn.Module):
     def forward(self, input: SparseConvTensor) -> SparseConvTensor:
         data = self._indice_data(input)
         features = input.features
+        backend = os.environ.get("HI3D_SPARSE_BACKEND", "auto").strip().lower()
+        use_native = (
+            backend != "shim"
+            and not self._native_failed
+            and features.is_cuda
+            and features.dtype in (torch.float16, torch.bfloat16)
+            and self.weight.dtype == features.dtype
+            and features.shape[0] >= 16
+            and self.in_channels <= int(os.environ.get("HI3D_SPARSE_MAX_CIN", "2048"))
+        )
+        if use_native:
+            try:
+                from native_sparse import build_dense_sources, native_subm_conv3d, pack_weight
+
+                counts = getattr(data, "_counts_list", None)
+                if counts is None:
+                    counts = data.indice_pair_num.tolist()
+                    data._counts_list = counts
+                sources = getattr(data, "_dense_sources", None)
+                if sources is None:
+                    sources = build_dense_sources(data.indice_pairs, counts, features.shape[0])
+                    data._dense_sources = sources
+                key = (self.weight.data_ptr(), self.weight._version, self.weight.device)
+                if self._native_key != key or self._native_weight is None:
+                    self._native_weight = pack_weight(self.weight.detach())
+                    self._native_key = key
+                output = native_subm_conv3d(
+                    features.contiguous(), self._native_weight, self.bias, sources
+                )
+                result = input.replace_feature(output)
+                result.indices = data.out_indices
+                return result
+            except Exception:
+                self._native_failed = True
+                if os.environ.get("HI3D_SPARSE_DEBUG"):
+                    import traceback
+                    traceback.print_exc()
+        counts = getattr(data, "_counts_list", None)
+        if counts is None:
+            counts = data.indice_pair_num.tolist()
+            data._counts_list = counts
         weight = self.weight.reshape(self.out_channels, -1, self.in_channels)
         volume = weight.shape[1]
         center = volume // 2
@@ -296,7 +341,7 @@ class SubMConv3d(nn.Module):
         for offset in range(volume):
             if offset == center:
                 continue
-            count = int(data.indice_pair_num[offset])
+            count = int(counts[offset])
             if count == 0:
                 continue
             source = data.indice_pairs[0, offset, :count].long()

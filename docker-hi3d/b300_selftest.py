@@ -38,6 +38,33 @@ def main() -> int:
         print("SELFTEST_FAIL sdpa", type(exc).__name__, exc, flush=True)
         return 1
 
+    try:
+        import native_sparse
+
+        torch.manual_seed(1)
+        n, cin, cout = 256, 128, 128
+        feats = torch.randn(n, cin, device="cuda", dtype=torch.float16)
+        weight = torch.randn(cout, 3, 3, 3, cin, device="cuda", dtype=torch.float16)
+        packed = native_sparse.pack_weight(weight)
+        sources = torch.full((27, n), -1, dtype=torch.int32, device="cuda")
+        sources[13] = torch.arange(n, dtype=torch.int32, device="cuda")
+        mask = torch.rand(27, n, device="cuda") < 0.3
+        sources = torch.where(mask, torch.randint(0, n, (27, n), device="cuda", dtype=torch.int32), sources)
+        bias = torch.randn(cout, device="cuda", dtype=torch.float16)
+        ref = native_sparse.dense_subm_conv3d(feats, packed, bias, sources)
+        out = native_sparse.triton_subm_conv3d(feats, packed, bias, sources)
+        torch.cuda.synchronize()
+        diff = float((out.float() - ref.float()).abs().max())
+        scale = max(float(ref.float().abs().max()), 1e-6)
+        print("SPARSE_NATIVE maxdiff=", round(diff, 5), "rel=", round(diff / scale, 5), flush=True)
+        if diff / scale > 0.005:
+            print("SELFTEST_FAIL native sparse mismatch", flush=True)
+            return 1
+        print("SPARSE_NATIVE_OK", flush=True)
+    except Exception as exc:
+        print("SELFTEST_FAIL native sparse", type(exc).__name__, exc, flush=True)
+        return 1
+
     # FP8 linear probe against the fp16 reference.
     try:
         from hi3d_fp8 import FP8Linear
