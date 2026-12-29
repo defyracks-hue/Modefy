@@ -73,8 +73,9 @@ FAST_LOAD_TRANSFORMER = '''def load_transformer(root: Path, artifact_name: str) 
         try:
             with torch.device("meta"):
                 model = Sparc3DTransformer(config)
-            state = load_file(str(artifact / "model.safetensors"), device="cuda")
+            state = load_file(str(artifact / "model.safetensors"), device="cpu")
             model.load_state_dict(state, strict=True, assign=True)
+            del state
             for module in model.modules():
                 freqs = getattr(module, "freqs", None)
                 if freqs is not None and freqs.is_meta:
@@ -87,8 +88,7 @@ FAST_LOAD_TRANSFORMER = '''def load_transformer(root: Path, artifact_name: str) 
             ]
             if leftovers:
                 raise RuntimeError(f"meta tensors remain after loading: {leftovers[:4]}")
-            del state
-            return model.eval()
+            return model.to("cuda").eval()
         except Exception:
             gc.collect()
             torch.cuda.empty_cache()
@@ -115,12 +115,12 @@ HUNYUAN_FAST = '''        logger.info(f"Loading model from {ckpt_path}")
             try:
                 import safetensors.torch
 
-                gpu_ckpt = safetensors.torch.load_file(ckpt_path, device="cuda")
+                cpu_ckpt = safetensors.torch.load_file(ckpt_path, device="cpu")
                 parsed = {}
-                for key, value in gpu_ckpt.items():
+                for key, value in cpu_ckpt.items():
                     model_name = key.split(".")[0]
                     parsed.setdefault(model_name, {})[key[len(model_name) + 1:]] = value
-                del gpu_ckpt
+                del cpu_ckpt
                 if "model" not in parsed or "conditioner" not in parsed:
                     raise RuntimeError("checkpoint is missing model or conditioner weights")
                 with torch.device("meta"):
