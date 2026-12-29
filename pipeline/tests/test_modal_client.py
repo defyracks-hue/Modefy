@@ -467,7 +467,7 @@ class ModalRunnerTest(unittest.TestCase):
             {"registry": "ghcr.io/defyracks-hue/modefy-hi3d:b300"},
         )
         self.assertEqual(kwargs["env"]["HI3D_CFG_BATCH"], "1")
-        self.assertEqual(kwargs["env"]["HI3D_FP8"], "1")
+        self.assertEqual(kwargs["env"]["HI3D_FP8"], "0")
         self.assertIn("flash", kwargs["env"]["HI3D_SDPA_BACKENDS"])
         self.assertEqual(kwargs["env"]["HI3D_TIMING"], "1")
 

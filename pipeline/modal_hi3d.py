@@ -281,7 +281,7 @@ def job_env(gpu: str | None = None) -> dict[str, str]:
     if (gpu or modal_gpu()) == "B300":
         env.setdefault("HI3D_CFG_BATCH", "1")
         env.setdefault("HI3D_SDPA_BACKENDS", "flash,cudnn,efficient,math")
-        env.setdefault("HI3D_FP8", "1")
+        env.setdefault("HI3D_FP8", os.environ.get("HI3D_FP8", "0"))
     return env
 
 
