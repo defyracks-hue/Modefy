@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import builtins
 import json
 import hmac
 import os
@@ -22,6 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+if not hasattr(builtins, "_hi3d_meta_lock"):
+    builtins._hi3d_meta_lock = threading.RLock()
 
 DATA_DIR = Path(os.environ.get("HI3D_DATA_DIR", "/data/hi3d-jobs"))
 # Triton keeps its JIT-compiled kernels here. Defaulting it under the data volume
@@ -557,6 +561,15 @@ def _materialize_transformer(transformer: Any) -> Any:
     return transformer
 
 
+def _with_meta_lock(fn: Any) -> Any:
+    lock = getattr(builtins, "_hi3d_meta_lock", None)
+    if lock is None:
+        lock = threading.RLock()
+        builtins._hi3d_meta_lock = lock
+    with lock:
+        return fn()
+
+
 def _prefetch_transformers(pipeline: Any, job: Job) -> None:
     loaders = []
     if not (job.fast_start and job.resolution >= 1024):
@@ -598,12 +611,14 @@ def _load_pipeline():
         )
         offload = _resolve_offload()
         tasks: dict[str, Any] = {
-            "vae": lambda: loader.load_vae(root),
-            "conditioner": lambda: loader.load_conditioner(
-                cache_dir=None,
-                local_files_only=LOCAL_FILES_ONLY,
-                dino_model_id=DINO_MODEL_ID or None,
-                clip_model_id=CLIP_MODEL_ID or None,
+            "vae": lambda: _with_meta_lock(lambda: loader.load_vae(root)),
+            "conditioner": lambda: _with_meta_lock(
+                lambda: loader.load_conditioner(
+                    cache_dir=None,
+                    local_files_only=LOCAL_FILES_ONLY,
+                    dino_model_id=DINO_MODEL_ID or None,
+                    clip_model_id=CLIP_MODEL_ID or None,
+                )
             ),
             "scheduler": lambda: loader.load_scheduler(root),
         }
@@ -826,6 +841,49 @@ def _maybe_fast_math(pipeline: Any, resolution: int, fast_start: bool = False) -
         _log("torch.compile wrapper enabled for transformer passes (eager fallback on error)")
 
 
+def _compute_condition(pipeline: Any, image: Any) -> Any:
+    from sparc3d.utils.image import prepare_image
+
+    return pipeline.conditioner(prepare_image(image)).to(pipeline._device)
+
+
+def _refine_from_condition(
+    pipeline: Any,
+    condition: Any,
+    coarse_mesh: Any,
+    resolution: int,
+    steps: int,
+    seed: int,
+    start_res: int,
+) -> Any:
+    import torch
+    from sparc3d.pipelines.sparc3d_pipeline import PASS_BUDGETS, STRUCTURE_RESOLUTIONS
+    from sparc3d.sparcubes.postprocess import validate_mesh
+
+    with torch.inference_mode():
+        mesh0 = validate_mesh(coarse_mesh)
+        idx = STRUCTURE_RESOLUTIONS.index(start_res)
+        coords = pipeline._adaptive_voxelize(mesh0, start_res, PASS_BUDGETS[idx])
+        generator = pipeline._resolve_generator(None, seed)
+        return pipeline._run_refinement(
+            condition,
+            coords,
+            structure_resolution=start_res,
+            resolution=resolution,
+            num_inference_steps=steps,
+            generator=generator,
+        )
+
+
+def _run_startup_warmup() -> None:
+    try:
+        import warm_triton
+
+        warm_triton.main()
+    except Exception as exc:
+        _log(f"startup warmup skipped: {type(exc).__name__}: {exc}")
+
+
 def _refine(
     image,
     coarse_mesh,
@@ -836,6 +894,7 @@ def _refine(
     scheduler: str = "heun",
     fast_start: bool = False,
     timings: dict[str, Any] | None = None,
+    condition: Any | None = None,
 ):
     pipeline = _load_pipeline()
     wrapped = _instrument_pipeline(pipeline, timings)
@@ -878,37 +937,40 @@ def _refine(
         result = None
         if fast_start and resolution >= 1024:
             try:
-                from sparc3d.pipelines.sparc3d_pipeline import PASS_BUDGETS, STRUCTURE_RESOLUTIONS
-                from sparc3d.sparcubes.postprocess import validate_mesh
-                from sparc3d.utils.image import prepare_image
-
-                mesh0 = validate_mesh(coarse_mesh)
-                prepared = prepare_image(image)
-                condition = pipeline.conditioner(prepared).to(pipeline._device)
-                start_res = 128
-                idx = STRUCTURE_RESOLUTIONS.index(start_res)
-                coords = pipeline._adaptive_voxelize(mesh0, start_res, PASS_BUDGETS[idx])
-                generator = pipeline._resolve_generator(None, seed)
-                result = pipeline._run_refinement(
+                if condition is None:
+                    condition = _compute_condition(pipeline, image)
+                result = _refine_from_condition(
+                    pipeline,
                     condition,
-                    coords,
-                    structure_resolution=start_res,
-                    resolution=resolution,
-                    num_inference_steps=steps,
-                    generator=generator,
+                    coarse_mesh,
+                    resolution,
+                    steps,
+                    seed,
+                    128,
                 )
                 _log(f"fast start: skipped the 512 pass job={job_id}")
             except Exception as exc:
                 _log(f"fast start failed job={job_id} ({type(exc).__name__}: {exc}); running full ladder")
                 result = None
         if result is None:
-            result = pipeline(
-                image,
-                coarse_mesh,
-                resolution=resolution,
-                num_inference_steps=steps,
-                seed=seed,
-            )
+            if condition is not None:
+                result = _refine_from_condition(
+                    pipeline,
+                    condition,
+                    coarse_mesh,
+                    resolution,
+                    steps,
+                    seed,
+                    64,
+                )
+            else:
+                result = pipeline(
+                    image,
+                    coarse_mesh,
+                    resolution=resolution,
+                    num_inference_steps=steps,
+                    seed=seed,
+                )
     finally:
         pipeline.progress_callback = None
         _restore_pipeline(pipeline, wrapped)
@@ -1030,6 +1092,14 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         timings["weights_s"] = round(time.time() - t_weights, 2)
         prefetch_error: list[str] = []
         load_timings: dict[str, float] = {}
+        warmup_enabled = os.environ.get("HI3D_JOB_WARMUP", "0").strip().lower() in {"1", "true", "yes", "on"}
+        warmup_started = time.time()
+        warmup_thread = None
+        if warmup_enabled:
+            warmup_thread = threading.Thread(
+                target=_run_startup_warmup, daemon=True, name="hi3d-startup-warmup"
+            )
+            warmup_thread.start()
 
         def _prefetch_pipeline() -> None:
             t0 = time.time()
@@ -1074,6 +1144,26 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
                           f"coarse_steps={job.coarse_steps} coarse_octree={job.coarse_octree} "
                           f"remove_bg={job.remove_bg} target_faces={job.target_faces} seed={job.seed} "
                           f"scheduler={job.scheduler} fast_start={job.fast_start} prepare={job.prepare}")
+        condition_result: dict[str, Any] = {}
+        condition_thread = None
+        condition_started = time.time()
+        overlap_enabled = os.environ.get("HI3D_JOB_OVERLAP", "1").strip().lower() not in {"0", "false", "no", "off"}
+        if overlap_enabled:
+            def _prefetch_condition() -> None:
+                try:
+                    if _resolve_offload():
+                        condition_result["skipped"] = True
+                        return
+                    condition_result["value"] = _compute_condition(_load_pipeline(), image)
+                except Exception as exc:
+                    condition_result["error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    condition_result["s"] = round(time.time() - condition_started, 2)
+
+            condition_thread = threading.Thread(
+                target=_prefetch_condition, daemon=True, name="hi3d-prefetch-condition"
+            )
+            condition_thread.start()
         t0 = time.time()
         coarse_mesh = _generate_coarse(
             image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree, timings=timings
@@ -1092,6 +1182,15 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         timings.update(load_timings)
         if prefetch_error:
             _log(f"model prefetch error: {prefetch_error[0]}")
+        if condition_thread is not None:
+            condition_thread.join()
+            if "s" in condition_result:
+                timings["condition_precompute_s"] = condition_result["s"]
+            if "error" in condition_result:
+                _log(f"condition precompute failed: {condition_result['error']}")
+        if warmup_thread is not None:
+            warmup_thread.join()
+            timings["startup_warmup_s"] = round(time.time() - warmup_started, 2)
         keep_resident = _keep_coarse_resident()
         timings["coarse_resident"] = keep_resident
         if not keep_resident:
@@ -1107,6 +1206,7 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
                 job.scheduler,
                 fast_start=job.fast_start,
                 timings=timings,
+                condition=condition_result.get("value"),
             )
             _job_log(job_id, "refine: done")
         finally:

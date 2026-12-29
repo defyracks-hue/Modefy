@@ -285,6 +285,8 @@ def job_env(gpu: str | None = None) -> dict[str, str]:
         env.setdefault("HI3D_FP8", os.environ.get("HI3D_FP8", "0"))
         env.setdefault("HI3D_TORCH_COMPILE", os.environ.get("HI3D_TORCH_COMPILE", "0"))
         env.setdefault("HI3D_FAST_LOAD", os.environ.get("HI3D_FAST_LOAD", "1"))
+        env.setdefault("HI3D_JOB_OVERLAP", os.environ.get("HI3D_JOB_OVERLAP", "1"))
+        env.setdefault("HI3D_JOB_WARMUP", os.environ.get("HI3D_JOB_WARMUP", "1"))
     return env
 
 

@@ -106,3 +106,35 @@ def test_prefetch_transformers_skips_512_on_fast_start_1024(monkeypatch):
     job = server.job_from_settings("pf-512", Path("in.png"), {"resolution": 512})
     server._prefetch_transformers(Pipeline(), job)
     assert events == ["512"]
+
+
+def test_refine_uses_precomputed_condition(monkeypatch):
+    sentinel = object()
+    seen = {}
+
+    class Pipeline:
+        pass
+
+    pipeline = Pipeline()
+    monkeypatch.setattr(server, "_load_pipeline", lambda: pipeline)
+    monkeypatch.setattr(server, "_instrument_pipeline", lambda p, t: [])
+    monkeypatch.setattr(server, "_select_scheduler", lambda p, s: "heun")
+    monkeypatch.setattr(server, "_maybe_fast_math", lambda p, r, fast_start=False: None)
+    monkeypatch.setattr(server, "_set_job", lambda *a, **k: None)
+
+    def fake_run(p, condition, coarse_mesh, resolution, steps, seed, start_res):
+        seen.update(condition=condition, start_res=start_res, resolution=resolution)
+        return object()
+
+    monkeypatch.setattr(server, "_refine_from_condition", fake_run)
+    server._refine(
+        None,
+        None,
+        512,
+        1,
+        0,
+        "job-condition",
+        condition=sentinel,
+        timings={},
+    )
+    assert seen == {"condition": sentinel, "start_res": 64, "resolution": 512}

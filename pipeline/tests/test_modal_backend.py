@@ -1305,4 +1305,7 @@ def test_hunyuan_engine_never_calls_the_modal_helper(tmp_path, monkeypatch):
 def test_modal_hi3d_job_env_enables_fast_load_only_on_b300(monkeypatch):
     monkeypatch.delenv("HI3D_FAST_LOAD", raising=False)
     assert modal_hi3d.job_env("B300")["HI3D_FAST_LOAD"] == "1"
+    assert modal_hi3d.job_env("B300")["HI3D_JOB_OVERLAP"] == "1"
+    assert modal_hi3d.job_env("B300")["HI3D_JOB_WARMUP"] == "1"
     assert "HI3D_FAST_LOAD" not in modal_hi3d.job_env("H200")
+    assert "HI3D_JOB_WARMUP" not in modal_hi3d.job_env("H200")

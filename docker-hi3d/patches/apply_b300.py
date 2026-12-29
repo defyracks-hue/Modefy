@@ -71,23 +71,31 @@ FAST_LOAD_TRANSFORMER = '''def load_transformer(root: Path, artifact_name: str) 
     offload = os.environ.get("HI3D_SEQUENTIAL_CPU_OFFLOAD", "0").strip().lower() in {"1", "true", "yes", "on"}
     if fast and not offload and torch.cuda.is_available():
         try:
-            with torch.device("meta"):
-                model = Sparc3DTransformer(config)
+            import builtins
+            import threading
+
+            lock = getattr(builtins, "_hi3d_meta_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                setattr(builtins, "_hi3d_meta_lock", lock)
             state = load_file(str(artifact / "model.safetensors"), device="cpu")
-            model.load_state_dict(state, strict=True, assign=True)
+            with lock:
+                with torch.device("meta"):
+                    model = Sparc3DTransformer(config)
+                model.load_state_dict(state, strict=True, assign=True)
+                for module in model.modules():
+                    freqs = getattr(module, "freqs", None)
+                    if freqs is not None and freqs.is_meta:
+                        base = torch.arange(module.freq_dim, dtype=torch.float32) / module.freq_dim
+                        module.register_buffer("freqs", (1.0 / (10000 ** base)).to("cuda"), persistent=False)
+                leftovers = [
+                    name
+                    for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
+                    if tensor.device.type == "meta"
+                ]
+                if leftovers:
+                    raise RuntimeError(f"meta tensors remain after loading: {leftovers[:4]}")
             del state
-            for module in model.modules():
-                freqs = getattr(module, "freqs", None)
-                if freqs is not None and freqs.is_meta:
-                    base = torch.arange(module.freq_dim, dtype=torch.float32) / module.freq_dim
-                    module.register_buffer("freqs", (1.0 / (10000 ** base)).to("cuda"), persistent=False)
-            leftovers = [
-                name
-                for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
-                if tensor.device.type == "meta"
-            ]
-            if leftovers:
-                raise RuntimeError(f"meta tensors remain after loading: {leftovers[:4]}")
             return model.to("cuda").eval()
         except Exception:
             gc.collect()
@@ -123,23 +131,31 @@ HUNYUAN_FAST = '''        logger.info(f"Loading model from {ckpt_path}")
                 del cpu_ckpt
                 if "model" not in parsed or "conditioner" not in parsed:
                     raise RuntimeError("checkpoint is missing model or conditioner weights")
-                with torch.device("meta"):
-                    model = instantiate_from_config(config["model"])
-                    conditioner = instantiate_from_config(config["conditioner"])
-                model.load_state_dict(parsed["model"], strict=True, assign=True)
-                conditioner.load_state_dict(parsed["conditioner"], strict=True, assign=True)
-                leftovers = [
-                    name
-                    for module in (model, conditioner)
-                    for name, tensor in list(module.named_parameters()) + list(module.named_buffers())
-                    if tensor.device.type == "meta"
-                ]
-                if leftovers:
-                    raise RuntimeError(f"meta tensors remain after loading: {leftovers[:4]}")
-                vae = instantiate_from_config(config["vae"])
-                vae.load_state_dict(parsed["vae"], strict=False)
-                image_processor = instantiate_from_config(config["image_processor"])
-                scheduler = instantiate_from_config(config["scheduler"])
+                import builtins
+                import threading
+
+                lock = getattr(builtins, "_hi3d_meta_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    setattr(builtins, "_hi3d_meta_lock", lock)
+                with lock:
+                    with torch.device("meta"):
+                        model = instantiate_from_config(config["model"])
+                        conditioner = instantiate_from_config(config["conditioner"])
+                    model.load_state_dict(parsed["model"], strict=True, assign=True)
+                    conditioner.load_state_dict(parsed["conditioner"], strict=True, assign=True)
+                    leftovers = [
+                        name
+                        for module in (model, conditioner)
+                        for name, tensor in list(module.named_parameters()) + list(module.named_buffers())
+                        if tensor.device.type == "meta"
+                    ]
+                    if leftovers:
+                        raise RuntimeError(f"meta tensors remain after loading: {leftovers[:4]}")
+                    vae = instantiate_from_config(config["vae"])
+                    vae.load_state_dict(parsed["vae"], strict=False)
+                    image_processor = instantiate_from_config(config["image_processor"])
+                    scheduler = instantiate_from_config(config["scheduler"])
                 model_kwargs = dict(
                     vae=vae,
                     model=model,
@@ -178,14 +194,30 @@ def patch_loader(path: Path) -> None:
 
 def patch_conditioner(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
-    old_dino = "        self.dino = AutoModel.from_pretrained(str(dino_model_id), **load_kwargs).float()"
-    new_dino = "        self.dino = AutoModel.from_pretrained(\n            str(dino_model_id), low_cpu_mem_usage=True, **load_kwargs\n        ).float()"
-    old_clip = "        self.clip = CLIPVisionModel.from_pretrained(\n            str(clip_model_id), **load_kwargs\n        ).float()"
-    new_clip = "        self.clip = CLIPVisionModel.from_pretrained(\n            str(clip_model_id), low_cpu_mem_usage=True, **load_kwargs\n        ).float()"
-    if old_dino in text:
-        text = text.replace(old_dino, new_dino, 1)
-    if old_clip in text:
-        text = text.replace(old_clip, new_clip, 1)
+    old_block = (
+        "        self.dino = AutoModel.from_pretrained(str(dino_model_id), **load_kwargs).float()\n"
+        "        self.clip = CLIPVisionModel.from_pretrained(\n"
+        "            str(clip_model_id), **load_kwargs\n"
+        "        ).float()"
+    )
+    new_block = (
+        "        import builtins\n"
+        "        import threading\n"
+        "\n"
+        "        lock = getattr(builtins, \"_hi3d_meta_lock\", None)\n"
+        "        if lock is None:\n"
+        "            lock = threading.RLock()\n"
+        "            setattr(builtins, \"_hi3d_meta_lock\", lock)\n"
+        "        with lock:\n"
+        "            self.dino = AutoModel.from_pretrained(\n"
+        "                str(dino_model_id), low_cpu_mem_usage=True, **load_kwargs\n"
+        "            ).float()\n"
+        "            self.clip = CLIPVisionModel.from_pretrained(\n"
+        "                str(clip_model_id), low_cpu_mem_usage=True, **load_kwargs\n"
+        "            ).float()"
+    )
+    if old_block in text:
+        text = text.replace(old_block, new_block, 1)
     path.write_text(text, encoding="utf-8")
     print("patched", path, "low_cpu_mem_usage conditioner loading")
 
