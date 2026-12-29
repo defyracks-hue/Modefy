@@ -234,4 +234,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # The result and sync are complete before main() returns. Vendor CUDA/ONNX
+    # destructors can abort during Python teardown after a successful job, so
+    # flush and exit immediately instead of running interpreter finalizers.
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
