@@ -1792,6 +1792,7 @@ const server = Bun.serve({
   compression: true,
   port: PORT,
   hostname: "127.0.0.1",
+  idleTimeout: 120,
   maxRequestBodySize: MAX_UPLOAD + 2 * 1024 * 1024,
   async fetch(req) {
     const res = await handleFetch(req);
