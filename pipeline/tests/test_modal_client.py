@@ -206,16 +206,27 @@ def make_fake_modal():
         state["app_lookups"].append({"name": name, "create_if_missing": create_if_missing, **kwargs})
         return App(name)
 
+    class _FakeImage:
+        def __init__(self, name, registry=None):
+            self.name = name
+            self.registry = registry
+            self.object_id = "im-fake"
+            self.build_calls = 0
+
+        def build(self):
+            self.build_calls += 1
+            return self
+
     class Image:
         @staticmethod
         def from_name(name, **kwargs):
             state["image_lookups"].append({"name": name, **kwargs})
-            return types.SimpleNamespace(name=name)
+            return _FakeImage(name)
 
         @staticmethod
         def from_registry(tag, **kwargs):
             state["image_lookups"].append({"registry": tag, **kwargs})
-            return types.SimpleNamespace(name=tag, registry=tag)
+            return _FakeImage(tag, registry=tag)
 
     class Volume:
         @staticmethod
@@ -321,6 +332,7 @@ class ModalRunnerTest(unittest.TestCase):
                 "MODAL_TOKEN_ID": "ak-test-1234",
                 "MODAL_TOKEN_SECRET": "as-test-9876",
                 "MODAL_POLL_SECONDS": "0.01",
+                "MODAL_RESOLVE_DIGEST": "0",
                 "MODAL_SANDBOX_TIMEOUT": "300",
             },
             clear=False,
@@ -419,6 +431,27 @@ class ModalRunnerTest(unittest.TestCase):
 
         self.fake.state["on_create"] = on_create
         return seen
+
+    def test_prewarm_builds_b300_image_and_runs_gpu_selftest(self):
+        with mock.patch.dict(os.environ, {"MODAL_GPU": "B300"}):
+            def on_create(sandbox, args, kwargs):
+                sandbox.stdout = FakeStream("SELFTEST_OK\n")
+                sandbox.poll_script = [0]
+
+            self.fake.state["on_create"] = on_create
+            code, report = modal_hi3d.prewarm(timeout=60)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["gpu"], "B300")
+        call = self.fake.state["create_calls"][0]
+        self.assertEqual(call["args"][:2], ["python3", "/app/b300_selftest.py"])
+        self.assertEqual(call["kwargs"]["gpu"], "B300")
+        self.assertEqual(call["kwargs"]["cpu"], 2.0)
+        self.assertEqual(call["kwargs"]["memory"], 4096)
+        self.assertEqual(
+            self.fake.state["image_lookups"][0],
+            {"registry": "ghcr.io/defyracks-hue/modefy-hi3d:b300"},
+        )
 
     def test_b300_gpu_uses_registry_image_and_b300_sandbox(self):
         with mock.patch.dict(os.environ, {"MODAL_GPU": "B300"}):

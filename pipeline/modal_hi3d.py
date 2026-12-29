@@ -166,9 +166,56 @@ def b300_image() -> str:
     return (os.environ.get("MODAL_B300_IMAGE") or DEFAULT_B300_IMAGE).strip() or DEFAULT_B300_IMAGE
 
 
+_DIGEST_CACHE: dict[str, str | None] = {}
+
+
+def _ghcr_digest(ref: str) -> str | None:
+    import json
+    import urllib.request
+
+    if "@sha256:" in ref or not ref.startswith("ghcr.io/"):
+        return None
+    repo, sep, tag = ref[len("ghcr.io/"):].rpartition(":")
+    if not sep or not repo or not tag:
+        return None
+    token_url = f"https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io"
+    with urllib.request.urlopen(token_url, timeout=8) as response:
+        token = json.load(response).get("token")
+    if not token:
+        return None
+    request = urllib.request.Request(
+        f"https://ghcr.io/v2/{repo}/manifests/{tag}",
+        method="HEAD",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.oci.image.index.v1+json,"
+            "application/vnd.docker.distribution.manifest.list.v2+json,"
+            "application/vnd.docker.distribution.manifest.v2+json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=8) as response:
+        digest = response.headers.get("Docker-Content-Digest")
+    return digest.strip() if isinstance(digest, str) and digest.strip() else None
+
+
+def pinned_b300_image(ref: str) -> str:
+    """Pin a GHCR tag to its current digest so Modal's image cache refreshes."""
+    if os.environ.get("MODAL_RESOLVE_DIGEST", "1") == "0":
+        return ref
+    if "@sha256:" in ref:
+        return ref
+    if ref not in _DIGEST_CACHE:
+        try:
+            _DIGEST_CACHE[ref] = _ghcr_digest(ref)
+        except Exception:
+            _DIGEST_CACHE[ref] = None
+    digest = _DIGEST_CACHE.get(ref)
+    return f"{ref}@{digest}" if digest else ref
+
+
 def runtime_image(modal, gpu: str, override: str | None = None):
     if gpu == "B300":
-        return modal.Image.from_registry(override or b300_image())
+        return modal.Image.from_registry(pinned_b300_image(override or b300_image()))
     return modal.Image.from_name(override or image_name())
 
 
