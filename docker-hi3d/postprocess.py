@@ -500,6 +500,17 @@ def orient_faces(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, dict[str, Any]
     return mesh, info
 
 
+def _gpu_prepare_available() -> bool:
+    if os.environ.get("HI3D_GPU_PREPARE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    try:
+        from gpu_prepare import available
+
+        return available()
+    except Exception:
+        return False
+
+
 def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225.0) -> tuple[trimesh.Trimesh, dict[str, Any]]:
     started = time.time()
     faces_before = int(len(mesh.faces))
@@ -520,13 +531,29 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
     report["specksRemoved"] = int(specks)
     step_started = _step("drop_specks_s", step_started)
 
-    result, applied = clean(result)
-    report["filters"] = applied
-    step_started = _step("clean_s", step_started)
+    gpu_report = None
+    if _gpu_prepare_available():
+        try:
+            from gpu_prepare import clean_and_repair
 
-    result, repair = repair_surface(result)
-    report.update(repair)
-    step_started = _step("repair_surface_s", step_started)
+            result, gpu_report = clean_and_repair(result)
+            report["filters"] = gpu_report["filters"]
+            report.update(gpu_report["repair"])
+            report["gpu_prepare"] = gpu_report["gpu_prepare"]
+            step_times["clean_s"] = gpu_report["clean_s"]
+            step_times["repair_surface_s"] = gpu_report["repair_s"]
+            step_started = time.time()
+        except Exception as exc:
+            gpu_report = None
+            report["gpu_prepare"] = {"used": False, "error": f"{type(exc).__name__}: {exc}"}
+    if gpu_report is None:
+        result, applied = clean(result)
+        report["filters"] = applied
+        step_started = _step("clean_s", step_started)
+
+        result, repair = repair_surface(result)
+        report.update(repair)
+        step_started = _step("repair_surface_s", step_started)
 
     result, oriented = orient_faces(result)
     report["orient"] = oriented
@@ -541,7 +568,14 @@ def prepare(mesh: trimesh.Trimesh, target_faces: int = 0, target_mm: float = 225
         report["smoothing"] = "skipped: surface already smooth"
     step_started = _step("smooth_s", step_started)
 
-    closed_enough, closure = clipped_surface(result)
+    if gpu_report is not None and gpu_report.get("closure"):
+        closure_counts = dict(gpu_report["closure"])
+        unique_edges = int(closure_counts.pop("uniqueEdges", 0))
+        limit = max(8, int(round(DEFECT_RATIO_LIMIT * max(0, unique_edges))))
+        closure = {**closure_counts, "edgeLimit": limit}
+        closed_enough = closure_counts["boundaryEdges"] <= limit
+    else:
+        closed_enough, closure = clipped_surface(result)
     report["closure"] = closure
     if not closed_enough:
         repaired = result

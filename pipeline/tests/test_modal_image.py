@@ -618,6 +618,7 @@ class ModalImageTest(unittest.TestCase):
         self.assertIn("COPY native_sparse.py /app/native_sparse.py", text)
         self.assertIn("COPY b300_selftest.py /app/b300_selftest.py", text)
         self.assertIn("COPY b300_smoke_test.py /app/b300_smoke_test.py", text)
+        self.assertIn("COPY gpu_prepare.py /app/gpu_prepare.py", text)
         self.assertIn("RUN python3 /app/b300_smoke_test.py", text)
         self.assertIn("RUN python3 /tmp/b300-patches/apply_b300.py", text)
         self.assertIn("HI3D_CFG_BATCH=1", text)

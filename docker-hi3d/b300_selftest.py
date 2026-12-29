@@ -95,6 +95,29 @@ def main() -> int:
     except Exception as exc:
         print("SELFTEST_FAIL fp8", type(exc).__name__, exc, flush=True)
         return 1
+    try:
+        import gpu_prepare
+        import numpy as np
+        import trimesh
+
+        box = trimesh.creation.box(extents=[1.0, 1.0, 1.0])
+        top = box.triangles_center[:, 2] > float(box.bounds[1][2]) - 1e-6
+        faces = box.faces[~top]
+        used, inverse = np.unique(faces.reshape(-1), return_inverse=True)
+        open_box = trimesh.Trimesh(
+            vertices=box.vertices[used], faces=inverse.reshape(-1, 3), process=False
+        )
+        prepared, report = gpu_prepare.clean_and_repair(open_box, device="cuda")
+        if not report.get("gpu_prepare", {}).get("used") or not prepared.is_watertight:
+            print("SELFTEST_FAIL gpu prepare", report, flush=True)
+            return 1
+        print(
+            "GPU_PREPARE_OK faces=", len(prepared.faces),
+            "filled=", report["gpu_prepare"].get("filledEdges"), flush=True,
+        )
+    except Exception as exc:
+        print("SELFTEST_FAIL gpu prepare", type(exc).__name__, exc, flush=True)
+        return 1
     print("SELFTEST_OK", flush=True)
     return 0
 
