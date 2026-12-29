@@ -309,3 +309,16 @@ Vast bills disk for as long as an instance exists, **including stopped instances
 Modefy destroys idle instances, so no instance disk or snapshot is left behind. Modefy
 rents no volume at all: Vast builds use the default `BAKE_WEIGHTS=1`, so every model is
 baked into this image and there is nothing to keep the cache for.
+
+
+### B300 (sm_103) speed options
+
+The B300 image (`ghcr.io/defyracks-hue/modefy-hi3d:b300`) adds quality-preserving staging options, all overridable by environment:
+
+- `HI3D_SDPA_BACKENDS=cudnn,flash,efficient,math` — cuDNN attention first; on B300 it measured ~2.9x faster than flash attention at SPARC3D shapes (44.7 ms vs 130.1 ms at 80k tokens).
+- `HI3D_CFG_BATCH=1` — positive and negative CFG guidance share one batch-2 forward (the patch falls back to the original two calls on any error).
+- `HI3D_FP8=0` — the FP8 linear wrapper is disabled by default: the Python dynamic-quantization path benchmarked slower than FP16 on B300, so it is opt-in only.
+- `HI3D_TORCH_COMPILE=0` — opt-in compile wrapper with eager fallback; left off until a B300 benchmark proves a win.
+- `HI3D_TIMING=1` — records `weights_s`, `matte_s`, `coarse_s`, `refine_s`, `passes_s`, `prepare_s`, `export_s` into the job log and `result.json`.
+
+Background removal lazily imports pymatting (used only for alpha matting), which removes a 30-45 s import stall from every job. Coarse and refinement models are prefetched in parallel during matte. `python pipeline/modal_hi3d.py prewarm` pulls the image into Modal, warms the Triton cache and runs the GPU self-test. Modefy runs the one-shot worker with 16 CPU cores and 32 GB RAM; there is no warm worker pool.
