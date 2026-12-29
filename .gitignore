@@ -5,7 +5,6 @@ __pycache__/
 *.pyc
 weights/
 weights-hunyuan/
-TripoSR/
 
 # agent planning notes (not app code)
 .omo/

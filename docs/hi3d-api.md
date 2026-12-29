@@ -46,7 +46,7 @@ floor, so the workspace needs a supported card. Modefy is geometry-only for this
 When the backend is `modal`, a Hi3D photo is sent to Modal for third-party processing on
 an H200 and is never sent to `HI3D_API_URL`. A direct upload pauses in `review`; only
 `POST /api/jobs/:id/confirm` (the review **Confirm** button or the assistant) queues the
-job. Review, FLUX view jobs, Hunyuan, TripoSR and jobs reusing a checkpoint start no
+job. Review, FLUX view jobs, Hunyuan and jobs reusing a checkpoint start no
 Sandbox.
 
 `pipeline/run_job.py` invokes `MODAL_PY` (default `/opt/modefy/.venv-modal/bin/python`)
@@ -328,7 +328,7 @@ for build/run details and the Modal section.
 `requests`/`flask`): upload → poll → download `hi3d_refined.glb` into the job directory.
 `pipeline/run_job.py`'s `engine == "hi3d"` branch loads that GLB, and routes it through
 the same `_finalize_export` geometry → repair → flat-base → STL/OBJ/GLB/rigged exporter
-used by the TripoSR path, so a Hi3D result gets the same print-ready exports and stats.
+used by the Hunyuan path, so a Hi3D result gets the same print-ready exports and stats.
 
 `pipeline/run_job.py` resolves `HI3D_GPU_BACKEND` before choosing the branch. On
 `modal` it invokes `pipeline/modal_hi3d.py` with `MODAL_PY`, never calls `hi3d_generate` or

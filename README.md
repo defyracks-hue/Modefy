@@ -10,7 +10,7 @@ photo ──► background removal ──► reconstruction ──► repair ─
 
 ## What it does
 
-- **Three engines.** TripoSR on local CPU (about 3 minutes per model), Hunyuan3D 2.1 on Kaggle T4 GPUs for textured output (about 15-30 minutes), and Hi3D v1.0 high-resolution geometry sent to a configured workspace API, a Vast.ai GPU, or a one-shot Modal H200 Sandbox.
+- **Two engines.** Hunyuan3D 2.1 on Kaggle T4 GPUs for textured output (about 15-30 minutes), and Hi3D v1.0 high-resolution geometry sent to a configured workspace API, a Vast.ai GPU, or a one-shot Modal H200 Sandbox.
 - **Print-first geometry.** Uniform scale to the requested height (20–300 mm), optional flat-base boolean cut, watertight check, winding consistency, volume and triangle count in a printability report.
 - **Rig for Blender.** A 20-bone humanoid armature with four-weight skin when the shape is humanoid, otherwise a single prop bone. Imports directly as a skinned mesh plus armature.
 - **Two creation paths, with a review gate.** Send the uploaded photo straight to Hunyuan (no FLUX), or generate left/right/back FLUX views for multiview. Both pause on a review screen showing every image, the prompt and the change strength; nothing goes to Kaggle until you confirm, and views or settings can be regenerated there.
@@ -25,7 +25,7 @@ photo ──► background removal ──► reconstruction ──► repair ─
 | Server | Bun + TypeScript, `Bun.serve`, one process |
 | Job store | **SQL-authoritative** (`modefy.db`): jobs, checkpoints, artifacts tables; `job.json` on disk for backward compat |
 | Viewer | Three.js (solid / wireframe / normals, snapshot), classic IIFE bundle |
-| Reconstruction | TripoSR (CPU, local weights) and Hunyuan3D 2.1 via Kaggle |
+| Reconstruction | Hunyuan3D 2.1 via Kaggle and Hi3D v1.0 via API/GPU |
 | Imaging | rembg `u2netp`, Pillow, pillow-heif |
 | Mesh | trimesh 4.12, manifold3d, PyMCubes (torchmcubes shim) |
 | Imaging models | Black Forest Labs FLUX 3.1, Cloudflare Workers AI FLUX 2 Klein fallback |
@@ -51,7 +51,7 @@ The venv carries torch 2.1 CPU, torchvision, trimesh 4.12, numpy 1.26, rembg, Pi
 
 The Modal H200 backend lives in a separate `/opt/modefy/.venv-modal` (Python 3.11-3.13, `modal==1.7.1`), because the Modal SDK requires Python 3.11 or newer. `install.sh` creates it; see **Hi3D v1.0** below for the setup checks and commands.
 
-Model weights live in `/opt/modefy/weights` (TripoSR), the TripoSR checkout in `/opt/modefy/TripoSR`, and job data plus rembg weights in `/var/lib/modefy`.
+Job data plus rembg weights live in `/var/lib/modefy`.
 
 After any client change, rebuild the bundle and bump the `?v=` value in `server.ts` and `public/index.html`, then confirm the served HTML points at the new file:
 
@@ -120,17 +120,6 @@ The `modefy-gpu.service` unit reads the same EnvironmentFile. Its daemon owns ev
 
 ## Engines and quality
 
-**TripoSR (local CPU)** — background removal with rembg, TripoSR at a marching-cubes resolution chosen by the detail slider:
-
-| Detail | Resolution | Typical time |
-| --- | --- | --- |
-| Draft | 96³ | ~2 min |
-| Balanced | 128³ | ~3 min |
-| Fine | 160³ | ~4 min |
-| High | 256³ | 5–8 min, ~6 GB RSS |
-
-High also runs four-view FLUX generation, Humphrey smoothing and a front-view colour bake, and produces a coloured GLB (`COLOR_0`). Keep one High job at a time — it uses swap on this host.
-
 **Hunyuan3D 2.1 (Kaggle GPU)** — the FLUX front view (or the source photo) is uploaded as a temporary private Kaggle dataset, a vendored Hunyuan3D 2.1 notebook runs on a T4 with the cached weights dataset attached, and the returned `textured_mesh.glb` is converted into the same scaled print exports. Set **Output → Geometry only** to skip the paint worker entirely: the run returns `white_mesh.glb`, finishes much faster, and uses less VRAM. Expect 15–30 minutes textured, less for geometry only, and one weekly GPU quota per run.
 
 ```bash
@@ -164,7 +153,7 @@ Hi3D requires an NVIDIA GPU with compute capability 8.0+ (Kaggle's free T4/P100 
 
 #### Modal H200
 
-Set `HI3D_GPU_BACKEND=modal` in `/etc/modefy/modefy.env`, or choose **Modal H200** in the left panel's **Modal H200** section. A direct Hi3D upload pauses in `review` and starts no GPU; only `POST /api/jobs/:id/confirm` (the review **Confirm** button or the assistant) queues the job and starts at most one H200 Sandbox. The review screen shows `Hi3D v1.0 · Modal H200`, hides the Vast GB10/RTX 5090D radios and shows the Sandbox timeout note. FLUX view jobs, Hunyuan, TripoSR and unconfirmed jobs never start a Sandbox. A resumed job with a valid `hi3d-refine` checkpoint (or a matching local `hi3d_refined.glb` or remote `result.json`) reuses the result and starts no Sandbox. The photo is sent to Modal for third-party processing on an H200.
+Set `HI3D_GPU_BACKEND=modal` in `/etc/modefy/modefy.env`, or choose **Modal H200** in the left panel's **Modal H200** section. A direct Hi3D upload pauses in `review` and starts no GPU; only `POST /api/jobs/:id/confirm` (the review **Confirm** button or the assistant) queues the job and starts at most one H200 Sandbox. The review screen shows `Hi3D v1.0 · Modal H200`, hides the Vast GB10/RTX 5090D radios and shows the Sandbox timeout note. FLUX view jobs, Hunyuan and unconfirmed jobs never start a Sandbox. A resumed job with a valid `hi3d-refine` checkpoint (or a matching local `hi3d_refined.glb` or remote `result.json`) reuses the result and starts no Sandbox. The photo is sent to Modal for third-party processing on an H200.
 
 Install once per host:
 
@@ -236,7 +225,7 @@ All routes are under `/Modefy`.
 | `GET` | `/api/settings` | masked provider settings, including Modal tokens and the Hi3D backend |
 | `PUT` | `/api/settings` | save or clear provider settings (`hi3dBackend`, `modalTokenId`, `modalTokenSecret`, ...) |
 | `GET` | `/api/jobs` | last 60 jobs, newest first |
-| `POST` | `/api/jobs` | multipart upload: `image` (≤20 MB), `name`, `heightMm`, `quality`, `rig`, `base`, `detail`, `stylePrompt`, `changeStrength`, `path` (`direct`/`multiview`), `texture` (`on`/`off`), `engine` (`triposr`/`hunyuan`/`hi3d`) |
+| `POST` | `/api/jobs` | multipart upload: `image` (≤20 MB), `name`, `heightMm`, `quality`, `rig`, `base`, `detail`, `stylePrompt`, `changeStrength`, `path` (`direct`/`multiview`), `texture` (`on`/`off`), `engine` (`hunyuan`/`hi3d`) |
 | `GET` | `/api/jobs/:id` | job record, progress, review views, chat and stats |
 | `DELETE` | `/api/jobs/:id` | cancel a running job, delete a queued or finished one |
 | `GET` | `/api/jobs/:id/image` | source photo |
@@ -272,7 +261,7 @@ Modefy v2 moves all job state to SQLite as the single source of truth. The serve
 
 ## Deploy
 
-For a fresh host, `install.sh` installs the OS tools, Bun dependencies, the Python 3.9 CPU environment, the Python 3.11 `.venv-modal` Modal client unless `--skip-modal` is passed, data/env directories and the `modefy` and `modefy-gpu` units. Run `sudo ./install.sh --check` first, then `sudo ./install.sh`; `./install.sh --help` lists the optional TripoSR, Kaggle, edge and weights-server pieces.
+For a fresh host, `install.sh` installs the OS tools, Bun dependencies, the Python 3.9 CPU environment, the Python 3.11 `.venv-modal` Modal client unless `--skip-modal` is passed, data/env directories and the `modefy` and `modefy-gpu` units. Run `sudo ./install.sh --check` first, then `sudo ./install.sh`; `./install.sh --help` lists the optional Kaggle, edge and weights-server pieces.
 
 `deploy.sh` moves the tree to `/opt/modefy`, dereferences the weights symlink, installs Bun as `/usr/local/bin/bun-modefy`, refreshes SELinux labels and restarts the units. The app cannot live under `/root`, which is labelled `admin_home_t` for system units.
 
@@ -311,7 +300,7 @@ docs/topology.md          deployment topology, ports and data flow
 docs/hi3d-api.md          Hi3D workspace HTTP API contract
 ```
 
-Not in the repository: the Python virtualenvs, `node_modules`, the TripoSR checkout, and every model weight directory — a fresh clone needs those set up separately.
+Not in the repository: the Python virtualenvs, `node_modules`, and every model weight directory — a fresh clone needs those set up separately.
 
 ## Troubleshooting
 

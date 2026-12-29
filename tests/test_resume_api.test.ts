@@ -23,11 +23,11 @@ beforeAll(async () => {
   writeFileSync(join(jobs, finished, "model.stl"), Buffer.alloc(64, 1));
   writeFileSync(
     join(jobs, interrupted, "job.json"),
-    JSON.stringify({ id: interrupted, createdAt: "2026-12-07T09:00:00Z", status: "failed", stage: "Interrupted", progress: 12, name: "b", engine: "TripoSR", options: {}, resumable: true, error: "no artifacts" }),
+    JSON.stringify({ id: interrupted, createdAt: "2026-12-07T09:00:00Z", status: "failed", stage: "Interrupted", progress: 12, name: "b", engine: "Hi3D v1.0", options: {}, resumable: true, error: "no artifacts" }),
   );
   writeFileSync(
     join(jobs, clean, "job.json"),
-    JSON.stringify({ id: clean, createdAt: "2026-12-07T08:00:00Z", status: "failed", stage: "Failed", progress: 5, name: "c", engine: "TripoSR", options: {}, error: "plain failure" }),
+    JSON.stringify({ id: clean, createdAt: "2026-12-07T08:00:00Z", status: "failed", stage: "Failed", progress: 5, name: "c", engine: "Hi3D v1.0", options: {}, error: "plain failure" }),
   );
 
   server = Bun.spawn([process.execPath, "run", join(import.meta.dir, "..", "server.ts")], {

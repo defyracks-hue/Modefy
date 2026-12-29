@@ -15,7 +15,6 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "pipeline", "shim"))
-sys.path.insert(0, os.path.join(ROOT, "TripoSR"))
 
 import numpy as np
 import trimesh
@@ -28,7 +27,6 @@ try:
 except Exception:
     pass
 
-WEIGHTS = os.path.join(ROOT, "weights")
 RESOLUTIONS = {"draft": 96, "balanced": 128, "fine": 160, "high": 256}
 PRINT_TARGET_FACES = 300000
 # Hi3D refines to ~2M faces at 1536. The ceiling is how many triangles the print
@@ -1334,7 +1332,9 @@ def main() -> None:
     detail = min(2.0, max(0.2, float(opts.get("detail", 0.6) or 0.6)))
     base_cut_mm = opts.get("baseCutMm")
     base_cut_mm = float(base_cut_mm) if base_cut_mm is not None else None
-    engine = str(opts.get("engine") or "triposr").lower()
+    engine = str(opts.get("engine") or "").lower()
+    if engine not in ("hi3d", "hunyuan"):
+        fail(f"Unsupported 3D engine: {engine or 'none'}")
     path_mode = str(opts.get("path") or ("multiview" if opts.get("useFlux") else "direct"))
     style_prompt = str(opts.get("stylePrompt") or "")[:800]
     change_strength = min(1.0, max(0.0, float(opts.get("changeStrength", 0.5) or 0.5)))
@@ -1724,46 +1724,6 @@ def main() -> None:
             face_cap=int(settings["target_faces"]) or hi3d_face_ceiling(),
         )
         return
-
-    emit(14 if not views else 22, "Removing background")
-    image = Image.open(mesh_input).convert("RGB")
-    if max(image.size) > max_side:
-        image.thumbnail((max_side, max_side), Image.LANCZOS)
-    import rembg
-    from tsr.utils import remove_background, resize_foreground
-
-    session = rembg.new_session("u2netp")
-    cut = remove_background(image, session)
-    cut = resize_foreground(cut, 0.85)
-    arr = np.array(cut).astype(np.float32) / 255.0
-    arr = arr[:, :, :3] * arr[:, :, 3:4] + (1 - arr[:, :, 3:4]) * 0.5
-    input_img = Image.fromarray((arr * 255.0).astype(np.uint8))
-
-    emit(14, "Loading TripoSR model")
-    import torch
-    from tsr.system import TSR
-
-    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
-    model = TSR.from_pretrained(WEIGHTS, config_name="config.yaml", weight_name="model.ckpt")
-    model.renderer.set_chunk_size(4096 if resolution >= 224 else 16384 if resolution <= 128 else 8192)
-    model.to("cpu")
-    model.eval()
-
-    emit(24, "Reconstructing 3D shape")
-    with torch.inference_mode():
-        scene_codes = model([input_img], device="cpu")
-
-    emit(56, f"Extracting mesh ({resolution}³)")
-    with torch.inference_mode():
-        meshes = model.extract_mesh(scene_codes, True, resolution=resolution)
-    mesh = meshes[0]
-    emit(78, "Repairing mesh")
-    mesh = clean_mesh(mesh)
-
-    stats, files = _finalize_export(
-        mesh, opts, args.dir, target_mm, base, detail, base_cut_mm, started, resolution, flux_note, "TripoSR", files, views or None, resolution >= 224
-    )
-    return
 
 
 if __name__ == "__main__":

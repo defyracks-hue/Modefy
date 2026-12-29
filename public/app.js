@@ -552,6 +552,11 @@ async function generate() {
   if (!state.file) return;
   const d = detailMap[Number($("detail").value)];
   const path = currentPath();
+  const selectedEngine = path === "multiview" ? "hunyuan" : $("engine").value;
+  if (!selectedEngine) {
+    toast("Choose a 3D engine in Print settings.");
+    return;
+  }
   const fd = new FormData();
   fd.append("image", state.file);
   fd.append("name", state.file.name.replace(/\.[^.]+$/, ""));
@@ -566,7 +571,7 @@ async function generate() {
   fd.append("portrait", $("portrait").value);
   fd.append("comfy", $("comfy").value);
   fd.append("path", path);
-  fd.append("engine", path === "multiview" ? "hunyuan" : $("engine").value);
+  fd.append("engine", selectedEngine);
   if (path !== "multiview" && engineIsHi3d($("engine").value)) {
     fd.append("hi3dSteps", $("hi3d-steps").value);
     fd.append("hi3dScheduler", $("hi3d-scheduler").value);
@@ -650,11 +655,15 @@ function showReview(job, scroll = false) {
   $("height").value = String(height);
   $("height-out").textContent = `${height} mm`;
   setRangeFill($("height"));
-  const jobEngine = String(job.options?.engine || "triposr");
+  const jobEngine = String(job.options?.engine || "");
   const jobBackend = hi3dJobBackend(job);
   if (jobEngine === "hi3d" && state.hi3dReady) {
     $("engine").value = jobBackend === "modal" && hi3dBackendName() !== "modal" && state.hi3dModal?.configured ? "hi3d-modal" : "hi3d";
-  } else if (state.hunyuanReady) $("engine").value = jobEngine === "hunyuan" ? "hunyuan" : "triposr";
+  } else if (jobEngine === "hunyuan" && state.hunyuanReady) {
+    $("engine").value = "hunyuan";
+  } else {
+    ensureEngineSelection();
+  }
   updatePathUI();
   const isHi3d = jobEngine === "hi3d";
   const providerBackend = jobBackend;
@@ -1262,6 +1271,20 @@ function engineIsHi3d(value) {
   return value === "hi3d" || value === "hi3d-modal";
 }
 
+function ensureEngineSelection() {
+  const el = $("engine");
+  if (!el) return;
+  const usable = (value) => {
+    const option = Array.from(el.options).find((item) => item.value === value);
+    return Boolean(option && !option.disabled && !option.hidden);
+  };
+  if (!usable(el.value)) {
+    if (usable("hi3d")) el.value = "hi3d";
+    else if (usable("hunyuan")) el.value = "hunyuan";
+    else el.value = "";
+  }
+}
+
 function modalGpuName() {
   return state.hi3dModal?.gpu === "B300" ? "B300" : "H200";
 }
@@ -1291,7 +1314,7 @@ function updateEngineUI() {
   const modal = !unknown && backend === "modal";
   const vast = !unknown && backend === "vast";
   const pill = $("engine-pill");
-  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName(backend)}` : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
+  if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName(backend)}` : hunyuan ? "Hunyuan3D · Kaggle" : "No engine selected"}`;
   for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field", "hi3d-fast-start-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
@@ -1305,7 +1328,7 @@ function updateEngineUI() {
     ? "Hi3D v1.0 outputs geometry only — no texture pass is run."
     : hunyuan
       ? "Geometry only skips Hunyuan's paint stage — faster, and returns an untextured mesh."
-      : "TripoSR always outputs geometry; High mode bakes view colours when texture is on.";
+      : "Choose a 3D engine to see its texture options.";
   if (unknown) {
     $("engine-note").textContent = "Engine configuration unavailable.";
   } else if (isHi3d) {
@@ -1316,8 +1339,10 @@ function updateEngineUI() {
         : "Hi3D v1.0 · Vast GPU. Pick GB10 or RTX 5090D below; billing is per second. Geometry only.";
   } else if (hunyuan) {
     $("engine-note").textContent = state.hunyuanNote || "Hunyuan3D 2.1 runs on Kaggle GPU.";
+  } else if (state.hunyuanReady || state.hi3dReady) {
+    $("engine-note").textContent = "Choose a configured 3D engine.";
   } else {
-    $("engine-note").textContent = "Local CPU reconstruction, about 3 minutes.";
+    $("engine-note").textContent = "No 3D engine is configured. Configure Hi3D or Hunyuan3D on the server.";
   }
   if (pathMulti) {
     $("estimate").textContent =
@@ -1336,11 +1361,9 @@ function updateEngineUI() {
     $("estimate").textContent =
       "Single image to Hunyuan3D 2.1 on Kaggle: roughly 15–30 min, textured PBR output. The licence excludes the UK, EU and South Korea. Nothing runs until you confirm the review.";
   } else {
-    const choice = detailMap[Number($("detail").value)];
-    $("estimate").textContent =
-      choice.quality === "high"
-        ? "High: 256-resolution extraction with colour bake. Expect 5–8 min on this CPU after you confirm the review."
-        : "About 3 min on this CPU after you confirm the review. Exports are watertight, millimetre-scaled and sit flat on the bed.";
+    $("estimate").textContent = state.hunyuanReady || state.hi3dReady
+      ? "Choose a 3D engine in Print settings to see the estimate."
+      : "No 3D engine is configured. Configure Hi3D or Hunyuan3D before generating.";
   }
 }
 
@@ -1693,7 +1716,7 @@ async function loadConfig() {
       option.disabled = !state.hunyuanReady;
       option.textContent = state.hunyuanReady ? "Hunyuan3D 2.1 · Kaggle GPU" : "Hunyuan3D 2.1 · not configured";
     }
-    if (!state.hunyuanReady && $("engine").value === "hunyuan") $("engine").value = "triposr";
+    if (!state.hunyuanReady && $("engine").value === "hunyuan") $("engine").value = "";
     const hi = data.hi3d || {};
     state.hi3dReady = Boolean(hi.configured);
     state.hi3dBackend = hi.backend === "modal" || hi.backend === "static" ? hi.backend : "vast";
@@ -1710,9 +1733,10 @@ async function loadConfig() {
       hi3dModalOption.hidden = duplicate;
       hi3dModalOption.disabled = duplicate || !state.hi3dReady || !modalConfigured;
       hi3dModalOption.textContent = modalConfigured ? `Hi3D v1.0 · Modal ${modalGpuName()}` : `Hi3D v1.0 · Modal ${modalGpuName()} · not configured`;
-      if (hi3dModalOption.disabled && $("engine").value === "hi3d-modal") $("engine").value = state.hi3dReady ? "hi3d" : "triposr";
+      if (hi3dModalOption.disabled && $("engine").value === "hi3d-modal") $("engine").value = state.hi3dReady ? "hi3d" : "";
     }
-    if (!state.hi3dReady && engineIsHi3d($("engine").value)) $("engine").value = "triposr";
+    if (!state.hi3dReady && engineIsHi3d($("engine").value)) $("engine").value = "";
+    ensureEngineSelection();
     const comfyServer = (data.comfy?.servers || []).find((s) => s.id === "vast");
     const comfyVastOption = document.querySelector('#comfy option[value="vast"]');
     if (comfyServer && comfyVastOption) {

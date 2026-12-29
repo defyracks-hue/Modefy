@@ -42,7 +42,7 @@ Modefy is a photo-to-3D-model pipeline that converts a single 2D photograph into
 ### 2. Pipeline (`pipeline/run_job.py`)
 - **Entry point**: `--dir`, `--image`, `--stage`, `--server-url`, `--job-id`
 - **Stages**: `views` (FLUX), `render` (reconstruction), `restyle` (FLUX restyle)
-- **Engines**: TripoSR (local CPU), Hunyuan3D 2.1 (Kaggle), Hi3D v1.0 (Kaggle workspace)
+- **Engines**: Hunyuan3D 2.1 (Kaggle), Hi3D v1.0 (API/GPU backend)
 - **Output**: STL, OBJ, GLB, rigged GLB, view images, restyled image
 - **Checkpointing**: `checkpoint.json` (local) + HTTP API (server)
 
@@ -183,12 +183,6 @@ Pipeline calls server HTTP API:
 
 ## Pipeline Engines
 
-### TripoSR (Local CPU)
-- **Weights**: `/opt/modefy/weights` (TripoSR checkpoint)
-- **Resolution**: 96/128/160/256 (draft/balanced/fine/high)
-- **Time**: 2–8 min, ~6 GB RSS at high
-- **Output**: STL, OBJ, GLB, rigged GLB
-
 ### Hunyuan3D 2.1 (Kaggle T4)
 - **Weights**: Private Kaggle dataset (`KAGGLE_WEIGHTS_DATASET`)
 - **Local cache**: `/opt/modefy/weights-hunyuan` (17.8 GB)
@@ -259,7 +253,7 @@ Pipeline calls server HTTP API:
 - **OS**: Ubuntu 22.04+ (systemd)
 - **Runtime**: Bun 1.4+, Python 3.9 (CPU torch), `/opt/modefy/.venv`
 - **Data**: `/var/lib/modefy` (jobs, SQLite, rembg weights)
-- **Weights**: `/opt/modefy/weights` (TripoSR), `/opt/modefy/weights-hunyuan` (Hunyuan cache)
+- **Weights**: `/opt/modefy/weights-hunyuan` (Hunyuan cache)
 
 ### Systemd Units
 | Unit | Description | Port |
@@ -369,7 +363,6 @@ docs/
 
 ## License
 Modefy source code is MIT licensed. Engine outputs carry their respective licenses:
-- TripoSR: MIT
 - Hunyuan3D 2.1: Tencent Community License (excludes UK/EU/KR)
 - Hi3D v1.0: Hi3D Open License v1.0 ("Powered by Hi3D 1.0" required)
 - FLUX: BFL/Cloudflare terms

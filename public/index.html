@@ -26,7 +26,7 @@
         <span class="brand-text">Modefy<small>image → 3D print studio</small></span>
       </a>
       <div class="topbar-right">
-        <span class="pill" id="engine-pill"><i></i> TripoSR · local</span>
+        <span class="pill" id="engine-pill"><i></i> No engine selected</span>
         <span class="pill subtle" id="js-status">JS loading</span>
       </div>
     </header>
@@ -79,12 +79,12 @@
           <div class="field">
             <label for="engine">3D engine</label>
             <select id="engine">
-              <option value="triposr" selected>TripoSR · local CPU</option>
+              <option value="" selected disabled>Choose a 3D engine</option>
               <option value="hunyuan" disabled>Hunyuan3D 2.1 · Kaggle GPU</option>
               <option value="hi3d" disabled>Hi3D v1.0 · not configured</option>
               <option value="hi3d-modal" hidden disabled>Hi3D v1.0 · Modal H200</option>
             </select>
-            <p class="tip" id="engine-note">Local CPU reconstruction, about 3 minutes.</p>
+            <p class="tip" id="engine-note">Choose a configured 3D engine.</p>
           </div>
           <div class="field">
             <div class="field-row"><label for="height">Target height</label><output id="height-out">100 mm</output></div>
@@ -494,6 +494,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v49.js"></script>
+  <script defer src="./dist/app.v50.js"></script>
 </body>
 </html>

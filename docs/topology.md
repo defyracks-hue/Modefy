@@ -106,16 +106,12 @@ input.(png|jpg|webp|heic|heif|avif|gif|bmp|tiff)
    ├─ (optional) FLUX views ─────────────► BFL FLUX 3.1  ──────────┐
    │                                        Cloudflare fallback     │ front/left/right/back.png
    │                                                               ▼
-   ├─ engine=triposr                                    engine=hunyuan
-   │   rembg u2netp                                       Kaggle API
-   │   TripoSR (CPU, weights/)                             ├─ push input as private dataset
-   │   trimesh repair                                      ├─ start vendored notebook (T4)
-   │   scale to heightMm, centre, min Z = 0                ├─ attach weights dataset
-   │   optional flat-base boolean cut (manifold3d)         └─ poll, download textured_mesh.glb
-   │   optional visual-hull intersect (FLUX views)               │
-   │   High: Humphrey smoothing + colour bake                    │
-   │   export model.stl, model.obj, model.glb                    │
-   │   export model-rigged.glb (20-bone humanoid | prop)         │
+   ├─ engine=hunyuan                                    engine=hi3d
+   │   Kaggle API (T4)                                  Hi3D API / Vast / Modal
+   │   ├─ push input as private dataset                 └─ download refined GLB
+   │   ├─ start vendored notebook                              │
+   │   ├─ attach weights dataset                               │
+   │   └─ poll, download textured_mesh.glb                     │
    │                                                             │
    └─────────────────────────────┬───────────────────────────────┘
                                  ▼
@@ -127,13 +123,13 @@ input.(png|jpg|webp|heic|heif|avif|gif|bmp|tiff)
 
 Downloads are served by the same server (`/api/jobs/:id/files/:name`), not by the edge router.
 
-When the resolved Hi3D backend is `modal` (`HI3D_GPU_BACKEND=modal`), a confirmed Hi3D job does not use the Vast pool or `HI3D_API_URL`. `run_job.py` invokes `pipeline/modal_hi3d.py run`, which uploads the photo to the Modal Volume at `hi3d-jobs/<job-id>/input.*`, creates one H200 Sandbox (`gpu="H200"`, `runtime="gvisor"`, Volume at `/data`) running `docker-hi3d/modal_job.py`, reads `result.json`, copies and verifies `refined.glb` into `/var/lib/modefy/jobs/<id>/hi3d_refined.glb` and writes `hi3d_refined.glb.json` and `hi3d_remote.json`, then deletes `hi3d-jobs/<job-id>` on the Volume. Jobs in `review`, FLUX view jobs, Hunyuan, TripoSR and jobs whose result is reused from a checkpoint never create a Sandbox. The job directory records the lifecycle in `modal-sandbox.json` (`creating`, `running`, `terminated`) and may hold a `modal-cancel` marker.
+When the resolved Hi3D backend is `modal` (`HI3D_GPU_BACKEND=modal`), a confirmed Hi3D job does not use the Vast pool or `HI3D_API_URL`. `run_job.py` invokes `pipeline/modal_hi3d.py run`, which uploads the photo to the Modal Volume at `hi3d-jobs/<job-id>/input.*`, creates one H200 Sandbox (`gpu="H200"`, `runtime="gvisor"`, Volume at `/data`) running `docker-hi3d/modal_job.py`, reads `result.json`, copies and verifies `refined.glb` into `/var/lib/modefy/jobs/<id>/hi3d_refined.glb` and writes `hi3d_refined.glb.json` and `hi3d_remote.json`, then deletes `hi3d-jobs/<job-id>` on the Volume. Jobs in `review`, FLUX view jobs, Hunyuan and jobs whose result is reused from a checkpoint never create a Sandbox. The job directory records the lifecycle in `modal-sandbox.json` (`creating`, `running`, `terminated`) and may hold a `modal-cancel` marker.
 
 ## 4. Storage and state
 
 | Path | Contents | Backed up |
 | --- | --- | --- |
-| `/opt/modefy` | code, bundles, Python venvs, TripoSR checkout, TripoSR weights | repo where possible, else re-clone |
+| `/opt/modefy` | code, bundles, Python venvs | repo where possible, else re-clone |
 | `/opt/modefy/weights-hunyuan` | 17.8 GB Hunyuan3D 2.1 cache | rebuild with `hunyuan_weights.py` |
 | `/var/lib/modefy/jobs/<id>/` | per-job inputs, exports, logs | not backed up |
 | `/var/lib/modefy/modefy.db` | SQLite job index | rebuildable from `job.json` |
@@ -158,7 +154,7 @@ The Modal Volume `modefy-hi3d-data` (v2) is laid out as `hi3d-jobs/weights/hi3d`
 | Kaggle API | `hunyuan_kaggle.py` | job fails with the Kaggle error in `pipeline.log` |
 | Modal API (image builder, Volume, H200 Sandboxes) | `pipeline/modal_hi3d.py` via `pipeline/run_job.py` | missing token, image or seed fails with an actionable error; Modal mode never falls back to Vast or static; every Sandbox has an explicit timeout and is terminated on exit, cancel, stall or boot reconciliation |
 | Tailscale | ingress, weights URL | edge router dies without the tailnet address |
-| Local CPU/GPU | TripoSR, hull, exports | one job at a time; High mode swaps |
+| Local CPU/GPU | exports, mesh repair | one job at a time |
 
 ## 6. Failure modes worth knowing
 

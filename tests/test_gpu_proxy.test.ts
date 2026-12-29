@@ -169,7 +169,7 @@ function writeJob(id: string) {
       progress: 0,
       stage: "Review source",
       name: id,
-      engine: "TriPoSR",
+      engine: "Hi3D v1.0",
       options: { path: "direct" },
       source: "input.png",
       files: {},

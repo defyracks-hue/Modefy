@@ -42,4 +42,4 @@ def test_no_generative_3d_node_is_present():
     workflow = _load()
 
     used = {node["class_type"] for node in workflow.values()}
-    assert not any(name in used for name in ("Hunyuan3D_2_1", "TRELLIS", "TripoSR", "InstantMesh"))
+    assert not any(name in used for name in ("Hunyuan3D_2_1", "TRELLIS", "InstantMesh"))

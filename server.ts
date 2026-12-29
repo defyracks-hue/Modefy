@@ -1520,8 +1520,8 @@ function parseOptions(form: FormData) {
     useFlux: String(form.get("path") || "direct") === "multiview",
     detail: num(form.get("detail"), 0.6, 0.2, 2),
     engine: (() => {
-      const v = String(form.get("engine") || "triposr");
-      return v === "hunyuan" ? "hunyuan" : v === "hi3d" || v === "hi3d-modal" ? "hi3d" : "triposr";
+      const v = String(form.get("engine") || "").trim().toLowerCase();
+      return v === "hunyuan" ? "hunyuan" : "hi3d";
     })(),
     // Per-job override: the "Hi3D v1.0 · Modal H200" engine option routes this
     // job through Modal even when the default backend is Vast or static.
@@ -1836,7 +1836,7 @@ async function handleFetch(req: Request): Promise<Response> {
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=49`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=50`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -2222,7 +2222,7 @@ async function handleFetch(req: Request): Promise<Response> {
           stage: pathMode === "multiview" ? "Queued for FLUX views" : "Review source",
           name: (form.get("name") as string) || file.name.replace(/\.[^.]+$/, "") || "Untitled",
           engine:
-            options.engine === "hunyuan" ? "Hunyuan3D 2.1" : options.engine === "hi3d" ? "Hi3D v1.0" : "TripoSR",
+            options.engine === "hunyuan" ? "Hunyuan3D 2.1" : "Hi3D v1.0",
           options,
           files: {},
           source: inputRel,

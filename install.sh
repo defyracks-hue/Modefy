@@ -20,8 +20,6 @@ EDGE_BIND=${MODEFY_EDGE_BIND:-}
 EDGE_HOSTS=${MODEFY_EDGE_HOSTS:-8gb.defyracks.com}
 BUN_DEST=/usr/local/bin/bun-modefy
 
-WITH_TRIPOSR=0
-SKIP_WEIGHTS=0
 WITH_KAGGLE=0
 WITH_PYMESHLAB=0
 WITH_WEIGHTS_SERVER=0
@@ -107,12 +105,10 @@ Core options
   --skip-modal            do not create .venv-modal or install the Modal SDK
   --skip-build            do not run bun install / bun run build
   --skip-packages         never install OS packages
-  --skip-models           do not download u2netp.onnx or TripoSR weights
+  --skip-models           do not download the rembg u2netp.onnx model
   --no-service            write files and units, but do not enable/start them
 
 Optional engines and services
-  --with-triposr          clone TripoSR and place weights/config.yaml
-  --skip-weights          with --with-triposr, skip model.ckpt (~1.4 GB)
   --with-kaggle           create .venv-kaggle with the Kaggle CLI
   --with-pymeshlab        install pymeshlab for the face-cap step
   --with-weights-server   install/enable modefy-weights.service
@@ -133,7 +129,7 @@ Other
 Examples
   sudo ./install.sh --check
   sudo ./install.sh
-  sudo ./install.sh --with-triposr --with-kaggle --skip-weights
+  sudo ./install.sh --with-kaggle
   sudo ./install.sh --dir /tmp/modefy-test --no-service --skip-python --skip-models
 EOF
 }
@@ -150,8 +146,6 @@ while [ $# -gt 0 ]; do
     --ref) need_value "$1" $#; REF=$2; shift 2 ;;
     --python) need_value "$1" $#; PYTHON_BIN=$2; shift 2 ;;
     --bun) need_value "$1" $#; BUN_BIN=$2; shift 2 ;;
-    --with-triposr) WITH_TRIPOSR=1; shift ;;
-    --skip-weights) SKIP_WEIGHTS=1; shift ;;
     --with-kaggle) WITH_KAGGLE=1; shift ;;
     --with-pymeshlab) WITH_PYMESHLAB=1; shift ;;
     --with-weights-server) WITH_WEIGHTS_SERVER=1; shift ;;
@@ -453,7 +447,7 @@ else
   say "Copying $SOURCE -> $INSTALL_DIR"
   run install -d -m 0755 "$INSTALL_DIR"
   if (( DRY_RUN )); then
-    info "[dry-run] tar copy excluding .git, node_modules, .venv*, weights*, TripoSR, data"
+    info "[dry-run] tar copy excluding .git, node_modules, .venv*, weights*, data"
   else
     tar -C "$SOURCE" \
       --exclude=.git \
@@ -463,7 +457,6 @@ else
       --exclude=.venv-kaggle \
       --exclude=weights \
       --exclude=weights-hunyuan \
-      --exclude=TripoSR \
       --exclude=data \
       -cf - . | tar -C "$INSTALL_DIR" -xf -
   fi
@@ -586,44 +579,6 @@ else
 import modal
 assert modal.__version__ == "1.7.1", "modal %s != 1.7.1" % modal.__version__
 print("modal deps ok: modal %s" % modal.__version__)
-PY
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# Optional: TripoSR local engine
-# ---------------------------------------------------------------------------
-
-if (( WITH_TRIPOSR )); then
-  if [ ! -d "$INSTALL_DIR/TripoSR/.git" ]; then
-    say "Cloning TripoSR"
-    run git clone --depth=1 https://github.com/VAST-AI-Research/TripoSR.git "$INSTALL_DIR/TripoSR"
-  fi
-  run install -d -m 0755 "$INSTALL_DIR/weights"
-  if [ -f "$INSTALL_DIR/TripoSR/config.yaml" ]; then
-    run cp -f "$INSTALL_DIR/TripoSR/config.yaml" "$INSTALL_DIR/weights/config.yaml"
-  else
-    warn "TripoSR/config.yaml not found; the local engine needs weights/config.yaml"
-  fi
-  if (( ! SKIP_WEIGHTS && ! SKIP_MODELS )); then
-    if [ ! -s "$INSTALL_DIR/weights/model.ckpt" ]; then
-      say "Downloading TripoSR model.ckpt (~1.4 GB)"
-      run curl -fL --retry 3 --progress-bar \
-        -o "$INSTALL_DIR/weights/model.ckpt.part" \
-        https://huggingface.co/stabilityai/TripoSR/resolve/main/model.ckpt
-      run mv -f "$INSTALL_DIR/weights/model.ckpt.part" "$INSTALL_DIR/weights/model.ckpt"
-    fi
-  else
-    warn "--skip-weights: the TripoSR engine will fail until weights/model.ckpt exists"
-  fi
-  if (( ! DRY_RUN )) && [ -x "$VPY" ]; then
-    "$VPY" - "$INSTALL_DIR" <<'PY'
-import sys
-root = sys.argv[1]
-sys.path.insert(0, root + "/TripoSR")
-sys.path.insert(0, root + "/pipeline/shim")
-import tsr.system  # noqa: F401
-print("TripoSR import ok")
 PY
   fi
 fi
@@ -980,12 +935,6 @@ info "logs:     journalctl -u modefy -f"
 if (( ! NO_SERVICE )); then
   info "status:   systemctl status modefy modefy-gpu --no-pager"
   info "gpu:      http://127.0.0.1:$GPU_PORT/health (modefy-gpu.service, loopback only)"
-fi
-if (( ! WITH_TRIPOSR )); then
-  warn "TripoSR is not installed; run with --with-triposr to enable the local CPU engine"
-fi
-if (( WITH_TRIPOSR )) && (( SKIP_WEIGHTS )); then
-  warn "TripoSR weights were skipped; place model.ckpt and config.yaml in $INSTALL_DIR/weights"
 fi
 if (( WITH_EDGE )); then
   info "edge:     http://$EDGE_HOSTS/Modefy/ (bind $EDGE_BIND:80)"

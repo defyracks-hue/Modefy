@@ -209,7 +209,7 @@ def test_finalize_export_writes_exports(tmp_path):
 
     stats, files = run_job._finalize_export(
         mesh, {"rig": "auto", "texture": False}, str(tmp_path), 100, True, 0.8, None,
-        time.time(), 128, "", "TripoSR", files,
+        time.time(), 128, "", "Hi3D v1.0", files,
     )
 
     for name in ("model.stl", "model.obj", "model.glb"):

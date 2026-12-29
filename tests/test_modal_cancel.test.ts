@@ -1551,10 +1551,6 @@ test(
     try {
       const cases: Array<{ id: string; job: Record<string, unknown> }> = [
         {
-          id: "triposrdel1",
-          job: { engine: "TripoSR", options: { engine: "triposr", path: "direct" } },
-        },
-        {
           id: "hunyuanodel1",
           job: { engine: "Hunyuan3D 2.1", options: { engine: "hunyuan", path: "direct" } },
         },
