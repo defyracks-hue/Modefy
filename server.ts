@@ -1406,6 +1406,8 @@ async function runJob(job: Job, resume = false) {
       job.phase = "review";
       job.progress = 0;
       job.stage = "Review source";
+      job.restyled = undefined;
+      job.viewProvider = undefined;
       job.error = undefined;
       writeFileSync(join(dir, "restyle.log"), reason);
       appendChat(job, "assistant", `Restyle failed: ${reason.slice(0, 400)}. You can change the prompt and try again, or confirm to send the original photo.`);
@@ -1443,6 +1445,8 @@ async function runJob(job: Job, resume = false) {
       job.phase = "review";
       job.progress = 0;
       job.stage = "Review source";
+      job.restyled = undefined;
+      job.viewProvider = undefined;
       job.restyleError = String(err).slice(0, 600);
       appendChat(job, "assistant", `Restyle failed: ${String(err).slice(0, 400)}. You can try again or confirm with the original photo.`);
     } else {
@@ -1622,7 +1626,8 @@ function confirmQueuedText(job: Job) {
   if (provider === "Kaggle") {
     return "Confirmed. Queued for reconstruction - Kaggle can take 15-30 minutes. I will post the result here when it lands.";
   }
-  return `Confirmed. Queued for reconstruction on ${provider}. I will post the result here when it lands.`;
+  const source = job.restyled?.image ? "using the restyled image" : "using the original photo";
+  return `Confirmed. Queued for reconstruction on ${provider}, ${source}. I will post the result here when it lands.`;
 }
 
 function stageStatus(job: Job) {
@@ -2407,6 +2412,9 @@ async function handleFetch(req: Request): Promise<Response> {
             return json({ error: hint }, 409);
           }
           job.phase = "restyle";
+          job.restyled = undefined;
+          job.restyleError = undefined;
+          job.viewProvider = undefined;
           queueJob(job);
           return json({ job });
         }
