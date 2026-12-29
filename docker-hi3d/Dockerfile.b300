@@ -40,7 +40,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_DEVICE=cuda \
     HI3D_REMOVE_BACKGROUND=1 \
     HI3D_CFG_BATCH=1 \
-    HI3D_SDPA_BACKENDS=flash,cudnn,efficient,math \
+    HI3D_SDPA_BACKENDS=cudnn,flash,efficient,math \
     HI3D_FP8=1 \
     HI3D_TORCH_COMPILE=0 \
     HI3D_TIMING=1 \
@@ -120,6 +120,10 @@ RUN pip install \
         tqdm==4.67.1 \
         pyyaml==6.0.2 \
         fast-simplification==0.2.0
+
+# Keep rembg's optional pymatting alpha-matting import lazy so plain background
+# removal does not spend 30-45s importing numba/scipy at import time.
+RUN python3 /tmp/b300-patches/patch_rembg.py
 
 # Weights are not baked into this image. The 13 GB of weights used to live in a
 # single layer that Vast hosts could not finish pulling; they now download into

@@ -621,13 +621,17 @@ class ModalImageTest(unittest.TestCase):
         self.assertIn("RUN python3 /tmp/b300-patches/apply_b300.py", text)
         self.assertIn("HI3D_CFG_BATCH=1", text)
         self.assertIn("HI3D_FP8=1", text)
-        self.assertIn("HI3D_SDPA_BACKENDS=flash,cudnn,efficient,math", text)
+        self.assertIn("HI3D_SDPA_BACKENDS=cudnn,flash,efficient,math", text)
         self.assertNotIn("RUN python3 /app/bake_weights.py", text)
         smoke = (ROOT / "docker-hi3d" / "b300_smoke_test.py").read_text(encoding="utf-8")
         self.assertIn("sm_103", smoke)
         patch = (ROOT / "docker-hi3d" / "patches" / "apply_b300.py").read_text(encoding="utf-8")
         self.assertIn("HI3D_CFG_BATCH", patch)
         self.assertIn("batch_sample", patch)
+        self.assertIn("RUN python3 /tmp/b300-patches/patch_rembg.py", text)
+        rembg_patch = (ROOT / "docker-hi3d" / "patches" / "patch_rembg.py").read_text(encoding="utf-8")
+        self.assertIn("pymatting", rembg_patch)
+        self.assertIn("alpha_matting_cutout", rembg_patch)
 
     def test_doctor_happy_path_reports_five_groups_and_no_baked_weights(self):
         volume = self._seeded_volume()

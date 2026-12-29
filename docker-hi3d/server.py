@@ -243,6 +243,7 @@ _queue: queue.Queue[str] = queue.Queue()
 _coarse = None
 _pipeline = None
 _model_lock = threading.Lock()
+_coarse_lock = threading.Lock()
 
 
 def _job_dir(job_id: str) -> Path:
@@ -439,7 +440,7 @@ def _load_coarse():
     global _coarse
     if _coarse is not None:
         return _coarse
-    with _model_lock:
+    with _coarse_lock:
         if _coarse is not None:
             return _coarse
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
@@ -825,6 +826,31 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         t_weights = time.time()
         _ensure_weights(job_id)
         timings["weights_s"] = round(time.time() - t_weights, 2)
+        prefetch_error: list[str] = []
+
+        def _prefetch_pipeline() -> None:
+            try:
+                pipeline_obj = _load_pipeline()
+                if job.resolution >= 1024:
+                    _ = pipeline_obj.transformer_1024
+            except Exception as exc:
+                prefetch_error.append(f"pipeline: {type(exc).__name__}: {exc}")
+
+        def _prefetch_coarse() -> None:
+            try:
+                _load_coarse()
+            except Exception as exc:
+                prefetch_error.append(f"coarse: {type(exc).__name__}: {exc}")
+
+        t_prefetch = time.time()
+        prefetch_pipeline = threading.Thread(
+            target=_prefetch_pipeline, daemon=True, name="hi3d-prefetch-pipeline"
+        )
+        prefetch_coarse = threading.Thread(
+            target=_prefetch_coarse, daemon=True, name="hi3d-prefetch-coarse"
+        )
+        prefetch_pipeline.start()
+        prefetch_coarse.start()
         image = Image.open(job.input_path).convert("RGBA")
         if job.remove_bg:
             from sparc3d.utils.image import remove_background
@@ -851,6 +877,11 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         _set_job(job_id, progress=30)
         # Refinement needs the whole GPU, so park the coarse model first and always
         # move it back afterwards; otherwise every later job decodes on the CPU.
+        prefetch_pipeline.join()
+        prefetch_coarse.join()
+        timings["prefetch_wait_s"] = round(time.time() - t_prefetch, 2)
+        if prefetch_error:
+            _log(f"model prefetch error: {prefetch_error[0]}")
         try:
             _coarse_off_gpu()
             result = _refine(

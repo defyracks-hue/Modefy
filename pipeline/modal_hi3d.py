@@ -275,13 +275,15 @@ def job_env(gpu: str | None = None) -> dict[str, str]:
             "HI3D_LOCAL_FILES_ONLY": "1",
             "HI3D_WEIGHTS_REQUIRED": "1",
             "HI3D_TIMING": "1",
+            "TORCHINDUCTOR_CACHE_DIR": f"{SANDBOX_JOB_ROOT}/inductor-cache",
             "PYTHONUNBUFFERED": "1",
         }
     )
     if (gpu or modal_gpu()) == "B300":
         env.setdefault("HI3D_CFG_BATCH", "1")
-        env.setdefault("HI3D_SDPA_BACKENDS", "flash,cudnn,efficient,math")
+        env.setdefault("HI3D_SDPA_BACKENDS", "cudnn,flash,efficient,math")
         env.setdefault("HI3D_FP8", os.environ.get("HI3D_FP8", "0"))
+        env.setdefault("HI3D_TORCH_COMPILE", os.environ.get("HI3D_TORCH_COMPILE", "0"))
     return env
 
 
@@ -824,6 +826,7 @@ def _write_local_artifacts(
     scheduler: str,
     glb_bytes: int,
     glb_sha: str,
+    timings: Any = None,
 ) -> dict[str, Any]:
     url = modal_url(job_id, sandbox_id)
     meta = {
@@ -835,6 +838,7 @@ def _write_local_artifacts(
         "sandboxId": sandbox_id,
         "prepare": prepare if isinstance(prepare, dict) else {},
         "scheduler": scheduler,
+        "timings": timings if isinstance(timings, dict) else None,
         "glbBytes": glb_bytes,
         "glbSha256": glb_sha,
     }
@@ -855,6 +859,7 @@ def _write_local_artifacts(
         "url": url,
         "prepare": meta["prepare"],
         "scheduler": scheduler,
+        "timings": meta["timings"],
         "sandboxId": sandbox_id,
         "reused": False,
         "bytes": glb_bytes,
@@ -1354,6 +1359,7 @@ def run_job(
                 scheduler=scheduler,
                 glb_bytes=glb_bytes,
                 glb_sha=glb_sha,
+                timings=remote_result.get("timings"),
             )
             cleanup_error = _cleanup_remote(volume_obj, job_id, redact)
             if cleanup_error:
@@ -1513,8 +1519,8 @@ def run_job(
                     volumes={VOLUME_MOUNT: volume_obj},
                     timeout=timeout_s,
                     env=job_env(gpu),
-                    cpu=8.0,
-                    memory=16384,
+                    cpu=16.0,
+                    memory=32768,
                 )
             except Exception as exc:
                 if _exception_name(exc) == "AlreadyExistsError":
@@ -1610,6 +1616,7 @@ def run_job(
                         scheduler=scheduler,
                         glb_bytes=glb_bytes,
                         glb_sha=glb_sha,
+                        timings=remote_result_doc.get("timings"),
                     )
                     success = True
                 except FileNotFoundError as exc:
