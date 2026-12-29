@@ -39,6 +39,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_COARSE_SUBFOLDER=hunyuan3d-dit-v2-mini-turbo \
     HI3D_DEVICE=cuda \
     HI3D_REMOVE_BACKGROUND=1 \
+    HI3D_CFG_BATCH=1 \
+    HI3D_SDPA_BACKENDS=flash,cudnn,efficient,math \
+    HI3D_FP8=1 \
+    HI3D_TORCH_COMPILE=0 \
+    HI3D_TIMING=1 \
     HI3D_WEIGHTS_DIR=/data/hi3d-jobs/weights \
     HY3DGEN_MODELS=/data/hi3d-jobs/weights/hy3dgen \
     U2NET_HOME=/data/hi3d-jobs/weights/u2net \
@@ -65,6 +70,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /opt
 RUN git clone --depth 1 --branch "${HI3D_REF}" "${HI3D_REPO}" /opt/sparc3d \
     && git clone --depth 1 --branch "${HUNYUAN_REF}" "${HUNYUAN_REPO}" /opt/Hunyuan3D-2
+
+# B300-specific patch: run the two CFG branches as one batch-2 forward.
+COPY patches /tmp/b300-patches
+RUN python3 /tmp/b300-patches/apply_b300.py
 
 COPY constraints-b300.txt /etc/sparc3d-constraints.txt
 ENV PIP_CONSTRAINT=/etc/sparc3d-constraints.txt
@@ -125,6 +134,8 @@ COPY entrypoint.sh /app/entrypoint.sh
 COPY warm_triton.py /app/warm_triton.py
 COPY remote_start_hi3d.sh /app/remote_start_hi3d.sh
 COPY modal_job.py /app/modal_job.py
+COPY hi3d_fp8.py /app/hi3d_fp8.py
+COPY b300_selftest.py /app/b300_selftest.py
 COPY b300_smoke_test.py /app/b300_smoke_test.py
 RUN chmod +x /app/entrypoint.sh /app/remote_start_hi3d.sh
 

@@ -132,6 +132,7 @@ def run_worker(
         "glbBytes": glb_bytes if ok else 0,
         "glbSha256": _sha256_file(output_path) if ok else None,
         "prepare": job.prepare_report if isinstance(job.prepare_report, dict) else None,
+        "timings": getattr(job, "timings", None),
         "scheduler": job.scheduler,
         "startedAt": started,
         "updated": time.time(),

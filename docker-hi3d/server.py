@@ -216,6 +216,8 @@ class Job:
     remove_bg: bool = REMOVE_BG
     target_faces: int = 0
     scheduler: str = "heun"
+    fast_start: bool = False
+    timings: dict[str, Any] | None = None
     prepare: bool = True
     prepare_faces: int = 0
     target_mm: float = 225.0
@@ -566,9 +568,61 @@ def _coarse_off_gpu() -> None:
     _coarse.to("cpu")
 
 
-def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: str, scheduler: str = "heun"):
+def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
+    if os.environ.get("HI3D_FP8", "0") == "1":
+        try:
+            if resolution >= 1024:
+                _ = pipeline.transformer_1024
+            from hi3d_fp8 import enable_fp8
+
+            changed = 0
+            if not getattr(pipeline, "_fp8_wrapped_512", False):
+                changed += enable_fp8(pipeline.transformer_512)
+                pipeline._fp8_wrapped_512 = True
+            if resolution >= 1024 and not getattr(pipeline, "_fp8_wrapped_1024", False):
+                changed += enable_fp8(pipeline._transformer_1024)
+                pipeline._fp8_wrapped_1024 = True
+            if changed:
+                _log(f"fp8: wrapped {changed} transformer linear layers")
+        except Exception as exc:
+            _log(f"fp8 disabled: {type(exc).__name__}: {exc}")
+    if os.environ.get("HI3D_TORCH_COMPILE", "0") == "1":
+        try:
+            import torch
+
+            if not getattr(pipeline, "_compiled_512", False):
+                pipeline.transformer_512 = torch.compile(
+                    pipeline.transformer_512, mode="max-autotune-no-cudagraphs"
+                )
+                pipeline._compiled_512 = True
+            if resolution >= 1024 and not getattr(pipeline, "_compiled_1024", False):
+                _ = pipeline.transformer_1024
+                pipeline._transformer_1024 = torch.compile(
+                    pipeline._transformer_1024, mode="max-autotune-no-cudagraphs"
+                )
+                pipeline._compiled_1024 = True
+            _log("torch.compile enabled for transformer passes")
+        except Exception as exc:
+            _log(f"torch.compile disabled: {type(exc).__name__}: {exc}")
+
+
+def _refine(
+    image,
+    coarse_mesh,
+    resolution: int,
+    steps: int,
+    seed: int,
+    job_id: str,
+    scheduler: str = "heun",
+    fast_start: bool = False,
+    timings: dict[str, Any] | None = None,
+):
     pipeline = _load_pipeline()
     _select_scheduler(pipeline, scheduler)
+    _maybe_fast_math(pipeline, resolution)
+
+    current_pass = [None, time.time()]
+    pass_elapsed: list[float] = []
 
     def progress_cb(event: Any) -> None:
         try:
@@ -580,26 +634,69 @@ def _refine(image, coarse_mesh, resolution: int, steps: int, seed: int, job_id: 
             pct = 30 + int(max(0.0, min(1.0, frac)) * 65)
         except Exception:
             pct = 50
+            pass_idx = 0
+        now = time.time()
+        if pass_idx != current_pass[0]:
+            if current_pass[0] is not None:
+                pass_elapsed.append(round(now - current_pass[1], 2))
+            current_pass[0] = pass_idx
+            current_pass[1] = now
         _set_job(job_id, progress=min(95, max(30, pct)))
         _check_cancel(job_id)
 
     _set_job(job_id, progress=30)
     started = time.time()
-    _log(f"refine start job={job_id} resolution={resolution} steps={steps} scheduler={scheduler}")
+    _log(
+        f"refine start job={job_id} resolution={resolution} steps={steps} "
+        f"scheduler={scheduler} fast_start={fast_start}"
+    )
     # Sparc3DPipeline.__call__ has no progress_callback kwarg; the callback is
     # stored on the pipeline instance and invoked after every scheduler update.
     pipeline.progress_callback = progress_cb
     try:
-        result = pipeline(
-            image,
-            coarse_mesh,
-            resolution=resolution,
-            num_inference_steps=steps,
-            seed=seed,
-        )
+        result = None
+        if fast_start and resolution >= 1024:
+            try:
+                from sparc3d.pipelines.sparc3d_pipeline import PASS_BUDGETS, STRUCTURE_RESOLUTIONS
+                from sparc3d.sparcubes.postprocess import validate_mesh
+                from sparc3d.utils.image import prepare_image
+
+                mesh0 = validate_mesh(coarse_mesh)
+                prepared = prepare_image(image)
+                condition = pipeline.conditioner(prepared).to(pipeline._device)
+                start_res = 128
+                idx = STRUCTURE_RESOLUTIONS.index(start_res)
+                coords = pipeline._adaptive_voxelize(mesh0, start_res, PASS_BUDGETS[idx])
+                generator = pipeline._resolve_generator(None, seed)
+                result = pipeline._run_refinement(
+                    condition,
+                    coords,
+                    structure_resolution=start_res,
+                    resolution=resolution,
+                    num_inference_steps=steps,
+                    generator=generator,
+                )
+                _log(f"fast start: skipped the 512 pass job={job_id}")
+            except Exception as exc:
+                _log(f"fast start failed job={job_id} ({type(exc).__name__}: {exc}); running full ladder")
+                result = None
+        if result is None:
+            result = pipeline(
+                image,
+                coarse_mesh,
+                resolution=resolution,
+                num_inference_steps=steps,
+                seed=seed,
+            )
     finally:
         pipeline.progress_callback = None
-    _log(f"refine done job={job_id} in {time.time() - started:.1f}s")
+    elapsed = round(time.time() - started, 2)
+    if current_pass[0] is not None:
+        pass_elapsed.append(round(time.time() - current_pass[1], 2))
+    if timings is not None:
+        timings["refine_s"] = elapsed
+        timings["passes_s"] = pass_elapsed
+    _log(f"refine done job={job_id} in {elapsed:.1f}s passes={pass_elapsed}")
     return result
 
 
@@ -677,6 +774,7 @@ def job_from_settings(job_id: str, input_path: Path, settings: dict[str, Any] | 
         remove_bg=_flag("remove_bg", REMOVE_BG),
         target_faces=_int("target_faces", 0, 0, 5_000_000),
         scheduler=scheduler,
+        fast_start=_flag("fast_start", False),
         prepare=_flag("prepare", True),
         prepare_faces=_int("prepare_faces", 0, 0, 5_000_000),
         target_mm=_float("target_mm", 225.0, 20.0, 300.0),
@@ -702,23 +800,29 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         from PIL import Image
 
         _set_job(job_id, status="running", progress=5, error=None)
+        timings: dict[str, Any] = {}
+        job.timings = timings
+        t_weights = time.time()
         _ensure_weights(job_id)
+        timings["weights_s"] = round(time.time() - t_weights, 2)
         image = Image.open(job.input_path).convert("RGBA")
         if job.remove_bg:
             from sparc3d.utils.image import remove_background
 
             t0 = time.time()
             image = remove_background(image)
+            timings["matte_s"] = round(time.time() - t0, 2)
             _log(f"matte done job={job_id} in {time.time() - t0:.1f}s")
         _set_job(job_id, progress=10)
         _job_log(job_id, f"start resolution={job.resolution} steps={job.num_inference_steps} "
                           f"coarse_steps={job.coarse_steps} coarse_octree={job.coarse_octree} "
                           f"remove_bg={job.remove_bg} target_faces={job.target_faces} seed={job.seed} "
-                          f"scheduler={job.scheduler} prepare={job.prepare}")
+                          f"scheduler={job.scheduler} fast_start={job.fast_start} prepare={job.prepare}")
         t0 = time.time()
         coarse_mesh = _generate_coarse(
             image, job.seed, steps=job.coarse_steps, octree_resolution=job.coarse_octree
         )
+        timings["coarse_s"] = round(time.time() - t0, 2)
         _log(
             f"coarse done job={job_id} in {time.time() - t0:.1f}s "
             f"faces={len(getattr(coarse_mesh, 'faces', []))}"
@@ -730,7 +834,15 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
         try:
             _coarse_off_gpu()
             result = _refine(
-                image, coarse_mesh, job.resolution, job.num_inference_steps, job.seed, job_id, job.scheduler
+                image,
+                coarse_mesh,
+                job.resolution,
+                job.num_inference_steps,
+                job.seed,
+                job_id,
+                job.scheduler,
+                fast_start=job.fast_start,
+                timings=timings,
             )
             _job_log(job_id, "refine: done")
         finally:
@@ -749,6 +861,7 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
                 import postprocess as print_prep
 
                 mesh, report = print_prep.prepare(mesh, job.prepare_faces or job.target_faces, job.target_mm)
+                timings["prepare_s"] = round(time.time() - t0, 2)
                 _set_job(job_id, prepare_report=report)
                 _job_log(job_id, "prepare: " + json.dumps(report, sort_keys=True))
                 _log(f"prepare done job={job_id} in {time.time() - t0:.1f}s {report}")
@@ -759,7 +872,11 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
                 _log(f"prepare skipped job={job_id}: {exc}")
         glb_path = output_path or (_job_dir(job_id) / "refined.glb")
         glb_path.parent.mkdir(parents=True, exist_ok=True)
+        t_export = time.time()
         mesh.export(str(glb_path))
+        timings["export_s"] = round(time.time() - t_export, 2)
+        job.timings = timings
+        _job_log(job_id, "timings: " + json.dumps(timings, sort_keys=True))
         _log(
             f"export done job={job_id} faces={len(getattr(mesh, 'faces', []))} "
             f"verts={len(getattr(mesh, 'vertices', []))} "

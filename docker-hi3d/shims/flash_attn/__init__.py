@@ -13,10 +13,12 @@ same length, so the fast path covers the hot loop.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
-__version__ = "2.7.4.post1+arm64"
+__version__ = "2.7.4.post1+modefy-shim"
 
 __all__ = [
     "flash_attn_func",
@@ -28,6 +30,35 @@ __all__ = [
 ]
 
 
+_SDPA_NAMES = {
+    "flash": "FLASH_ATTENTION",
+    "flash_attention": "FLASH_ATTENTION",
+    "cudnn": "CUDNN_ATTENTION",
+    "efficient": "EFFICIENT_ATTENTION",
+    "mem_efficient": "EFFICIENT_ATTENTION",
+    "math": "MATH",
+}
+
+
+def _sdpa_priority():
+    """Return (sdpa_kernel, [SDPBackend...]) from HI3D_SDPA_BACKENDS, or None."""
+    raw = os.environ.get("HI3D_SDPA_BACKENDS", "").strip()
+    if not raw:
+        return None
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except Exception:
+        return None
+    order = []
+    for name in raw.split(","):
+        attr = _SDPA_NAMES.get(name.strip().lower())
+        if attr and hasattr(SDPBackend, attr):
+            backend = getattr(SDPBackend, attr)
+            if backend not in order:
+                order.append(backend)
+    return (sdpa_kernel, order) if order else None
+
+
 def _sdpa(q, k, v, dropout_p, softmax_scale, causal):
     # PyTorch's CPU SDPA does not accept half precision, so upcast there.  On
     # CUDA the tensors keep their dtype and the fused kernels are used.
@@ -37,9 +68,23 @@ def _sdpa(q, k, v, dropout_p, softmax_scale, causal):
             dropout_p=dropout_p, is_causal=causal, scale=softmax_scale,
         )
         return out.to(q.dtype)
-    return F.scaled_dot_product_attention(
-        q, k, v, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale,
-    )
+
+    def call():
+        return F.scaled_dot_product_attention(
+            q, k, v, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale,
+        )
+
+    if q.is_cuda:
+        priority = _sdpa_priority()
+        if priority is not None:
+            sdpa_kernel, order = priority
+            if order:
+                try:
+                    with sdpa_kernel(order):
+                        return call()
+                except Exception:
+                    return call()
+    return call()
 
 
 def _lengths(cu_seqlens) -> list[int]:

@@ -218,7 +218,7 @@ def seed_env() -> dict[str, str]:
     return env
 
 
-def job_env() -> dict[str, str]:
+def job_env(gpu: str | None = None) -> dict[str, str]:
     env = weights_env()
     env.update(
         {
@@ -227,9 +227,14 @@ def job_env() -> dict[str, str]:
             "HI3D_WARM_TRITON": "0",
             "HI3D_LOCAL_FILES_ONLY": "1",
             "HI3D_WEIGHTS_REQUIRED": "1",
+            "HI3D_TIMING": "1",
             "PYTHONUNBUFFERED": "1",
         }
     )
+    if (gpu or modal_gpu()) == "B300":
+        env.setdefault("HI3D_CFG_BATCH", "1")
+        env.setdefault("HI3D_SDPA_BACKENDS", "flash,cudnn,efficient,math")
+        env.setdefault("HI3D_FP8", "1")
     return env
 
 
@@ -1460,7 +1465,9 @@ def run_job(
                     runtime="gvisor",
                     volumes={VOLUME_MOUNT: volume_obj},
                     timeout=timeout_s,
-                    env=job_env(),
+                    env=job_env(gpu),
+                    cpu=8.0,
+                    memory=16384,
                 )
             except Exception as exc:
                 if _exception_name(exc) == "AlreadyExistsError":
@@ -2252,6 +2259,94 @@ def doctor(
     return (0 if report["ok"] else 1), report
 
 
+
+def prewarm(
+    *,
+    image: str | None = None,
+    volume: str | None = None,
+    timeout: int = 600,
+    redact: Redactor | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Pre-pull the runtime image and warm the Triton cache on a GPU (no job).
+
+    This pays the image pull and JIT compilation once so the first real job
+    starts fast. For B300 it also runs /app/b300_selftest.py, which probes the
+    FP8 linear wrapper and the SDPA shim against a live device.
+    """
+    redact = redact or redactor_from_env()
+    gpu = modal_gpu()
+    image_n = image or (b300_image() if gpu == "B300" else image_name())
+    volume_n = volume or volume_name()
+    report: dict[str, Any] = {
+        "ok": False,
+        "gpu": gpu,
+        "image": image_n,
+        "volume": volume_n,
+        "exitCode": None,
+        "output": "",
+        "errors": [],
+    }
+    errors: list[str] = report["errors"]
+    try:
+        modal = _load_modal()
+    except Exception as exc:
+        errors.append(redact(f"{type(exc).__name__}: {exc}"))
+        return 1, report
+    sandbox = None
+    try:
+        runtime_image(modal, gpu, image).build()
+        volume_obj = modal.Volume.from_name(volume_n, create_if_missing=False, version=2)
+        volume_obj.listdir("", recursive=False)
+        app_obj = modal.App.lookup(app_name(), create_if_missing=True)
+        env = job_env(gpu)
+        env["TRITON_CACHE_DIR"] = f"{SANDBOX_JOB_ROOT}/triton-cache"
+        script = "/app/b300_selftest.py" if gpu == "B300" else "/app/warm_triton.py"
+        sandbox = modal.Sandbox.create(
+            "python3",
+            script,
+            app=app_obj,
+            image=runtime_image(modal, gpu, image),
+            gpu=gpu,
+            runtime="gvisor",
+            volumes={VOLUME_MOUNT: volume_obj},
+            timeout=timeout,
+            env=env,
+            cpu=2.0,
+            memory=4096,
+        )
+        deadline = time.monotonic() + timeout + WAIT_GRACE_SECONDS
+        exit_code = None
+        while True:
+            code = sandbox.poll()
+            if code is not None:
+                exit_code = int(code)
+                break
+            if time.monotonic() > deadline:
+                raise ModalJobError(
+                    f"the prewarm Sandbox did not finish within {timeout + WAIT_GRACE_SECONDS}s"
+                )
+            time.sleep(poll_seconds())
+        output = redact(_sandbox_output(sandbox)[-4000:])
+        report["exitCode"] = exit_code
+        report["output"] = output
+        ok = exit_code == 0 and (gpu != "B300" or "SELFTEST_OK" in output)
+        report["ok"] = ok
+        if not ok:
+            errors.append(f"prewarm self-test failed (exit {exit_code})")
+    except Exception as exc:
+        if _is_auth_error(exc, modal):
+            errors.append(_auth_error_message(exc, redact))
+        else:
+            errors.append(redact(f"prewarm failed: {type(exc).__name__}: {exc}"))
+    finally:
+        if sandbox is not None:
+            try:
+                sandbox.terminate(wait=True)
+            except Exception as exc:
+                errors.append(redact(f"could not terminate the prewarm Sandbox: {type(exc).__name__}: {exc}"))
+    return (0 if report["ok"] else 1), report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Modefy Hi3D Modal H200 runner (one-shot Sandboxes)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2285,6 +2380,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p = sub.add_parser("doctor", help="verify the Modal image, Volume and weight groups")
     doctor_p.add_argument("--image", default=None)
     doctor_p.add_argument("--volume", default=None)
+
+    prewarm_p = sub.add_parser("prewarm", help="pre-pull the image and warm the Triton cache on the GPU")
+    prewarm_p.add_argument("--image", default=None)
+    prewarm_p.add_argument("--volume", default=None)
+    prewarm_p.add_argument("--timeout", type=int, default=600)
     return parser
 
 
@@ -2333,6 +2433,15 @@ def main(argv: list[str] | None = None) -> int:
             if code != 0:
                 for error in report.get("errors", []):
                     print(f"doctor: {error}", file=sys.stderr)
+            return code
+        if args.command == "prewarm":
+            code, report = prewarm(
+                image=args.image, volume=args.volume, timeout=args.timeout, redact=redact
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            if code != 0:
+                for error in report.get("errors", []):
+                    print(f"prewarm: {error}", file=sys.stderr)
             return code
         report = inspect_job(
             job_id=args.job_id,

@@ -1537,6 +1537,7 @@ function parseOptions(form: FormData) {
     hi3dTargetFaces: num(form.get("hi3dTargetFaces"), 0, 0, 5_000_000),
     hi3dScheduler: (() => { const v = String(form.get("hi3dScheduler") || "heun"); return v === "euler" ? "euler" : "heun"; })(),
     hi3dPrepare: String(form.get("hi3dPrepare") || "on") !== "off",
+    hi3dFastStart: String(form.get("hi3dFastStart") || "off") === "on",
     hi3dGpu: String(form.get("hi3dGpu") || "gb10") === "5090d" ? "5090d" : "gb10",
     hi3dUpAxis: (() => { const v = String(form.get("hi3dUpAxis") || "z"); return v === "y" ? "y" : "z"; })(),
   };
@@ -1830,7 +1831,7 @@ async function handleFetch(req: Request): Promise<Response> {
     if (path.startsWith(BASE + "/")) path = path.slice(BASE.length);
     if (path === "/" || path === "") {
       if (!url.searchParams.has("v")) {
-        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=48`, "cache-control": "no-cache" } });
+        return new Response(null, { status: 302, headers: { location: `${BASE}/?v=49`, "cache-control": "no-cache" } });
       }
       path = "/index.html";
     }
@@ -2436,6 +2437,7 @@ async function handleFetch(req: Request): Promise<Response> {
             job.options.hi3dScheduler = body.hi3dScheduler === "euler" ? "euler" : "heun";
           }
           if (body.hi3dPrepare !== undefined) job.options.hi3dPrepare = Boolean(body.hi3dPrepare);
+          if (body.hi3dFastStart !== undefined) job.options.hi3dFastStart = Boolean(body.hi3dFastStart);
           if (body.hi3dGpu !== undefined) job.options.hi3dGpu = body.hi3dGpu === "5090d" ? "5090d" : "gb10";
           if (body.hi3dUpAxis !== undefined) {
             job.options.hi3dUpAxis = body.hi3dUpAxis === "y" ? "y" : "z";

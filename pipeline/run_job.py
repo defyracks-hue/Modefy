@@ -121,6 +121,7 @@ def hi3d_settings(opts: dict) -> dict:
     scheduler = str(opts.get("hi3dScheduler") or os.environ.get("HI3D_SCHEDULER") or "").strip().lower()
     if scheduler in {"heun", "euler"}:
         settings["scheduler"] = scheduler
+    settings["fast_start"] = bool(opts.get("hi3dFastStart", False))
     settings["prepare"] = bool(opts.get("hi3dPrepare", True))
     settings["target_mm"] = float(opts.get("heightMm", 100) or 100)
     if settings["prepare"]:
@@ -183,6 +184,7 @@ REFINE_KEY_FIELDS = (
     "coarse_octree",
     "remove_bg",
     "scheduler",
+    "fast_start",
 )
 HUNYUAN_KEY_FIELDS = (
     "steps",

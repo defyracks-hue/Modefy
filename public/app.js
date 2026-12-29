@@ -572,6 +572,7 @@ async function generate() {
     fd.append("hi3dScheduler", $("hi3d-scheduler").value);
     fd.append("hi3dUpAxis", $("hi3d-upaxis").value);
     fd.append("hi3dPrepare", $("hi3d-prepare").value);
+    fd.append("hi3dFastStart", $("hi3d-fast-start").value);
     fd.append("hi3dGpu", document.querySelector('input[name="hi3d-gpu"]:checked')?.value || "gb10");
     fd.append("hi3dCoarseSteps", $("hi3d-coarse-steps").value);
     fd.append("hi3dCoarseOctree", $("hi3d-coarse-octree").value);
@@ -727,6 +728,7 @@ function showReview(job, scroll = false) {
     $("review-hi3d-gpu").value = job.options?.hi3dGpu === "5090d" ? "5090d" : "gb10";
     $("review-hi3d-upaxis").value = job.options?.hi3dUpAxis === "y" ? "y" : "z";
     $("review-hi3d-prepare").value = job.options?.hi3dPrepare === false ? "off" : "on";
+    $("hi3d-fast-start").value = job.options?.hi3dFastStart ? "on" : "off";
   }
   if ($("review-hi3d-gpu")) $("review-hi3d-gpu").hidden = !vastHi3d;
   if ($("review-hi3d-gpu-label")) $("review-hi3d-gpu-label").hidden = !vastHi3d;
@@ -831,6 +833,7 @@ async function confirmReview() {
     patch.hi3dScheduler = $("review-hi3d-scheduler").value;
     patch.hi3dUpAxis = $("review-hi3d-upaxis").value;
     patch.hi3dPrepare = $("review-hi3d-prepare").value === "on";
+    patch.hi3dFastStart = $("hi3d-fast-start").value === "on";
     patch.hi3dGpu = $("review-hi3d-gpu").value;
   }
   await saveReview(patch);
@@ -1289,7 +1292,7 @@ function updateEngineUI() {
   const vast = !unknown && backend === "vast";
   const pill = $("engine-pill");
   if (pill) pill.innerHTML = `<i></i> ${isHi3d ? `Hi3D · ${hi3dProviderName(backend)}` : hunyuan ? "Hunyuan3D · Kaggle" : "TripoSR · local"}`;
-  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field"]) {
+  for (const id of ["hi3d-fields", "hi3d-coarse-steps-field", "hi3d-coarse-octree-field", "hi3d-faces-field", "hi3d-gpu-field", "hi3d-seed-field", "hi3d-removebg-field", "hi3d-sampler-field", "hi3d-fast-start-field"]) {
     const el = $(id);
     if (el) el.hidden = !isHi3d;
   }

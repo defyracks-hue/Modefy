@@ -427,10 +427,16 @@ class ModalRunnerTest(unittest.TestCase):
         self.assertEqual(rc, 0, stdout)
         kwargs = self.fake.state["create_calls"][0]["kwargs"]
         self.assertEqual(kwargs["gpu"], "B300")
+        self.assertEqual(kwargs["cpu"], 8.0)
+        self.assertEqual(kwargs["memory"], 16384)
         self.assertEqual(
             self.fake.state["image_lookups"][0],
             {"registry": "ghcr.io/defyracks-hue/modefy-hi3d:b300"},
         )
+        self.assertEqual(kwargs["env"]["HI3D_CFG_BATCH"], "1")
+        self.assertEqual(kwargs["env"]["HI3D_FP8"], "1")
+        self.assertIn("flash", kwargs["env"]["HI3D_SDPA_BACKENDS"])
+        self.assertEqual(kwargs["env"]["HI3D_TIMING"], "1")
 
     def test_happy_lifecycle_creates_one_h200_sandbox_and_cleans_up(self):
         seen = self._wire_worker()

@@ -134,6 +134,14 @@
             </select>
             <p class="tip">Euler is first-order and roughly halves the diffusion passes. GPU print prep cleans and de-planes the mesh on the rental so the 4-core host skips its voxel repair.</p>
           </div>
+          <div class="field" id="hi3d-fast-start-field" hidden>
+            <label for="hi3d-fast-start">First refinement pass</label>
+            <select id="hi3d-fast-start">
+              <option value="off" selected>Full ladder · best quality</option>
+              <option value="on">Fast start · skip the 512 pass</option>
+            </select>
+            <p class="tip">Fast start builds the coarse mesh straight at structure resolution 128 and skips the 512-resolution pass (about half the refinement time at 1024). Quality can be slightly lower.</p>
+          </div>
           <div class="field" id="hi3d-gpu-field" hidden>
             <label>GPU for this job</label>
             <div class="gpu-options">
@@ -486,6 +494,6 @@
     </div>
   </div>
   <div class="toast" id="toast" role="status"></div>
-  <script defer src="./dist/app.v48.js"></script>
+  <script defer src="./dist/app.v49.js"></script>
 </body>
 </html>

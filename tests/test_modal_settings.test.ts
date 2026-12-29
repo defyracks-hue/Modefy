@@ -672,3 +672,23 @@ test("the Modal GPU setting selects B300 in config, settings and provider labels
     await stopServer(srv);
   }
 }, 20_000);
+
+test("hi3dFastStart is accepted on upload and review without changing other Hi3D fields", async () => {
+  const srv = await startServer({ HI3D_GPU_BACKEND: "vast", VAST_API_KEY: "vast-key-12345", HI3D_VAST_IMAGE: "img" });
+  try {
+    const job = await createJob(srv.base, { engine: "hi3d", path: "direct", hi3dFastStart: "on", hi3dSteps: "20" });
+    expect(job.options.hi3dFastStart).toBe(true);
+    expect(job.options.hi3dSteps).toBe(20);
+    const off = await createJob(srv.base, { engine: "hi3d", path: "direct" });
+    expect(off.options.hi3dFastStart).toBe(false);
+    const review = await getJson(srv.base + `/api/jobs/${off.id}/review`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hi3dFastStart: true }),
+    });
+    expect(review.res.status).toBe(200);
+    expect(review.body.job.options.hi3dFastStart).toBe(true);
+  } finally {
+    await stopServer(srv);
+  }
+}, 20_000);
