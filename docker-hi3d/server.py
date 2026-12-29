@@ -568,6 +568,35 @@ def _coarse_off_gpu() -> None:
     _coarse.to("cpu")
 
 
+class _SafeCompiledTransformer:
+    """Opt-in torch.compile wrapper that falls back to eager on any failure."""
+
+    def __init__(self, model: Any):
+        self._model = model
+        self._compiled = None
+        self._failed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._failed:
+            return self._model(*args, **kwargs)
+        try:
+            if self._compiled is None:
+                import torch
+
+                self._compiled = torch.compile(
+                    self._model, mode="max-autotune-no-cudagraphs"
+                )
+            return self._compiled(*args, **kwargs)
+        except Exception as exc:
+            self._failed = True
+            self._compiled = None
+            _log(f"torch.compile fell back to eager: {type(exc).__name__}: {exc}")
+            return self._model(*args, **kwargs)
+
+
 def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
     if os.environ.get("HI3D_FP8", "0") == "1":
         try:
@@ -587,23 +616,14 @@ def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
         except Exception as exc:
             _log(f"fp8 disabled: {type(exc).__name__}: {exc}")
     if os.environ.get("HI3D_TORCH_COMPILE", "0") == "1":
-        try:
-            import torch
-
-            if not getattr(pipeline, "_compiled_512", False):
-                pipeline.transformer_512 = torch.compile(
-                    pipeline.transformer_512, mode="max-autotune-no-cudagraphs"
-                )
-                pipeline._compiled_512 = True
-            if resolution >= 1024 and not getattr(pipeline, "_compiled_1024", False):
-                _ = pipeline.transformer_1024
-                pipeline._transformer_1024 = torch.compile(
-                    pipeline._transformer_1024, mode="max-autotune-no-cudagraphs"
-                )
-                pipeline._compiled_1024 = True
-            _log("torch.compile enabled for transformer passes")
-        except Exception as exc:
-            _log(f"torch.compile disabled: {type(exc).__name__}: {exc}")
+        if not getattr(pipeline, "_compiled_512", False):
+            pipeline.transformer_512 = _SafeCompiledTransformer(pipeline.transformer_512)
+            pipeline._compiled_512 = True
+        if resolution >= 1024 and not getattr(pipeline, "_compiled_1024", False):
+            _ = pipeline.transformer_1024
+            pipeline._transformer_1024 = _SafeCompiledTransformer(pipeline._transformer_1024)
+            pipeline._compiled_1024 = True
+        _log("torch.compile wrapper enabled for transformer passes (eager fallback on error)")
 
 
 def _refine(
