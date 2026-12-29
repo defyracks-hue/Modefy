@@ -632,6 +632,7 @@ class ModalImageTest(unittest.TestCase):
         self.assertIn("batch_sample", patch)
         self.assertIn("assign=True", patch)
         self.assertIn('torch.device("meta")', patch)
+        self.assertIn("register_buffer(\"freqs\"", patch)
         self.assertIn("low_cpu_mem_usage=True", patch)
         self.assertIn("fast checkpoint load failed", patch)
         self.assertIn("RUN python3 /tmp/b300-patches/patch_rembg.py", text)

@@ -75,6 +75,11 @@ FAST_LOAD_TRANSFORMER = '''def load_transformer(root: Path, artifact_name: str) 
                 model = Sparc3DTransformer(config)
             state = load_file(str(artifact / "model.safetensors"), device="cuda")
             model.load_state_dict(state, strict=True, assign=True)
+            for module in model.modules():
+                freqs = getattr(module, "freqs", None)
+                if freqs is not None and freqs.is_meta:
+                    base = torch.arange(module.freq_dim, dtype=torch.float32) / module.freq_dim
+                    module.register_buffer("freqs", (1.0 / (10000 ** base)).to("cuda"), persistent=False)
             leftovers = [
                 name
                 for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
