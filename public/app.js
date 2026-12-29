@@ -57,20 +57,39 @@ bind();
 const jsStatus = $("js-status");
 if (jsStatus) jsStatus.textContent = "tailnet · JS ready";
 
+const touchDevice = matchMedia("(pointer: coarse)").matches;
+const VIEW_DPR = Math.min(devicePixelRatio || 1, touchDevice ? 1 : 2);
+
 let viewer = null;
-try {
-  viewer = createViewer();
-} catch (err) {
-  console.warn("WebGL preview unavailable", err);
-  markViewerUnavailable();
+let viewerUnavailable = false;
+function ensureViewer() {
+  if (viewer) return viewer;
+  if (viewerUnavailable) throw new Error("WebGL preview unavailable");
+  try {
+    viewer = createViewer();
+    return viewer;
+  } catch (err) {
+    viewerUnavailable = true;
+    console.warn("WebGL preview unavailable", err);
+    markViewerUnavailable();
+    throw err;
+  }
 }
 
 function createViewer() {
   const canvas = $("canvas");
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, stencil: false });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: VIEW_DPR <= 1,
+    alpha: true,
+    preserveDrawingBuffer: false,
+    stencil: false,
+    powerPreference: touchDevice ? "default" : "high-performance",
+  });
+  renderer.setPixelRatio(VIEW_DPR);
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
 
@@ -92,7 +111,7 @@ function createViewer() {
   const key = new THREE.DirectionalLight(0xffffff, 2.4);
   key.position.set(1.6, 2.4, 1.8);
   key.castShadow = true;
-  key.shadow.mapSize.set(2048, 2048);
+  key.shadow.mapSize.set(1024, 1024);
   key.shadow.camera.near = 0.1;
   key.shadow.camera.far = 12;
   key.shadow.camera.left = -1.4;
@@ -143,23 +162,69 @@ function createViewer() {
   const group = new THREE.Group();
   scene.add(group);
 
+  let needsRender = true;
+  let rafId = 0;
+  let inView = true;
+  let contextLost = false;
+  let lastW = 0;
+  let lastH = 0;
+  const requestRender = () => {
+    needsRender = true;
+    if (rafId || !inView || document.hidden || contextLost) return;
+    rafId = requestAnimationFrame(renderFrame);
+  };
+  const renderFrame = () => {
+    rafId = 0;
+    if (!inView || document.hidden || contextLost) return;
+    controls.update();
+    if (!needsRender) return;
+    needsRender = false;
+    renderer.render(scene, camera);
+  };
+  controls.addEventListener("change", requestRender);
+
   const resize = () => {
     const wrap = $("canvas-wrap");
     const { clientWidth: w, clientHeight: h } = wrap;
-    if (!w || !h) return;
+    if (!w || !h || (w === lastW && h === lastH)) return;
+    lastW = w;
+    lastH = h;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    requestRender();
   };
   new ResizeObserver(resize).observe($("canvas-wrap"));
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver(
+      (entries) => {
+        inView = Boolean(entries[0]?.isIntersecting);
+        if (inView) requestRender();
+      },
+      { rootMargin: "80px" },
+    ).observe($("canvas-wrap"));
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) requestRender();
+  });
+  canvas.addEventListener("webglcontextlost", (event) => {
+    event.preventDefault();
+    contextLost = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = 0;
+    toast("3D preview lost its graphics context. It will resume when restored.");
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    contextLost = false;
+    lastW = 0;
+    lastH = 0;
+    resize();
+    renderer.shadowMap.needsUpdate = true;
+    requestRender();
+  });
   resize();
 
-  renderer.setAnimationLoop(() => {
-    controls.update();
-    renderer.render(scene, camera);
-  });
-
-  return { renderer, scene, camera, controls, group, grid, ring, resize };
+  return { renderer, scene, camera, controls, group, grid, ring, resize, requestRender };
 }
 
 function markViewerUnavailable() {
@@ -186,64 +251,100 @@ function frameModel(object, size = 1) {
   object.position.y -= b.min.y;
   const sphere = new THREE.Sphere();
   new THREE.Box3().setFromObject(object).getBoundingSphere(sphere);
-  const dist = sphere.radius / Math.sin(THREE.MathUtils.degToRad(viewer.camera.fov * 0.5)) * 0.92;
-  viewer.camera.position.set(dist * 0.58, sphere.radius * 1.22, dist * 0.85);
-  viewer.controls.target.set(0, sphere.radius * 0.92, 0);
+  const vFov = THREE.MathUtils.degToRad(viewer.camera.fov);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(viewer.camera.aspect, 0.01));
+  const dist = sphere.radius / Math.sin(Math.min(vFov, hFov) / 2) * 0.92;
+  const offset = new THREE.Vector3(0.58, 0.1, 0.85).normalize().multiplyScalar(dist);
+  viewer.camera.position.copy(sphere.center).add(offset);
+  viewer.controls.target.copy(sphere.center);
   viewer.controls.minDistance = sphere.radius * 0.7;
   viewer.controls.maxDistance = sphere.radius * 8;
   viewer.controls.update();
   viewer.grid.scale.setScalar(Math.max(1, sphere.radius * 2.6));
   viewer.ring.scale.setScalar(Math.max(1, sphere.radius * 2.6));
   viewer.renderer.shadowMap.needsUpdate = true;
+  viewer.requestRender();
 }
 
 const gltfLoader = new GLTFLoader();
+let loadToken = 0;
 
-function loadModel(url) {
-  if (!viewer) return Promise.reject(new Error("WebGL preview unavailable"));
+function loadGltf(url) {
   return new Promise((resolve, reject) => {
-    $("loading").hidden = false;
-    $("loading-text").textContent = "Loading model…";
     gltfLoader.load(
       url,
-      (gltf) => {
-        clearModel();
-        state.model = gltf.scene;
-        state.model.traverse((o) => {
-          if (o.isMesh) {
-            o.castShadow = true;
-            o.receiveShadow = true;
-            if (o.material) {
-              o.material.side = THREE.FrontSide;
-              o.material.needsUpdate = true;
-            }
-          }
-        });
-        const wrapper = new THREE.Group();
-        wrapper.add(state.model);
-        viewer.group.add(wrapper);
-        wrapper.updateMatrixWorld(true);
-        frameModel(wrapper);
-        applyView(state.view);
-        $("stage-empty").hidden = true;
-        $("viewer-label").hidden = false;
-        $("viewer-label").textContent = "mm-accurate preview · drag to orbit";
-        $("loading").hidden = true;
-        resolve(gltf);
-      },
+      resolve,
       (ev) => {
         if (ev.total) $("loading-text").textContent = `Loading model ${Math.round((ev.loaded / ev.total) * 100)}%`;
       },
-      (err) => {
-        $("loading").hidden = true;
-        reject(err);
-      },
+      reject,
     );
   });
 }
 
+async function loadModel(url) {
+  if (!viewer) throw new Error("WebGL preview unavailable");
+  const token = ++loadToken;
+  $("loading").hidden = false;
+  $("loading-text").textContent = "Preparing preview…";
+  const previewUrl = url.replace(/\/files\/model\.glb$/, "/preview.glb");
+  let gltf;
+  try {
+    gltf = await loadGltf(previewUrl === url ? url : previewUrl);
+  } catch (err) {
+    if (previewUrl === url) {
+      $("loading").hidden = true;
+      throw err;
+    }
+    $("loading-text").textContent = "Loading model…";
+    try {
+      gltf = await loadGltf(url);
+    } catch (fallbackErr) {
+      $("loading").hidden = true;
+      throw fallbackErr;
+    }
+  }
+  if (token !== loadToken) return gltf;
+  clearModel();
+  state.model = gltf.scene;
+  let triangles = 0;
+  state.model.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    if (o.material) {
+      o.material.side = THREE.FrontSide;
+      o.material.needsUpdate = true;
+    }
+    const geometry = o.geometry;
+    if (geometry) {
+      const count = geometry.index ? geometry.index.count : geometry.attributes.position?.count || 0;
+      triangles += count / 3;
+    }
+  });
+  viewer.renderer.shadowMap.enabled = triangles <= 300000;
+  const wrapper = new THREE.Group();
+  wrapper.add(state.model);
+  viewer.group.add(wrapper);
+  wrapper.updateMatrixWorld(true);
+  frameModel(wrapper);
+  applyView(state.view);
+  $("stage-empty").hidden = true;
+  $("viewer-label").hidden = false;
+  $("viewer-label").textContent = "mm-accurate preview · drag to orbit";
+  $("loading").hidden = true;
+  return gltf;
+}
+
 function clearModel() {
-  if (!viewer || !viewer.group.children.length) return;
+  if (!viewer) {
+    state.model = null;
+    return;
+  }
+  if (!viewer.group.children.length) {
+    state.model = null;
+    return;
+  }
   for (const child of [...viewer.group.children]) {
     viewer.group.remove(child);
     child.traverse((o) => {
@@ -255,14 +356,16 @@ function clearModel() {
     });
   }
   state.model = null;
+  viewer.renderer.shadowMap.needsUpdate = true;
+  viewer.requestRender();
 }
 
 const plainMaterial = new THREE.MeshStandardMaterial({ color: 0xc6cad1, roughness: 0.86, metalness: 0.02, side: THREE.FrontSide });
 
 function applyView(mode) {
-  if (!viewer) return;
   state.view = mode;
   document.querySelectorAll(".seg").forEach((b) => b.classList.toggle("active", b.dataset.view === mode));
+  if (!viewer) return;
   viewer.group.traverse((o) => {
     if (!o.isMesh) return;
     if (mode === "solid") {
@@ -287,6 +390,7 @@ function applyView(mode) {
       o.material = o.userData.normalMaterial;
     }
   });
+  viewer.requestRender();
 }
 
 function setPreview(file, note = "") {
@@ -427,8 +531,9 @@ async function showJob(job, scroll = false) {
   const salvaged = job.status !== "done" && Object.keys(job.files || {}).length > 0;
   if (job.status !== "done") clearModel();
   if (job.status === "done") {
-    if (job.files?.["model.glb"] && viewer) {
+    if (job.files?.["model.glb"]) {
       try {
+        ensureViewer();
         await loadModel(`${BASE}api/jobs/${job.id}/files/model.glb`);
       } catch {
         toast("Could not load the generated preview.");
