@@ -43,6 +43,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HI3D_SDPA_BACKENDS=cudnn,flash,efficient,math \
     HI3D_FP8=0 \
     HI3D_TORCH_COMPILE=0 \
+    HI3D_FAST_LOAD=1 \
     HI3D_TIMING=1 \
     HI3D_WEIGHTS_DIR=/data/hi3d-jobs/weights \
     HY3DGEN_MODELS=/data/hi3d-jobs/weights/hy3dgen \

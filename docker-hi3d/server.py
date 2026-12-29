@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import hmac
 import os
@@ -508,6 +509,75 @@ def _prepare_model_cache() -> None:
     _harden_hf_snapshot(MODEL_ID)
 
 
+class _LazyTransformer:
+    def __init__(self, loader: Any):
+        self._loader = loader
+        self._model: Any = None
+        self._device: Any = None
+        self._lock = threading.Lock()
+
+    def ensure(self) -> Any:
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    model = self._loader()
+                    if self._device is not None and hasattr(model, "to"):
+                        model = model.to(self._device)
+                    self._model = model
+                    self._loader = None
+        return self._model
+
+    def to(self, device: Any) -> "_LazyTransformer":
+        self._device = device
+        if self._model is not None:
+            self._model.to(device)
+        return self
+
+    def eval(self) -> "_LazyTransformer":
+        if self._model is not None:
+            self._model.eval()
+        return self
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.ensure()(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self.ensure(), name)
+
+    def __repr__(self) -> str:
+        return f"_LazyTransformer(loaded={self._model is not None})"
+
+
+def _materialize_transformer(transformer: Any) -> Any:
+    ensure = getattr(transformer, "ensure", None)
+    if callable(ensure):
+        return ensure()
+    return transformer
+
+
+def _prefetch_transformers(pipeline: Any, job: Job) -> None:
+    loaders = []
+    if not (job.fast_start and job.resolution >= 1024):
+        loaders.append(lambda: _materialize_transformer(pipeline.transformer_512))
+    if job.resolution >= 1024:
+        loaders.append(lambda: pipeline.transformer_1024)
+    if not loaders:
+        return
+    if len(loaders) == 1:
+        loaders[0]()
+        return
+    if os.environ.get("HI3D_FAST_LOAD", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        for loader in loaders:
+            loader()
+        return
+    with ThreadPoolExecutor(max_workers=len(loaders)) as pool:
+        futures = [pool.submit(loader) for loader in loaders]
+        for future in futures:
+            future.result()
+
+
 def _load_pipeline():
     global _pipeline
     if _pipeline is not None:
@@ -516,17 +586,57 @@ def _load_pipeline():
         if _pipeline is not None:
             return _pipeline
         from sparc3d import Sparc3DPipeline
+        from sparc3d.pipelines import loader
 
         _prepare_model_cache()
-        kwargs: dict[str, Any] = {"local_files_only": LOCAL_FILES_ONLY}
-        # A baked local directory makes sparc3d skip the Hub entirely instead of
-        # downloading the same weights on the first job.
-        if DINO_MODEL_ID:
-            kwargs["dino_model_id"] = DINO_MODEL_ID
-        if CLIP_MODEL_ID:
-            kwargs["clip_model_id"] = CLIP_MODEL_ID
-        _pipeline = Sparc3DPipeline.from_pretrained(MODEL_ID, **kwargs)
-        if _resolve_offload():
+        root = loader.resolve_model_directory(
+            MODEL_ID,
+            revision=None,
+            cache_dir=None,
+            local_files_only=LOCAL_FILES_ONLY,
+            defer_transformer_1024=True,
+        )
+        offload = _resolve_offload()
+        tasks: dict[str, Any] = {
+            "vae": lambda: loader.load_vae(root),
+            "conditioner": lambda: loader.load_conditioner(
+                cache_dir=None,
+                local_files_only=LOCAL_FILES_ONLY,
+                dino_model_id=DINO_MODEL_ID or None,
+                clip_model_id=CLIP_MODEL_ID or None,
+            ),
+            "scheduler": lambda: loader.load_scheduler(root),
+        }
+        if offload:
+            tasks["transformer_512"] = lambda: loader.load_transformer(root, "transformer_512")
+        components: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = {name: pool.submit(task) for name, task in tasks.items()}
+            for name, future in futures.items():
+                components[name] = future.result()
+        transformer_512 = components.get("transformer_512")
+        if transformer_512 is None:
+            transformer_512 = _LazyTransformer(
+                lambda: loader.load_transformer(root, "transformer_512")
+            )
+
+        def load_1024() -> Any:
+            return loader.load_deferred_transformer_1024(
+                root,
+                MODEL_ID,
+                revision=None,
+                cache_dir=None,
+                local_files_only=LOCAL_FILES_ONLY,
+            )
+
+        _pipeline = Sparc3DPipeline(
+            transformer_512=transformer_512,
+            vae=components["vae"],
+            conditioner=components["conditioner"],
+            scheduler=components["scheduler"],
+            transformer_1024_loader=load_1024,
+        )
+        if offload:
             _log("pipeline: sequential CPU offload ENABLED (slow path: VAE decode runs on CPU)")
             _pipeline.enable_sequential_cpu_offload(DEVICE)
         else:
@@ -686,7 +796,8 @@ class _SafeCompiledTransformer:
             return self._model(*args, **kwargs)
 
 
-def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
+def _maybe_fast_math(pipeline: Any, resolution: int, fast_start: bool = False) -> None:
+    skip_512 = fast_start and resolution >= 1024
     if os.environ.get("HI3D_FP8", "0") == "1":
         try:
             if resolution >= 1024:
@@ -694,7 +805,7 @@ def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
             from hi3d_fp8 import enable_fp8
 
             changed = 0
-            if not getattr(pipeline, "_fp8_wrapped_512", False):
+            if not skip_512 and not getattr(pipeline, "_fp8_wrapped_512", False):
                 changed += enable_fp8(pipeline.transformer_512)
                 pipeline._fp8_wrapped_512 = True
             if resolution >= 1024 and not getattr(pipeline, "_fp8_wrapped_1024", False):
@@ -705,7 +816,7 @@ def _maybe_fast_math(pipeline: Any, resolution: int) -> None:
         except Exception as exc:
             _log(f"fp8 disabled: {type(exc).__name__}: {exc}")
     if os.environ.get("HI3D_TORCH_COMPILE", "0") == "1":
-        if not getattr(pipeline, "_compiled_512", False):
+        if not skip_512 and not getattr(pipeline, "_compiled_512", False):
             pipeline.transformer_512 = _SafeCompiledTransformer(pipeline.transformer_512)
             pipeline._compiled_512 = True
         if resolution >= 1024 and not getattr(pipeline, "_compiled_1024", False):
@@ -729,7 +840,7 @@ def _refine(
     pipeline = _load_pipeline()
     wrapped = _instrument_pipeline(pipeline, timings)
     _select_scheduler(pipeline, scheduler)
-    _maybe_fast_math(pipeline, resolution)
+    _maybe_fast_math(pipeline, resolution, fast_start=fast_start)
 
     current_pass = [None, time.time()]
     pass_elapsed: list[float] = []
@@ -924,8 +1035,7 @@ def run_one_job(job: Job, output_path: Path | None = None) -> Job:
             t0 = time.time()
             try:
                 pipeline_obj = _load_pipeline()
-                if job.resolution >= 1024:
-                    _ = pipeline_obj.transformer_1024
+                _prefetch_transformers(pipeline_obj, job)
             except Exception as exc:
                 prefetch_error.append(f"pipeline: {type(exc).__name__}: {exc}")
             finally:
