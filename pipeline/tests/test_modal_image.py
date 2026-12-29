@@ -358,6 +358,7 @@ class ModalImageTest(unittest.TestCase):
                 "MODAL_TOKEN_ID": "ak-test-secret-1234",
                 "MODAL_TOKEN_SECRET": "as-test-secret-5678",
                 "MODAL_POLL_SECONDS": "0.01",
+                "MODAL_RESOLVE_DIGEST": "0",
             },
             clear=False,
         )
